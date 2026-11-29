@@ -235,7 +235,7 @@ public class AmqpServer implements AutoCloseable {
         boundPort = -1;
 
         if (channelFuture != null) {
-            channelFuture.channel().close();
+            channelFuture.channel().close().syncUninterruptibly();
             channelFuture = null;
         }
         if (bossGroup != null) {
