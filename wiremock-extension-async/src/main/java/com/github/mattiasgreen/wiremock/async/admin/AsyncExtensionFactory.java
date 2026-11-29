@@ -16,7 +16,8 @@ import java.util.Objects;
 
 /**
  * ExtensionFactory SPI discovery provider registering {@link AsyncAdminEndpoint} and
- * {@link AsyncMessagePublishingListener}, scoping {@link AsyncEngine} and {@link AsyncBrokerRegistry}
+ * {@link AsyncMessagePublishingListener}, scoping {@link AsyncEngine} and
+ * {@link com.github.mattiasgreen.wiremock.async.connection.AsyncBrokerRegistry}
  * per WireMockServer instance, and connecting {@link AsyncEngine} to WireMock's core
  * {@link com.github.tomakehurst.wiremock.store.StubMappingStore} and
  * {@link com.github.tomakehurst.wiremock.store.RequestJournalStore}.
