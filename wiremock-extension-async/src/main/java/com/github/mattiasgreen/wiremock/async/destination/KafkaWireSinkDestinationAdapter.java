@@ -116,6 +116,9 @@ public final class KafkaWireSinkDestinationAdapter implements DestinationProvide
             return false;
         }
         Map<String, String> headers = new LinkedHashMap<>(message.headers());
+        if (message.id() != null && !message.id().isBlank()) {
+            headers.putIfAbsent("x-async-message-id", message.id());
+        }
         if (message.correlationId() != null && !message.correlationId().isBlank()) {
             headers.putIfAbsent("x-correlation-id", message.correlationId());
         }

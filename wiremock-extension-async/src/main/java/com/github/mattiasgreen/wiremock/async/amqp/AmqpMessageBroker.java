@@ -167,14 +167,18 @@ public class AmqpMessageBroker implements MessageBroker, AutoCloseable {
         localQueues.computeIfAbsent(channel, k -> new ArrayDeque<>()).add(message);
     }
 
-    private synchronized void resetOutboundConnectionQuietly() {
-        if (outboundConnection != null) {
+    private void resetOutboundConnectionQuietly() {
+        Connection toClose;
+        synchronized (this) {
+            toClose = outboundConnection;
+            outboundConnection = null;
+        }
+        if (toClose != null) {
             try {
-                outboundConnection.close();
+                toClose.close();
             } catch (Exception e) {
                 LOG.debug("[AMQP-BROKER] Error resetting outbound connection: {}", sanitizeForLog(e.getMessage()));
             }
-            outboundConnection = null;
         }
     }
 

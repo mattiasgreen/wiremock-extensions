@@ -184,10 +184,12 @@ public class AsyncEngine implements AutoCloseable {
                         .partition(record.partition())
                         .offset(record.offset())
                         .build();
-                mediateInboundMessage(inbound, false, "ACKNOWLEDGED");
-                if (recordConsumer != null) {
-                    recordConsumer.accept(record);
-                }
+                Thread.ofVirtual().name("async-kafka-inbound-", 0).start(() -> {
+                    mediateInboundMessage(inbound, false, "ACKNOWLEDGED");
+                    if (recordConsumer != null) {
+                        recordConsumer.accept(record);
+                    }
+                });
             });
             sink.start();
             kafkaSink = sink;
@@ -768,7 +770,8 @@ public class AsyncEngine implements AutoCloseable {
                         .payload(rec.payload())
                         .headers(rec.headers())
                         .build();
-                publish(meta.feed().destination(), feedMsg);
+                String dest = meta.feed().destination();
+                Thread.ofVirtual().name("async-inbound-feed-", 0).start(() -> publish(dest, feedMsg));
             }
         }
         for (AsyncProduceDirective directive : meta.produce()) {
@@ -780,7 +783,8 @@ public class AsyncEngine implements AutoCloseable {
                         .payload(directive.payload())
                         .headers(directive.headers())
                         .build();
-                publish(directive.destination(), produced);
+                String dest = directive.destination();
+                Thread.ofVirtual().name("async-inbound-produce-", 0).start(() -> publish(dest, produced));
             }
         }
     }
@@ -825,7 +829,9 @@ public class AsyncEngine implements AutoCloseable {
         RequestPattern req = stub.getRequest();
         if (meta.channel().isBlank() && meta.channelPattern().isBlank() && req != null) {
             String exactUrl = req.getUrl() != null ? req.getUrl() : req.getUrlPath();
-            if (exactUrl != null && !exactUrl.endsWith("/" + channel)) {
+            if (exactUrl != null
+                    && !exactUrl.equals(syntheticRequest.getUrl())
+                    && !exactUrl.equals("/__async/" + channel)) {
                 return false;
             }
             String urlPattern = req.getUrlPattern() != null ? req.getUrlPattern() : req.getUrlPathPattern();

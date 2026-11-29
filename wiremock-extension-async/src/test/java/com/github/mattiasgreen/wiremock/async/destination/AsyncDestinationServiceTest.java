@@ -255,6 +255,25 @@ class AsyncDestinationServiceTest {
         assertThat(slowIoThread.isAlive()).isFalse();
     }
 
+    @Test
+    @DisplayName("Should delete staged Kafka message by the message ID returned at publish time")
+    void shouldDeleteStagedKafkaMessageByPublishedMessageId() throws Exception {
+        engine.startKafkaSink(0, null);
+        String publishedId = "pub-uuid-1234";
+        AsyncMessage msg = AsyncMessage.builder()
+                .id(publishedId)
+                .protocol("kafka")
+                .destination("orders.events")
+                .key("k-1")
+                .payload("{\"order\":1}")
+                .build();
+
+        assertThat(engine.publishMessage("kafka", "orders.events", msg)).isTrue();
+        assertThat(engine.peekMessages("kafka", "orders.events", 10)).hasSize(1);
+        assertThat(engine.deleteMessage("kafka", "orders.events", publishedId)).isTrue();
+        assertThat(engine.peekMessages("kafka", "orders.events", 10)).isEmpty();
+    }
+
     private static final class InMemoryExternalProvider implements DestinationProvider {
         private final String protocol;
         private final String brokerId;

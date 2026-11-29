@@ -133,6 +133,7 @@ public class KafkaTopicLogCoordinator {
         boolean removed = false;
         Predicate<KafkaProduceRecord> matcher = r -> keyOrId == null
                 || keyOrId.equals(r.recordId())
+                || keyOrId.equals(r.headers().get("x-async-message-id"))
                 || keyOrId.equals(String.valueOf(r.offset()))
                 || keyOrId.equals(r.key())
                 || keyOrId.equals(r.value());

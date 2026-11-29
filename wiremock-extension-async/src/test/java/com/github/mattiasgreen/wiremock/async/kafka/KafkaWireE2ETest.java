@@ -213,6 +213,13 @@ class KafkaWireE2ETest {
                 producer.send(unstubbed).get(10, TimeUnit.SECONDS);
             }
 
+            long deadline = System.currentTimeMillis() + 10_000;
+            while (System.currentTimeMillis() < deadline
+                    && wireMockServer.getAllServeEvents().stream()
+                            .noneMatch(se -> se.getResponseDefinition().getStatus() == 502)) {
+                Thread.sleep(50);
+            }
+
             assertThat(wireMockServer.getAllServeEvents()).anySatisfy(se -> {
                 assertThat(se.getResponseDefinition().getStatus()).isEqualTo(502);
                 assertThat(se.getResponse()

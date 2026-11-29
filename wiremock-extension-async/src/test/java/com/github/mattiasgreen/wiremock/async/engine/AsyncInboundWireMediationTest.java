@@ -233,7 +233,12 @@ class AsyncInboundWireMediationTest {
             producer.send(req).get(5, TimeUnit.SECONDS);
         }
 
+        long deadline = System.currentTimeMillis() + 5000;
         List<AsyncMessage> replies = engine.peekMessages("kafka", "orders.replies", 10);
+        while (replies.isEmpty() && System.currentTimeMillis() < deadline) {
+            Thread.sleep(25);
+            replies = engine.peekMessages("kafka", "orders.replies", 10);
+        }
         assertThat(replies).hasSize(1);
         AsyncMessage reply = replies.get(0);
         assertThat(reply.payload()).isEqualTo("{\"status\":\"PONG\"}");
@@ -268,5 +273,30 @@ class AsyncInboundWireMediationTest {
                         .firstValue())
                 .contains("Unknown proxyBroker")
                 .contains("missing-corp-broker");
+    }
+
+    @Test
+    @DisplayName("Exact-URL AMQP mock stub without channel metadata must not match inbound Kafka message on same name")
+    void shouldNotMatchCrossProtocolExactUrlStubWithoutChannel() {
+        StubMapping amqpOnlyStub = post(
+                        com.github.tomakehurst.wiremock.client.WireMock.urlEqualTo("/__async/amqp/orders"))
+                .withName("amqp-only-orders")
+                .atPriority(5)
+                .withMetadata(Map.of("async", Map.of("mode", "mock")))
+                .willReturn(aResponse().withStatus(200).withBody("{\"from\":\"amqp\"}"))
+                .build();
+        engine.getStubStore().add(amqpOnlyStub);
+
+        AsyncMessage kafkaInbound = AsyncMessage.builder()
+                .id("k-cross-1")
+                .protocol("kafka")
+                .destination("orders")
+                .payload("{\"id\":7}")
+                .build();
+        engine.getTestBroker().send("orders", kafkaInbound);
+        assertThat(engine.processInbound("orders")).isTrue();
+        assertThat(capturedEvents).hasSize(1);
+        assertThat(capturedEvents.get(0).getStubMapping()).isNull();
+        assertThat(capturedEvents.get(0).getResponse().getBodyAsString()).doesNotContain("amqp");
     }
 }
