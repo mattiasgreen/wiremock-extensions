@@ -278,8 +278,8 @@ class AsyncInboundWireMediationTest {
     @Test
     @DisplayName("Exact-URL AMQP mock stub without channel metadata must not match inbound Kafka message on same name")
     void shouldNotMatchCrossProtocolExactUrlStubWithoutChannel() {
-        StubMapping amqpOnlyStub = post(
-                        com.github.tomakehurst.wiremock.client.WireMock.urlEqualTo("/__async/amqp/orders"))
+        StubMapping amqpOnlyStub = post(com.github.tomakehurst.wiremock.client.WireMock.urlEqualTo(
+                        "/__async/amqp/orders"))
                 .withName("amqp-only-orders")
                 .atPriority(5)
                 .withMetadata(Map.of("async", Map.of("mode", "mock")))
