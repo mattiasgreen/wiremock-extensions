@@ -243,26 +243,17 @@ function buildRowHtml(req) {
   `;
 
   if (isExpanded) {
-    if (req.summaryOnly) {
-      html += `
-        <tr class="journal-detail-loading-row" data-request-id="${req.id}" data-testid="journal-detail-loading-row">
-          <td colspan="9">
-            <div class="journal-detail-content" style="padding: 16px; color: var(--text-muted);" data-testid="journal-detail-loading">
-              ⏳ Loading full request &amp; response details...
-            </div>
-          </td>
-        </tr>
-      `;
-      return html;
-    }
+    const isLoadingBodies = Boolean(req.summaryOnly);
     const reqHeadersHtml = highlightJson(reqHeaders);
     const reqBodyRaw = (req.request && (req.request.body || req.request.bodyAsBase64)) || '';
     const reqFmt = reqBodyRaw ? detectFormat(reqBodyRaw) : 'text';
     const reqSizeKb = reqBodyRaw ? (new Blob([reqBodyRaw]).size / 1024).toFixed(1) : '0.0';
     const reqB64 = decodeBase64Payload(reqBodyRaw);
-    const reqBodyHtml = reqBodyRaw
-      ? renderPolyglotTreeHtml(reqBodyRaw, { mode: 'rich', editable: false, headers: reqHeaders })
-      : '<span style="color: var(--text-muted);">(empty)</span>';
+    const reqBodyHtml = isLoadingBodies
+      ? '<span style="color: var(--text-muted);" data-testid="journal-detail-loading">⏳ Loading body...</span>'
+      : (reqBodyRaw
+        ? renderPolyglotTreeHtml(reqBodyRaw, { mode: 'rich', editable: false, headers: reqHeaders })
+        : '<span style="color: var(--text-muted);">(empty)</span>');
     const reqBodyDecodedHtml = reqB64.hasBase64
       ? renderPolyglotTreeHtml(reqB64.decodedFormatted, { mode: 'rich', editable: false, headers: reqHeaders })
       : '';
@@ -273,9 +264,11 @@ function buildRowHtml(req) {
     const resFmt = resBodyRaw ? detectFormat(resBodyRaw) : 'text';
     const resSizeKb = resBodyRaw ? (new Blob([resBodyRaw]).size / 1024).toFixed(1) : '0.0';
     const resB64 = decodeBase64Payload(resBodyRaw);
-    const resBodyHtml = resBodyRaw
-      ? renderPolyglotTreeHtml(resBodyRaw, { mode: 'rich', editable: false, headers: resHeaders })
-      : '<span style="color: var(--text-muted);">(empty)</span>';
+    const resBodyHtml = isLoadingBodies
+      ? '<span style="color: var(--text-muted);" data-testid="journal-detail-loading">⏳ Loading body...</span>'
+      : (resBodyRaw
+        ? renderPolyglotTreeHtml(resBodyRaw, { mode: 'rich', editable: false, headers: resHeaders })
+        : '<span style="color: var(--text-muted);">(empty)</span>');
     const resBodyDecodedHtml = resB64.hasBase64
       ? renderPolyglotTreeHtml(resB64.decodedFormatted, { mode: 'rich', editable: false, headers: resHeaders })
       : '';
