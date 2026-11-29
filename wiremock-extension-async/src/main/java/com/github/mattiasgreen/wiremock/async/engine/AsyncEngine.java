@@ -184,12 +184,12 @@ public class AsyncEngine implements AutoCloseable {
                         .partition(record.partition())
                         .offset(record.offset())
                         .build();
-                Thread.ofVirtual().name("async-kafka-inbound-", 0).start(() -> {
-                    mediateInboundMessage(inbound, false, "ACKNOWLEDGED");
-                    if (recordConsumer != null) {
-                        recordConsumer.accept(record);
-                    }
-                });
+                if (recordConsumer != null) {
+                    recordConsumer.accept(record);
+                }
+                Thread.ofVirtual()
+                        .name("async-kafka-inbound-", 0)
+                        .start(() -> mediateInboundMessage(inbound, false, "ACKNOWLEDGED"));
             });
             sink.start();
             kafkaSink = sink;
