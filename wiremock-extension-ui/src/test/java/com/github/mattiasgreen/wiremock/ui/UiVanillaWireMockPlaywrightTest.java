@@ -117,7 +117,12 @@ class UiVanillaWireMockPlaywrightTest {
         assertThat(filterDynamic.getAttribute("class")).contains("cap-disabled");
         assertThat(filterDynamic.getAttribute("title")).contains("requires wiremock-extension-stateful");
 
-        // 4. Verify Target Host capability matrix reports 1/5 active (Core only)
+        // 4. Verify top-left UI version badge shows build commit & ISO timestamp even against vanilla WireMock
+        page.waitForFunction("() => document.getElementById('app-version-badge')?.textContent?.includes('T')");
+        String uiBadgeText = page.locator("[data-testid='app-version-badge']").textContent();
+        assertThat(uiBadgeText).contains(" · ").contains("Z");
+
+        // 5. Verify Target Host capability matrix reports 1/5 active (Core only) and no backend plugin versions
         page.locator("#btn-target-host").click();
         page.waitForSelector("#target-host-modal:not(.hidden)");
         page.waitForSelector(".capability-row");
@@ -130,6 +135,8 @@ class UiVanillaWireMockPlaywrightTest {
 
         Locator lifecycleBadge = page.locator("[data-testid='cap-badge-lifecycle']");
         assertThat(lifecycleBadge.textContent()).isEqualTo("Not Installed");
+        assertThat(page.locator("[data-testid='cap-version-lifecycle']").count())
+                .isEqualTo(0);
 
         Locator statefulBadge = page.locator("[data-testid='cap-badge-stateful']");
         assertThat(statefulBadge.textContent()).isEqualTo("Not Installed");

@@ -1,5 +1,6 @@
 package com.github.mattiasgreen.wiremock.ui;
 
+import com.github.tomakehurst.wiremock.WireMockServer;
 import com.github.tomakehurst.wiremock.admin.Router;
 import com.github.tomakehurst.wiremock.client.ResponseDefinitionBuilder;
 import com.github.tomakehurst.wiremock.common.Json;
@@ -16,8 +17,11 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public class UiAdminApiEndpoint implements AdminApiExtension {
 
@@ -135,47 +139,71 @@ public class UiAdminApiEndpoint implements AdminApiExtension {
         }
     }
 
+    private static final List<String> EXTENSION_MODULES = List.of(
+            "wiremock-extension-ui",
+            "wiremock-extension-stateful",
+            "wiremock-extension-tcp-netem",
+            "wiremock-extension-otel",
+            "wiremock-extension-openapi",
+            "wiremock-extension-json-logging",
+            "wiremock-extension-casual",
+            "wiremock-extension-bundle");
+
+    private static final Pattern COMMIT_PATTERN = Pattern.compile("\"commit\"\\s*:\\s*\"([^\"]+)\"");
+    private static final Pattern TIMESTAMP_PATTERN = Pattern.compile("\"buildTimestamp\"\\s*:\\s*\"([^\"]+)\"");
+
     private ResponseDefinition serveVersionInfo() {
-        String version = resolveVersion();
-        String commit = resolveGitCommit();
-        String branch = resolveGitBranch();
-        String json =
-                String.format("{\"version\":\"%s\",\"commit\":\"%s\",\"branch\":\"%s\"}", version, commit, branch);
+        Map<String, Map<String, String>> extensions = loadExtensionBuildInfos();
+        Map<String, String> selfInfo =
+                extensions.getOrDefault("wiremock-extension-ui", readBuildInfo("/ui/build-info.json"));
+
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("commit", selfInfo.getOrDefault("commit", "unknown"));
+        payload.put("buildTimestamp", selfInfo.getOrDefault("buildTimestamp", ""));
+        String wiremockVersion = WireMockServer.class.getPackage().getImplementationVersion();
+        if (wiremockVersion != null && !wiremockVersion.isBlank()) {
+            payload.put("wiremockVersion", wiremockVersion);
+        }
+        payload.put("extensions", extensions);
+
         return ResponseDefinitionBuilder.responseDefinition()
                 .withStatus(200)
                 .withHeader("Content-Type", "application/json; charset=utf-8")
                 .withHeader("Cache-Control", "no-cache, no-store, must-revalidate")
-                .withBody(json)
+                .withBody(Json.write(payload))
                 .build();
     }
 
-    private String resolveVersion() {
-        String ver = getClass().getPackage().getImplementationVersion();
-        return (ver != null && !ver.isBlank()) ? ver : "1.2.0";
+    private Map<String, Map<String, String>> loadExtensionBuildInfos() {
+        Map<String, Map<String, String>> result = new LinkedHashMap<>();
+        for (String module : EXTENSION_MODULES) {
+            Map<String, String> info = readBuildInfo("/META-INF/wiremock-extensions/" + module + ".json");
+            if (!info.isEmpty()) {
+                result.put(module, info);
+            }
+        }
+        return result;
     }
 
-    private String resolveGitCommit() {
-        try {
-            Process process = new ProcessBuilder("git", "rev-parse", "--short", "HEAD").start();
-            String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8).trim();
-            if (!output.isBlank() && !output.contains("fatal")) {
-                return output;
+    private Map<String, String> readBuildInfo(String resourcePath) {
+        try (InputStream is = UiAdminApiEndpoint.class.getResourceAsStream(resourcePath)) {
+            if (is == null) {
+                return Map.of();
             }
-        } catch (IOException | RuntimeException ignored) {
-        }
-        return "27d3381";
-    }
-
-    private String resolveGitBranch() {
-        try {
-            Process process = new ProcessBuilder("git", "rev-parse", "--abbrev-ref", "HEAD").start();
-            String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8).trim();
-            if (!output.isBlank() && !output.contains("fatal")) {
-                return output;
+            String raw = new String(is.readAllBytes(), StandardCharsets.UTF_8);
+            Map<String, String> info = new LinkedHashMap<>();
+            Matcher commitMatcher = COMMIT_PATTERN.matcher(raw);
+            if (commitMatcher.find()) {
+                info.put("commit", commitMatcher.group(1));
             }
-        } catch (IOException | RuntimeException ignored) {
+            Matcher tsMatcher = TIMESTAMP_PATTERN.matcher(raw);
+            if (tsMatcher.find()) {
+                info.put("buildTimestamp", tsMatcher.group(1));
+            }
+            return info;
+        } catch (IOException ignored) {
+            return Map.of();
         }
-        return "feat/openapi-proxy-recording";
     }
 
     private static String resolveContentType(String path) {

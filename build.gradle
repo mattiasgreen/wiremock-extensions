@@ -7,6 +7,35 @@ plugins {
     id 'com.gradleup.nmcp.aggregation' version '1.6.2'
 }
 
+def resolveBuildGitCommit = { File dir ->
+    try {
+        def revProc = new ProcessBuilder('git', 'rev-parse', '--short', 'HEAD')
+            .directory(dir)
+            .redirectErrorStream(true)
+            .start()
+        def commit = revProc.inputStream.getText('UTF-8').trim()
+        if (revProc.waitFor() != 0 || commit.isEmpty() || commit.contains('fatal')) {
+            return 'unknown'
+        }
+        def statusProc = new ProcessBuilder('git', 'status', '--porcelain')
+            .directory(dir)
+            .redirectErrorStream(true)
+            .start()
+        def dirtyOut = statusProc.inputStream.getText('UTF-8').trim()
+        if (statusProc.waitFor() == 0 && !dirtyOut.isEmpty()) {
+            return "${commit}-dirty"
+        }
+        return commit
+    } catch (Exception ignored) {
+        return 'unknown'
+    }
+}
+
+ext {
+    buildGitCommit = resolveBuildGitCommit(rootDir)
+    buildTimestampIso = java.time.Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS).toString()
+}
+
 allprojects {
     group = 'io.github.mattiasgreen'
     version = rootProject.version
@@ -53,6 +82,38 @@ subprojects {
         }
         withSourcesJar()
         withJavadocJar()
+    }
+
+    def generatedBuildInfoDir = layout.buildDirectory.dir('generated/resources/buildInfo')
+    def generateBuildInfo = tasks.register('generateBuildInfo') {
+        def moduleName = project.name
+        def commitHash = rootProject.ext.buildGitCommit
+        def buildTs = rootProject.ext.buildTimestampIso
+        def outDir = generatedBuildInfoDir
+        inputs.property('module', moduleName)
+        inputs.property('commit', commitHash)
+        inputs.property('buildTimestamp', buildTs)
+        outputs.dir(outDir)
+        doLast {
+            def metaDir = outDir.get().file('META-INF/wiremock-extensions').asFile
+            metaDir.mkdirs()
+            def json = "{\"module\":\"${moduleName}\",\"commit\":\"${commitHash}\",\"buildTimestamp\":\"${buildTs}\"}\n"
+            new File(metaDir, "${moduleName}.json").setText(json, 'UTF-8')
+            if (moduleName == 'wiremock-extension-ui') {
+                def uiDir = outDir.get().file('ui').asFile
+                uiDir.mkdirs()
+                def uiJson = "{\"commit\":\"${commitHash}\",\"buildTimestamp\":\"${buildTs}\"}\n"
+                new File(uiDir, 'build-info.json').setText(uiJson, 'UTF-8')
+            }
+        }
+    }
+
+    sourceSets {
+        main {
+            resources {
+                srcDir(generateBuildInfo)
+            }
+        }
     }
 
     tasks.withType(JavaCompile).configureEach {

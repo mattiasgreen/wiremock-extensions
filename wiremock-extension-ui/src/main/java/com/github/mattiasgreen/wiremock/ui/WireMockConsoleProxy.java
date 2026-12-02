@@ -162,8 +162,10 @@ public final class WireMockConsoleProxy {
                 return;
             }
 
-            // 2. Static Web Assets: /__admin/ui/*
-            if (path.startsWith("/__admin/ui/")) {
+            // 2. Static Web Assets: /__admin/ui/* (proxy backend version & journal APIs upstream)
+            if (path.startsWith("/__admin/ui/")
+                    && !"/__admin/ui/version".equals(path)
+                    && !path.startsWith("/__admin/ui/api/")) {
                 handleStaticAsset(exchange, path.substring("/__admin/ui".length()));
                 return;
             }
@@ -185,18 +187,6 @@ public final class WireMockConsoleProxy {
 
         if (assetPath.contains("..")) {
             sendError(exchange, 400, "Invalid asset path");
-            return;
-        }
-
-        if ("/version".equals(assetPath)) {
-            byte[] json = "{\"version\":\"1.2.0\",\"commit\":\"HEAD\",\"branch\":\"standalone\"}"
-                    .getBytes(StandardCharsets.UTF_8);
-            exchange.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
-            exchange.getResponseHeaders().set("Cache-Control", "no-cache, no-store, must-revalidate");
-            exchange.sendResponseHeaders(200, json.length);
-            try (OutputStream out = exchange.getResponseBody()) {
-                out.write(json);
-            }
             return;
         }
 

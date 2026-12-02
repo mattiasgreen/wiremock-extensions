@@ -154,6 +154,7 @@ export const state = {
     netem: true,
     metrics: true
   },
-  capabilitiesDetected: false
+  capabilitiesDetected: false,
+  backendVersionInfo: null
 };
 

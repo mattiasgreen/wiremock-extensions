@@ -58,9 +58,11 @@ tasks.register('runProxy', JavaExec) {
 tasks.register('syncDemoSite', Copy) {
     group = 'documentation'
     description = 'Syncs single-source-of-truth UI assets into docs/site/demo for local static site preview'
+    dependsOn tasks.named('generateBuildInfo')
     from('src/main/resources/ui') {
         exclude 'pitch/**'
     }
+    from(layout.buildDirectory.dir('generated/resources/buildInfo/ui'))
     into rootProject.file('docs/site/demo')
 }
 
