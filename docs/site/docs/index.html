@@ -42,9 +42,10 @@
       <h4>Extension Modules</h4>
       <ul>
         <li><a href="#ext-ui">WireMock Console UI</a></li>
-        <li><a href="#ext-stateful">Stateful AST Engine</a></li>
         <li><a href="#ext-netem">TCP NetEm Chaos</a></li>
         <li><a href="#ext-openapi">OpenAPI Ingestion</a></li>
+        <li><a href="#ext-casual">Casual (XATMI) Gateway</a></li>
+        <li><a href="#ext-async">Async Messaging (Kafka &amp; AMQP)</a></li>
         <li><a href="#ext-otel">OpenTelemetry &amp; Scrape</a></li>
         <li><a href="#ext-logging">JSON MDC Logging</a></li>
       </ul>
@@ -90,14 +91,14 @@
                 <td>Includes all endpoints + local dev runner</td>
               </tr>
               <tr>
-                <td><strong><code>wiremock-extension-ui</code></strong></td>
-                <td>Embedded Vanilla JS web console with stubs viewer, scenario DAG, and tester.</td>
-                <td><code>/__admin/ui/</code> (Static assets)</td>
+                <td><strong><code>wiremock-extension-common</code></strong></td>
+                <td>Shared traffic classification, boolean query evaluation, indexed journal lookup, and telemetry SPI contracts.</td>
+                <td>Shared Core SPI</td>
               </tr>
               <tr>
-                <td><strong><code>wiremock-extension-stateful</code></strong></td>
-                <td>In-memory dynamic AST simulation with correlation-id session isolation.</td>
-                <td><code>/__admin/stateful/models</code> + Filter</td>
+                <td><strong><code>wiremock-extension-ui</code></strong></td>
+                <td>Embedded Vanilla JS web console with stubs viewer, scenario DAG, async queue explorer, request journal, and Multi-Protocol Tester.</td>
+                <td><code>/__admin/ui/</code> &amp; <code>/__admin/lifecycle/*</code></td>
               </tr>
               <tr>
                 <td><strong><code>wiremock-extension-tcp-netem</code></strong></td>
@@ -108,6 +109,16 @@
                 <td><strong><code>wiremock-extension-openapi</code></strong></td>
                 <td>OAS 3.0/3.1 parser, mock data synthesizer, and live proxy recorder.</td>
                 <td><code>/__admin/openapi/import</code></td>
+              </tr>
+              <tr>
+                <td><strong><code>wiremock-extension-casual</code></strong></td>
+                <td>In-process Netty Casual (XATMI) domain gateway, stub-driven dynamic proxying, 2PC stickiness, and synthetic XA voting.</td>
+                <td><code>/__admin/casual/config</code> (TCP :7772)</td>
+              </tr>
+              <tr>
+                <td><strong><code>wiremock-extension-async</code></strong> <span class="badge blue">Beta</span></td>
+                <td>In-process Netty Kafka wire sink, AMQP/queue bridge, synthetic journal mediation, and HTTP async triggers.</td>
+                <td><code>/__admin/async/status</code>, <code>GET /__admin/async/sinks/kafka</code></td>
               </tr>
               <tr>
                 <td><strong><code>wiremock-extension-otel</code></strong></td>
@@ -131,9 +142,13 @@
         <h3>Standalone CLI Execution</h3>
         <p>WireMock discovers extensions via standard Java SPI (<code>java.util.ServiceLoader</code>). Place both JARs on the classpath:</p>
         <pre class="code-block"><code><span class="comment"># Download WireMock Standalone &amp; the Extension Bundle:</span>
-java -cp <span class="str">"wiremock-extension-bundle-1.2.0.jar:wiremock-standalone-3.12.1.jar"</span> \
+java -cp <span class="str">"wiremock-extension-bundle-1.7.0.jar:wiremock-standalone-3.12.1.jar"</span> \
   com.github.tomakehurst.wiremock.standalone.WireMockServerRunner \
   --port 8080 --verbose</code></pre>
+        <p>
+          <strong>Simplified Port Configuration Model</strong>: Extending WireMock Standalone, the primary HTTP port is passed via standard CLI program arguments (<code>--port 8080</code>). Extension listener ports are configured strictly via environment properties:
+          <code>WIREMOCK_NETEM_PORT=8081</code> for L4 NetEm ingress and <code>WIREMOCK_CASUAL_PORT=7772</code> for the Netty Casual XATMI gateway.
+        </p>
 
         <h3 id="docker" style="margin-top: 2rem;">Production Dockerfile Reference</h3>
         <p>Assemble a minimal alpine container running the unified server:</p>
@@ -141,12 +156,12 @@ java -cp <span class="str">"wiremock-extension-bundle-1.2.0.jar:wiremock-standal
 <span class="kw">WORKDIR</span> /wiremock
 
 <span class="kw">ARG</span> WIREMOCK_VERSION=3.12.1
-<span class="kw">ARG</span> BUNDLE_VERSION=1.2.0
+<span class="kw">ARG</span> BUNDLE_VERSION=1.7.0
 
 <span class="kw">RUN</span> wget -q "https://repo1.maven.org/maven2/org/wiremock/wiremock-standalone/${WIREMOCK_VERSION}/wiremock-standalone-${WIREMOCK_VERSION}.jar" -O wiremock.jar \
  &amp;&amp; wget -q "https://repo1.maven.org/maven2/io/github/mattiasgreen/wiremock-extension-bundle/${BUNDLE_VERSION}/wiremock-extension-bundle-${BUNDLE_VERSION}.jar" -O bundle.jar
 
-<span class="kw">EXPOSE</span> 8080 8081
+<span class="kw">EXPOSE</span> 8080 8081 7772
 <span class="kw">ENTRYPOINT</span> ["java", "-cp", "wiremock.jar:bundle.jar", "com.github.tomakehurst.wiremock.standalone.WireMockServerRunner", "--port", "8080"]</code></pre>
 
         <h3 id="jvm-junit" style="margin-top: 2rem;">JUnit 5 Test Embedding</h3>
@@ -155,7 +170,7 @@ java -cp <span class="str">"wiremock-extension-bundle-1.2.0.jar:wiremock-standal
           Simply add the bundle to your test dependencies:
         </p>
         <pre class="code-block"><code><span class="comment">// Gradle build.gradle</span>
-testImplementation <span class="str">'io.github.mattiasgreen:wiremock-extension-bundle:1.2.0'</span>
+testImplementation <span class="str">'io.github.mattiasgreen:wiremock-extension-bundle:1.7.0'</span>
 
 <span class="comment">// In your test class:</span>
 <span class="kw">@WireMockTest</span>(httpPort = <span class="str">8080</span>)
@@ -178,31 +193,15 @@ testImplementation <span class="str">'io.github.mattiasgreen:wiremock-extension-
             An embedded, zero-dependency web dashboard served natively under <code>http://localhost:8080/__admin/ui/</code>.
           </p>
           <ul style="margin: 0.75rem 0 1rem 1.25rem;">
-            <li><strong>Stubs Explorer</strong>: Fuzzy search by URL path, HTTP method, stub name, or tag. Filter by Active, Disabled, and Dynamic stubs.</li>
+            <li><strong>Stubs Explorer &amp; Dual-Mode Editor</strong>: Fuzzy search by URL path, HTTP method, stub name, or tag. Create and edit stubs using either the structured <strong>Form Mode</strong> or the full-featured <strong>Raw JSON Mode</strong> with live roundtrip synchronization, syntax validation, and formatted JSON indentation.</li>
             <li><strong>Scenario DAG Visualizer</strong>: Renders complex multi-step scenario transitions as interactive directed acyclic graphs with reset controls.</li>
-            <li><strong>Request Journal</strong>: Inspect captured requests with payload diffs, match explanations, and one-click cURL export.</li>
-            <li><strong>HTTP Tester</strong>: Execute test requests against stubs with real-time response rendering and execution timers.</li>
+            <li><strong>Request Journal</strong>: Inspect captured requests with payload diffs, match explanations, inline Base64 JSON decoding (<code>[Raw]</code> / <code>[Decoded]</code> toggles), and one-click cURL export.</li>
+            <li><strong>Snapshot Recording</strong>: Snapshot authentic proxied requests directly into offline static stubs with exact request body matching (<code>equalToJson</code>, <code>equalTo</code>, <code>binaryEqualTo</code>) to prevent collisions.</li>
+            <li><strong>Multi-Protocol Tester</strong>: Execute HTTP, Casual, Kafka, and AMQP test requests against stubs with real-time response rendering and execution timers.</li>
           </ul>
           <p>
-            <strong>Headless Console Proxy</strong>: The UI can also run in decoupled standalone mode (<code>java WireMockConsoleProxy.java</code>) to control remote WireMock instances in staging clusters without installing anything on the remote host.
+            <strong>Headless Console Proxy</strong>: The UI can also run in decoupled standalone mode (<code>java wiremock-extension-ui/src/main/java/com/github/mattiasgreen/wiremock/ui/WireMockConsoleProxy.java</code> or <code>./wiremock-cli/bin/wm proxy</code>) to control remote WireMock instances in staging clusters without installing anything on the remote host.
           </p>
-        </div>
-
-        <!-- Stateful Extension -->
-        <div id="ext-stateful" class="card" style="margin-bottom: 2rem;">
-          <h3>⚡ Stateful AST Engine (`wiremock-extension-stateful`)</h3>
-          <p>
-            Solves parallel test collision pitfalls. Standard WireMock scenarios mutate global singleton state. When tests execute concurrently in parallel CI workers, they overwrite each other's scenario states.
-          </p>
-          <p style="margin-top: 0.5rem;">
-            <code>wiremock-extension-stateful</code> introduces an in-memory Abstract Syntax Tree (AST) evaluator with <code>X-Correlation-Id</code> session partitioning. Each test worker gets its own isolated state world.
-          </p>
-          <pre class="code-block"><code><span class="comment">// Define model with type-safe Java DSL:</span>
-StateModel model = StateModel.named(<span class="str">"CaseManagement"</span>)
-    .initialState(<span class="str">"DRAFT"</span>)
-    .transition(<span class="str">"SUBMIT"</span>, <span class="str">"DRAFT"</span>, <span class="str">"PENDING_REVIEW"</span>)
-    .transition(<span class="str">"APPROVE"</span>, <span class="str">"PENDING_REVIEW"</span>, <span class="str">"APPROVED"</span>)
-    .invariant(<span class="str">"NoPendingTasks"</span>, expr -&gt; expr.collection(<span class="str">"tasks"</span>).noneMatch(t -&gt; t.is(<span class="str">"PENDING"</span>)));</code></pre>
         </div>
 
         <!-- NetEm Extension -->
@@ -237,7 +236,161 @@ StateModel model = StateModel.named(<span class="str">"CaseManagement"</span>)
           </p>
         </div>
 
-        <!-- OTEL Extension -->
+        <!-- Casual Extension -->
+        <div id="ext-casual" class="card" style="margin-bottom: 2rem;">
+          <h3>🏛️ Casual Domain Gateway &amp; 2PC Simulation (`wiremock-extension-casual`)</h3>
+          <p>
+            An in-process Layer 7 Tuxedo / Casual domain gateway on raw TCP (Port 7772) built on Netty. Enables end-to-end integration testing of distributed XATMI RPCs and Two-Phase Commit (2PC) transactions without heavy C++ domain brokers or JEE application servers.
+          </p>
+          <ul style="margin: 0.75rem 0 1rem 1.25rem;">
+            <li><strong>Stub-Driven Dynamic Proxying</strong>: Declare dynamic proxy routes in standard WireMock proxy stubs where <code>targetBaseUrl</code> points to <code>casual://&lt;host&gt;:&lt;port&gt;</code>. Probes stubs in-memory with microsecond latency and forwards natively socket-to-socket over TCP.</li>
+            <li><strong>Multi-Upstream 2PC / XA Stickiness</strong>: Tracks upstream connection enlistment per transaction identifier (<code>Xid</code>). Transparently routes <code>PREPARE</code>, <code>COMMIT</code>, and <code>ROLLBACK</code> frames across disparate remote domains.</li>
+            <li><strong>Human-Readable Buffer Mediation</strong>: Automatically converts Fielded buffers (<code>.FIELDED</code> / <code>CFIELD/</code>) to/from structured JSON via <code>FieldedTypeBuffer</code>, strips/restores <code>CSTRING/</code> null terminators, and records JSON text directly in the Request Journal.</li>
+            <li><strong>Synthetic XA Participant</strong>: When decoupled from upstream servers or running offline, acts as a synthetic XA Resource Manager, automatically voting <code>XA_OK</code> (or simulating chaos via <code>XAER_RMERR</code>) to complete client commit loops.</li>
+          </ul>
+          <pre class="code-block"><code><span class="comment">// 1. Configure dynamic Casual proxy route in Java:</span>
+wireMock.stubFor(post(urlMatching(<span class="str">"/__casual/services/.*"</span>))
+    .withName(<span class="str">"Billing Service Proxy"</span>)
+    .atPriority(10)
+    .withMetadata(Map.of(
+        <span class="str">"mode"</span>, <span class="str">"proxy"</span>,
+        <span class="str">"targetBaseUrl"</span>, <span class="str">"casual://billing-upstream.corp:7771"</span>))
+    .willReturn(aResponse().withStatus(200)));
+
+<span class="comment">// 2. Or import via JSON Admin API (e.g. StandaloneDevServer):</span>
+POST http://localhost:8080/__admin/mappings
+{
+  <span class="str">"name"</span>: <span class="str">"Billing Service Proxy"</span>,
+  <span class="str">"priority"</span>: 10,
+  <span class="str">"request"</span>: { <span class="str">"method"</span>: <span class="str">"POST"</span>, <span class="str">"urlPattern"</span>: <span class="str">"/__casual/services/.*"</span> },
+  <span class="str">"response"</span>: { <span class="str">"status"</span>: 200 },
+  <span class="str">"metadata"</span>: {
+    <span class="str">"mode"</span>: <span class="str">"proxy"</span>,
+    <span class="str">"protocol"</span>: <span class="str">"casual"</span>,
+    <span class="str">"targetBaseUrl"</span>: <span class="str">"casual://billing-upstream.corp:7771"</span>
+  }
+}</code></pre>
+        </div>
+
+        <!-- Async Messaging Extension -->
+        <div id="ext-async" class="card" style="margin-bottom: 2rem;">
+          <h3>📬 Asynchronous Messaging &amp; Queue Simulation (`wiremock-extension-async`) <span class="badge blue">Beta</span></h3>
+          <p>
+            Enables in-process asynchronous message broker simulation, event streaming, and hybrid HTTP-to-queue flows without launching heavyweight Docker brokers, Kafka clusters, or ZooKeeper/KRaft daemons.
+          </p>
+          <ul style="margin: 0.75rem 0 1rem 1.25rem;">
+            <li><strong>In-Process Kafka Wire Sink</strong>: Zero-dependency Netty TCP server on port 9092 implementing binary Kafka RPC framing (<code>ApiVersions</code>, <code>Metadata</code>, <code>InitProducerId</code>, <code>Produce</code>) directly compatible with official <code>org.apache.kafka.clients.producer.KafkaProducer</code>.</li>
+            <li><strong>Synthetic Journal Mediation</strong>: Inbound messages are translated into synthetic WireMock <code>ServeEvent</code> records with <code>CONSUME</code> method and <code>/__async/{protocol}/{channel}</code> URLs, appearing seamlessly in the Request Journal.</li>
+            <li><strong>AMQP 1.0 &amp; Request-Reply</strong>: In-process queue broker supporting correlation-id matching, transactional acknowledgments (<code>ack</code> / <code>nack</code> / <code>reject</code>), and polyglot XML/JSON payloads.</li>
+            <li><strong>HTTP-to-Queue Trigger Listener</strong>: <code>ServeEventListener</code> (<code>AsyncMessagePublishingListener</code>) that evaluates dynamic jsonPath templates (e.g. <code>{{jsonPath response.body '$.orderId'}}</code>) upon HTTP completion and asynchronously produces outbound messages.</li>
+            <li><strong>Dual-Broker Proxy &amp; Snapshotting</strong>: Live proxy bridging that harvests wire traffic from upstream brokers into standard offline WireMock stubs.</li>
+          </ul>
+
+          <h4 style="margin-top: 1.25rem;">Admin API Routes</h4>
+          <div class="table-wrapper" style="margin: 0.75rem 0 1.25rem;">
+            <table>
+              <thead>
+                <tr>
+                  <th>Method</th>
+                  <th>Route</th>
+                  <th>Description</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><code>GET</code></td>
+                  <td><code>/__admin/async/status</code></td>
+                  <td>Returns broker health, active sinks, connection lease counters, and consumed/published metrics.</td>
+                </tr>
+                <tr>
+                  <td><code>POST</code></td>
+                  <td><code>/__admin/async/publish</code></td>
+                  <td>Injects a synthetic outbound message into a destination queue or topic for test harness coordination.</td>
+                </tr>
+                <tr>
+                  <td><code>POST</code></td>
+                  <td><code>/__admin/async/sinks/kafka</code></td>
+                  <td>Dynamically starts or reconfigures the in-process Netty Kafka wire sink port.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p style="margin-top: 0.5rem; color: var(--text-muted); font-size: 0.92rem;">
+            All async mocks and proxy bridge rules are registered as standard WireMock <code>StubMapping</code> entries tagged under <code>metadata.async</code> inside WireMock's core <code>StubStore</code> (<code>/__admin/mappings</code>), and every consumed, published, or bridged exchange is recorded directly in the unified Request Journal (<code>/__admin/requests</code>).
+          </p>
+
+          <h4 style="margin-top: 1.25rem;">Example 1: Inbound Kafka Event Mock Stub</h4>
+          <pre class="code-block"><code>{
+  <span class="str">"name"</span>: <span class="str">"Kafka Events Sink: orders.events"</span>,
+  <span class="str">"request"</span>: {
+    <span class="str">"method"</span>: <span class="str">"CONSUME"</span>,
+    <span class="str">"urlPattern"</span>: <span class="str">"/__async/kafka/orders\\.events"</span>,
+    <span class="str">"headers"</span>: {
+      <span class="str">"Content-Type"</span>: { <span class="str">"contains"</span>: <span class="str">"application/json"</span> }
+    }
+  },
+  <span class="str">"response"</span>: {
+    <span class="str">"status"</span>: 204,
+    <span class="str">"headers"</span>: {
+      <span class="str">"X-Async-Ack"</span>: <span class="str">"ack"</span>,
+      <span class="str">"X-Async-Protocol"</span>: <span class="str">"kafka"</span>
+    }
+  },
+  <span class="str">"metadata"</span>: {
+    <span class="str">"protocol"</span>: <span class="str">"kafka"</span>,
+    <span class="str">"channel"</span>: <span class="str">"orders.events"</span>,
+    <span class="str">"ackPolicy"</span>: <span class="str">"ack"</span>
+  }
+}</code></pre>
+
+          <h4 style="margin-top: 1.25rem;">Example 2: AMQP 1.0 Request-Reply with Polyglot XML-in-JSON</h4>
+          <pre class="code-block"><code>{
+  <span class="str">"name"</span>: <span class="str">"AMQP Payments: Request-Reply"</span>,
+  <span class="str">"request"</span>: {
+    <span class="str">"method"</span>: <span class="str">"CONSUME"</span>,
+    <span class="str">"urlPattern"</span>: <span class="str">"/__async/amqp/payments\\.requests"</span>,
+    <span class="str">"headers"</span>: {
+      <span class="str">"x-currency"</span>: { <span class="str">"equalTo"</span>: <span class="str">"EUR"</span> }
+    }
+  },
+  <span class="str">"response"</span>: {
+    <span class="str">"status"</span>: 200,
+    <span class="str">"headers"</span>: {
+      <span class="str">"Content-Type"</span>: <span class="str">"application/json; charset=utf-8"</span>,
+      <span class="str">"X-Async-Correlation-Id"</span>: <span class="str">"{{request.headers.X-Async-Correlation-Id}}"</span>,
+      <span class="str">"X-Async-Reply-Channel"</span>: <span class="str">"payments.replies"</span>
+    },
+    <span class="str">"body"</span>: <span class="str">"{\"status\":\"SETTLED\",\"rawIsoXml\":\"&lt;Document xmlns=\\\"urn:iso:std:iso:20022:tech:xsd:pacs.008.001.08\\\"&gt;&lt;GrpHdr&gt;&lt;MsgId&gt;EUR-992144&lt;/MsgId&gt;&lt;/GrpHdr&gt;&lt;/Document&gt;\"}"</span>
+  },
+  <span class="str">"metadata"</span>: {
+    <span class="str">"protocol"</span>: <span class="str">"amqp"</span>,
+    <span class="str">"channel"</span>: <span class="str">"payments.requests"</span>
+  }
+}</code></pre>
+
+          <h4 style="margin-top: 1.25rem;">Example 3: HTTP-to-Queue Async Trigger Action</h4>
+          <pre class="code-block"><code>{
+  <span class="str">"name"</span>: <span class="str">"HTTP Order API triggering Kafka Event"</span>,
+  <span class="str">"request"</span>: {
+    <span class="str">"method"</span>: <span class="str">"POST"</span>,
+    <span class="str">"url"</span>: <span class="str">"/api/v1/orders"</span>
+  },
+  <span class="str">"response"</span>: {
+    <span class="str">"status"</span>: 201,
+    <span class="str">"body"</span>: <span class="str">"{\"orderId\": \"ORD-7718\", \"state\": \"CREATED\"}"</span>
+  },
+  <span class="str">"postServeActions"</span>: [
+    {
+      <span class="str">"name"</span>: <span class="str">"asyncPublish"</span>,
+      <span class="str">"parameters"</span>: {
+        <span class="str">"protocol"</span>: <span class="str">"kafka"</span>,
+        <span class="str">"destination"</span>: <span class="str">"orders.events"</span>,
+        <span class="str">"payloadTemplate"</span>: <span class="str">"{\"eventType\": \"OrderCreated\", \"orderId\": \"{{jsonPath response.body '$.orderId'}}\"}"</span>
+      }
+    }
+  ]
+}</code></pre>
+        </div>
         <div id="ext-otel" class="card" style="margin-bottom: 2rem;">
           <h3>📊 OpenTelemetry &amp; Metrics (`wiremock-extension-otel`)</h3>
           <p>
@@ -304,7 +457,7 @@ StateModel model = StateModel.named(<span class="str">"CaseManagement"</span>)
           <div class="card">
             <h3>Flake-Free Parallel CI Pipelines</h3>
             <p>
-              By passing <code>X-Correlation-Id: ${testRunId}</code> on all HTTP requests, 50 parallel test runners can mutate stateful workflows against a single shared WireMock server without race conditions or state collisions.
+              By parameterizing native WireMock scenarios by correlation or entity ID (e.g. <code>CaseLifecycle-${caseId}</code>) and filtering journal lookups via <code>X-Correlation-Id</code>, 50 parallel test runners execute multi-step workflows against a single shared WireMock server without race conditions or state collisions.
             </p>
           </div>
           <div class="card">

@@ -2,6 +2,24 @@
  * Central UI reactive state store.
  * Holds active data collections, selection pointers, filters, and inspector mode toggles.
  */
+import { requestJournal } from './request-journal.js';
+import { stubCatalog, setCatalogOriginResolver } from './stub-catalog.js';
+
+export const uiActions = {
+  selectStub: null,
+  renderStubList: null,
+  renderJournal: null,
+  loadData: null,
+  loadJournal: null,
+  setTesterRequestPayload: null,
+  renderLocalHeaderChips: null
+};
+
+export function registerUiActions(partial) {
+  if (partial && typeof partial === 'object') {
+    Object.assign(uiActions, partial);
+  }
+}
 
 export function parseTargetUrl(rawUrl) {
   if (!rawUrl || !rawUrl.trim()) return null;
@@ -125,36 +143,74 @@ export const state = {
   apiBaseUrl: initialTarget,
   targetConfig: parseTargetUrl(initialTarget),
   connectionStrategy: initialStrategy,
-  currentStubs: [],
-  disabledStubs: [],
-  selectedStubId: null,
+  demoMode: false,
+  get currentStubs() {
+    return stubCatalog.getAll();
+  },
+  set currentStubs(val) {
+    stubCatalog.setMappings(val);
+  },
+  get selectedStubId() {
+    return stubCatalog.getSelectedStubId();
+  },
+  set selectedStubId(val) {
+    stubCatalog.setSelectedStubId(val);
+  },
   selectedProject: null, // null means all projects
-  statusFilter: 'all',   // 'all' | 'active' | 'disabled' | 'dynamic'
-  selectedStubIds: new Set(),
-  statefulModels: [],
-  currentRequests: [],
-  journalVerdictFilter: 'all', // 'all' | 'proxied' | 'stub' | 'stateful' | 'unmatched'
+  statusFilter: 'all',   // 'all' | 'active' | 'disabled'
+  get selectedStubIds() {
+    return stubCatalog.selectedIds;
+  },
+  set selectedStubIds(val) {
+    stubCatalog.replaceSelectedIds(val);
+  },
+  contextStub: null,
+  journalMeta: null,
+  journalServerFiltered: false,
+  get currentRequests() {
+    return requestJournal.getRequests();
+  },
+  set currentRequests(val) {
+    requestJournal.setRequests(val, this.journalMeta || null, Boolean(this.journalServerFiltered));
+  },
+  journalVerdictFilter: 'all', // 'all' | 'proxied' | 'stub' | 'unmatched'
+  journalProtocolFilter: 'all', // 'all' | 'http' | 'kafka' | 'amqp' | 'casual'
   journalTimeRange: 'all',     // 'all' | '5m' | '15m' | '1h' | '24h' | 'custom'
   journalSince: null,
   journalUntil: null,
+  journalCurrentPage: 1,
   expandedRequestId: null,
   journalLimit: 100,
   allScenarios: [],
   testerHistory: [],
   testerHistoryCollapsed: false,
+  testerProtocol: 'http',
+  testerHistoryProtocolFilter: 'all',
   testerViewMode: 'highlighted',
   lastRawResponseBody: '',
+  lastResponseHeaders: '',
   activeInspectorTab: 'response',
   activeTab: 'tab-stub-detail',
   isSyncingRoute: false,
+  queuesDestinations: [],
+  queuesSelectedDestinationId: null,
+  queuesProtocolFilter: 'all',
+  queuesChannelSearchQuery: '',
+  queuesMessages: [],
+  queuesSearchQuery: '',
+  queuesSelectedMessageId: null,
+  queuesAutoPoll: false,
+  queuesBrokerConnections: [],
   capabilities: {
     core: true,
     lifecycle: true,
-    stateful: true,
     netem: true,
-    metrics: true
+    metrics: true,
+    casual: true
   },
   capabilitiesDetected: false,
   backendVersionInfo: null
 };
+
+setCatalogOriginResolver(getWireMockUri);
 

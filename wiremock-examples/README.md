@@ -57,33 +57,55 @@ The `wiremock-examples` module includes an end-to-end 3-node banking reference h
 
 #### Walkthrough Scenario:
 1. **Live Proxy Recording**: SUT submits application and confirms purchase with live backend servers. WireMock captures all HTTP calls and binary `CASUAL` `OK` frames into the unified request journal.
-2. **1-Click Harvest & Flip**: With one click in the Web UI, captured sessions are harvested into deterministic stubs, and project routes instantly switch from `LIVE PROXY` to `STUBS MODE`.
+2. **Journal Snapshot & Bulk Enable/Disable**: In the Web UI Request Journal, click **Snapshot Filtered** (`#btn-journal-snapshot-filtered`) to harvest captured proxied calls into deterministic parked stubs (`priority >= 100`), then use the Stubs Explorer bulk enable/disable controls to activate the captured stubs and park the live proxy routes.
 3. **100% Offline Replay**: The upstream backend server is terminated completely. Replaying the identical application and purchase journey succeeds 100% from local stubs with local 2PC transaction synthesis.
+
+## Integration & Recording Test Suites
+
+| Test Suite | Focus |
+| :--- | :--- |
+| **`CaseSystemIntegrationTest`** | Stateful Case Management FSM lifecycle, parallel scenario isolation, journal verification, and Playwright DAG visualizer checks. |
+| **`BankingProgressiveSimulationTest` & `BankingProgressiveSimulationPlaywrightTest`** | 3-node HTTP + Casual XATMI 2PC progressive simulation from live proxying to 100% offline stub replay (API & Playwright Web UI). |
+| **`NetEmResilienceParallelIntegrationTest`** | Concurrent Resilience4j CircuitBreaker and Retry verification against `wiremock-extension-tcp-netem` L4 fault injection. |
+| **`EmbeddedArtemisAmqpIntegrationTest`** | End-to-end AMQP 1.0 messaging bridge and Qpid ProtonJ2 client verification against an embedded ActiveMQ Artemis broker. |
+| **`AsyncMessagingBundleIntegrationTest`** | In-process Kafka Netty wire sink, HTTP-to-async triggers, and synthetic journal mediation using `wiremock-extension-async`. |
+| **`CrossExtensionSynergyIntegrationTest`** | Full-suite integration combining `wiremock-extension-async` triggers, `wiremock-extension-journal` Zstandard dictionary compression, and core WireMock stubs. |
+| **`ExampleStubsBundleTest`** | Validates importing and invoking the checked-in `example-stubs.json` and `casual-proxy-stub.json` bundles against a live `WireMockServer`. |
+| **`BankingDemoVideoRecordingTest`** | Tagged `@Tag("recording")` Playwright harness recording the WebM tour for the 3-node Banking Progressive Simulation. |
 
 ## Running the Examples
 
 ```bash
-# Run the integration test suite
+# Run all integration test suites
 ./gradlew :wiremock-examples:test
+
+# Record the Banking Progressive Simulation WebM demo video tour
+./gradlew :wiremock-examples:recordDemoVideos
 ```
 
 ## Example Stubs Bundle
 
-A standalone copy-pasteable WireMock stubs bundle is provided in [`example-stubs.json`](example-stubs.json). It defines clean baseline sample stubs (`GET /api/v1/users`, `POST /api/v1/orders`, `GET /api/v1/slow`, and `GET /api/v1/error`) without pre-populating servers by default.
+A standalone copy-pasteable WireMock stubs bundle is provided in [`example-stubs.json`](example-stubs.json), alongside an individual ready-made Casual proxy stub in [`casual-proxy-stub.json`](casual-proxy-stub.json). It defines clean baseline sample stubs (`GET /api/v1/users`, `POST /api/v1/orders`, `GET /api/v1/slow`, `GET /api/v1/error`, and a dynamic Casual upstream proxy mapping `POST /__casual/services/.*`) without pre-populating servers by default.
 
 ### Importing Example Stubs
 
 #### Option A: Via cURL (WireMock Admin API)
 ```bash
+# Import the full bundle
 curl -X POST http://localhost:8080/__admin/mappings/import \
   -H "Content-Type: application/json" \
   -d @wiremock-examples/example-stubs.json
+
+# Or import only the Casual dynamic proxy stub
+curl -X POST http://localhost:8080/__admin/mappings \
+  -H "Content-Type: application/json" \
+  -d @wiremock-examples/casual-proxy-stub.json
 ```
 
 #### Option B: Via WireMock Console Web UI
 1. Navigate to the Web UI at [http://localhost:8080/__admin/ui/](http://localhost:8080/__admin/ui/).
-2. Click **Import Spec / Bundle** in the top navigation bar.
-3. Switch to the **WireMock Bundle** tab.
+2. Click **📥 Import** in the Stubs sidebar.
+3. Switch to the **📦 WireMock JSON Bundle** tab.
 4. Paste the JSON bundle contents below and click **Import Bundle**.
 
 ### Copy-Pasteable Bundle JSON
@@ -164,6 +186,24 @@ curl -X POST http://localhost:8080/__admin/mappings/import \
           "Content-Type": "application/json"
         },
         "body": "{\"error\":\"Internal Server Error\",\"code\":500}"
+      }
+    },
+    {
+      "id": "10000000-0000-0000-0000-000000000005",
+      "name": "Casual Upstream Dynamic Proxy",
+      "priority": 10,
+      "request": {
+        "method": "POST",
+        "urlPattern": "/__casual/services/.*"
+      },
+      "response": {
+        "status": 200
+      },
+      "metadata": {
+        "project": "Billing Platform",
+        "mode": "proxy",
+        "protocol": "casual",
+        "targetBaseUrl": "casual://127.0.0.1:7771"
       }
     }
   ],

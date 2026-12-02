@@ -7,7 +7,6 @@ import com.github.tomakehurst.wiremock.WireMockServer;
 import com.github.tomakehurst.wiremock.core.WireMockConfiguration;
 import com.microsoft.playwright.Browser;
 import com.microsoft.playwright.BrowserContext;
-import com.microsoft.playwright.BrowserType;
 import com.microsoft.playwright.Locator;
 import com.microsoft.playwright.Page;
 import com.microsoft.playwright.Playwright;
@@ -50,9 +49,8 @@ class UiVanillaWireMockPlaywrightTest {
         // 2. Start WireMockConsoleProxy pointing to the vanilla instance
         proxy = new WireMockConsoleProxy(vanillaWireMock.baseUrl(), 0);
 
-        // 3. Launch headless browser
-        playwright = Playwright.create();
-        browser = playwright.chromium().launch(new BrowserType.LaunchOptions().setHeadless(true));
+        // 3. Reuse shared headless browser
+        browser = AbstractUiPlaywrightTest.getSharedBrowser();
         context = browser.newContext(new Browser.NewContextOptions().setViewportSize(1280, 800));
         page = context.newPage();
 
@@ -68,12 +66,6 @@ class UiVanillaWireMockPlaywrightTest {
     void tearAll() {
         if (context != null) {
             context.close();
-        }
-        if (browser != null) {
-            browser.close();
-        }
-        if (playwright != null) {
-            playwright.close();
         }
         if (proxy != null) {
             proxy.stop();
@@ -100,31 +92,31 @@ class UiVanillaWireMockPlaywrightTest {
         stubCards.first().click();
         page.waitForSelector("#stub-detail-view:not(.hidden)");
 
-        // 2. Verify Lifecycle controls degrade gracefully with tooltips
+        // 2. Verify Priority-Tier Parking & Filtering work natively on vanilla WireMock
         Locator btnToggle = page.locator("#btn-toggle-stub");
-        assertThat(btnToggle.isDisabled()).isTrue();
-        assertThat(btnToggle.getAttribute("class")).contains("cap-disabled");
-        assertThat(btnToggle.getAttribute("title")).contains("requires wiremock-extension-ui lifecycle endpoint");
+        assertThat(btnToggle.isDisabled()).isFalse();
+        assertThat(btnToggle.getAttribute("class")).doesNotContain("cap-disabled");
 
         Locator filterDisabled = page.locator("#btn-filter-disabled");
-        assertThat(filterDisabled.isDisabled()).isTrue();
-        assertThat(filterDisabled.getAttribute("class")).contains("cap-disabled");
-        assertThat(filterDisabled.getAttribute("title")).contains("requires wiremock-extension-ui lifecycle endpoint");
+        assertThat(filterDisabled.isDisabled()).isFalse();
+        assertThat(filterDisabled.getAttribute("class")).doesNotContain("cap-disabled");
 
-        // 3. Verify Stateful controls degrade gracefully
-        Locator filterDynamic = page.locator("#btn-filter-dynamic");
-        assertThat(filterDynamic.isDisabled()).isTrue();
-        assertThat(filterDynamic.getAttribute("class")).contains("cap-disabled");
-        assertThat(filterDynamic.getAttribute("title")).contains("requires wiremock-extension-stateful");
+        // Toggle /api/hello to parked (priority 100) and back to active (priority 5) natively
+        btnToggle.click();
+        page.waitForSelector("#detail-lifecycle-state:has-text('DISABLED')");
+        assertThat(page.locator("#detail-priority").textContent().trim()).isEqualTo("100");
+        page.locator("#btn-toggle-stub").click();
+        page.waitForSelector("#detail-lifecycle-state:has-text('ACTIVE')");
 
-        // 4. Verify top-left UI version badge shows build commit & ISO timestamp even against vanilla WireMock
+        // 3. Verify top-left UI version badge shows build commit & ISO timestamp even against vanilla WireMock
         page.waitForFunction("() => document.getElementById('app-version-badge')?.textContent?.includes('T')");
         String uiBadgeText = page.locator("[data-testid='app-version-badge']").textContent();
         assertThat(uiBadgeText).contains(" · ").contains("Z");
 
-        // 5. Verify Target Host capability matrix reports 1/5 active (Core only) and no backend plugin versions
+        // 4. Verify Settings modal Target tab capability matrix reports Core active and optional extensions disabled
         page.locator("#btn-target-host").click();
-        page.waitForSelector("#target-host-modal:not(.hidden)");
+        page.waitForSelector("#modal-settings:not(.hidden)");
+        page.waitForSelector("#settings-panel-target:not(.hidden)");
         page.waitForSelector(".capability-row");
 
         Locator capRows = page.locator(".capability-row");
@@ -138,14 +130,11 @@ class UiVanillaWireMockPlaywrightTest {
         assertThat(page.locator("[data-testid='cap-version-lifecycle']").count())
                 .isEqualTo(0);
 
-        Locator statefulBadge = page.locator("[data-testid='cap-badge-stateful']");
-        assertThat(statefulBadge.textContent()).isEqualTo("Not Installed");
-
         Locator netemBadge = page.locator("[data-testid='cap-badge-netem']");
         assertThat(netemBadge.textContent()).isEqualTo("Not Installed");
 
-        page.locator("#btn-close-target-host").click();
-        assertThat(page.locator("#target-host-modal").isHidden()).isTrue();
+        page.locator("#btn-close-settings-modal").click();
+        assertThat(page.locator("#modal-settings").isHidden()).isTrue();
 
         // 5. Verify HTTP Tester executes against vanilla WireMock
         page.locator("#nav-tab-tester").click();
@@ -166,14 +155,14 @@ class UiVanillaWireMockPlaywrightTest {
         assertThat(journalRows.count()).isGreaterThanOrEqualTo(1);
         assertThat(journalRows.first().textContent()).contains("/api/hello");
 
-        // Expand journal row and verify freeze button is disabled with tooltip
+        // Expand journal row and verify snapshot button is disabled with tooltip
         journalRows.first().click();
         page.waitForSelector(".journal-detail-row");
 
-        Locator freezeBtn = page.locator(".btn-freeze-req");
-        assertThat(freezeBtn.isDisabled()).isTrue();
-        assertThat(freezeBtn.getAttribute("class")).contains("cap-disabled");
-        assertThat(freezeBtn.getAttribute("title")).contains("requires wiremock-extension-ui lifecycle endpoint");
+        Locator snapshotBtn = page.locator(".btn-snapshot-req");
+        assertThat(snapshotBtn.isDisabled()).isTrue();
+        assertThat(snapshotBtn.getAttribute("class")).contains("cap-disabled");
+        assertThat(snapshotBtn.getAttribute("title")).contains("requires wiremock-extension-ui lifecycle endpoint");
 
         // 7. Verify zero unhandled JavaScript errors occurred throughout the entire flow
         assertThat(pageErrors).isEmpty();

@@ -1,19 +1,34 @@
 /**
  * Multi-selection and bulk operations toolbar.
- * Endpoints: POST /__admin/stubs/bulk
+ * Native priority parking/deletion via /__admin/mappings/{id}.
  */
-import { state } from './state.js';
+import { state, uiActions } from './state.js';
 import { elements } from './dom.js';
-import { bulkStubs, loadData } from './api.js';
+import { confirmDialog, showToast } from './dialog.js';
+import { bulkStubs } from './api.js';
+import { stubCatalog } from './stub-catalog.js';
 import { exportStubs } from './import-export.js';
-import { renderStubList } from './stubs.js';
+
+export function getCurrentlyVisibleStubs() {
+  const search = (elements.searchBox && elements.searchBox.value) || '';
+  return stubCatalog.query({
+    search,
+    status: state.statusFilter
+  });
+}
+
+export function getVisibleSelectedStubIds() {
+  const visible = getCurrentlyVisibleStubs();
+  return visible.filter(s => state.selectedStubIds.has(s.id)).map(s => s.id);
+}
 
 export function updateBulkToolbar() {
   const bar = document.getElementById('bulk-actions-bar');
   const countEl = document.getElementById('bulk-selected-count');
   const selectAllChk = document.getElementById('chk-select-all');
 
-  const count = state.selectedStubIds.size;
+  const visibleSelectedIds = getVisibleSelectedStubIds();
+  const count = visibleSelectedIds.length;
   if (!bar) return;
 
   if (count > 0) {
@@ -23,7 +38,6 @@ export function updateBulkToolbar() {
     bar.classList.add('hidden');
   }
 
-  // Update master checkbox state
   if (selectAllChk) {
     const allVisible = getCurrentlyVisibleStubs();
     if (allVisible.length > 0 && allVisible.every(s => state.selectedStubIds.has(s.id))) {
@@ -39,29 +53,6 @@ export function updateBulkToolbar() {
   }
 }
 
-export function getCurrentlyVisibleStubs() {
-  const filter = (elements.searchBox && elements.searchBox.value || '').toLowerCase().trim();
-  const allStubs = [...state.currentStubs, ...state.disabledStubs];
-
-  return allStubs.filter(s => {
-    const isDisabled = state.disabledStubs.some(d => d.id === s.id);
-    if (state.statusFilter === 'active' && isDisabled) return false;
-    if (state.statusFilter === 'disabled' && !isDisabled) return false;
-
-    if (state.selectedProject) {
-      const proj = (s.metadata && s.metadata.project) ? String(s.metadata.project) : 'Ungrouped';
-      if (proj !== state.selectedProject) return false;
-    }
-
-    if (!filter) return true;
-    const method = (s.request && s.request.method ? s.request.method : 'ANY').toLowerCase();
-    const url = (s.request && (s.request.url || s.request.urlPath || s.request.urlPathTemplate || ''))
-      .toLowerCase();
-    const name = (s.name || '').toLowerCase();
-    return method.includes(filter) || url.includes(filter) || name.includes(filter);
-  });
-}
-
 export function handleSelectAllToggle(checked) {
   const visible = getCurrentlyVisibleStubs();
   if (checked) {
@@ -69,7 +60,7 @@ export function handleSelectAllToggle(checked) {
   } else {
     visible.forEach(s => state.selectedStubIds.delete(s.id));
   }
-  renderStubList();
+  if (uiActions.renderStubList) uiActions.renderStubList();
   updateBulkToolbar();
 }
 
@@ -82,27 +73,36 @@ export function handleStubCheckboxClick(stubId, isChecked) {
   updateBulkToolbar();
 }
 
-export function executeBulkAction(action) {
-  const ids = Array.from(state.selectedStubIds);
+export async function executeBulkAction(action) {
+  const ids = getVisibleSelectedStubIds();
   if (ids.length === 0) return;
 
   if (action === 'export') {
-    exportStubs('selected');
+    exportStubs('selected', ids);
     return;
   }
 
   if (action === 'delete') {
-    if (!confirm(`Are you sure you want to permanently delete ${ids.length} selected stubs?`)) {
+    const outcome = await confirmDialog({
+      title: 'Delete Selected Stubs',
+      message: `Are you sure you want to permanently delete ${ids.length} selected stub(s)?`,
+      confirmLabel: 'Delete',
+      cancelLabel: 'Cancel',
+      danger: true
+    });
+    if (outcome !== 'confirm') {
       return;
     }
   }
 
-  return bulkStubs(action, ids)
-    .then(() => {
-      state.selectedStubIds.clear();
-      return loadData();
-    })
-    .catch(err => {
-      alert(`Bulk ${action} failed: ${err.message}`);
-    });
+  try {
+    await bulkStubs(action, ids);
+    ids.forEach(id => state.selectedStubIds.delete(id));
+    if (uiActions.loadData) {
+      await uiActions.loadData();
+    }
+    showToast(`Bulk ${action}: updated ${ids.length} stub(s)`, { type: 'success' });
+  } catch (err) {
+    showToast(`Bulk ${action} failed: ${err.message}`, { type: 'error' });
+  }
 }

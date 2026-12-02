@@ -1,24 +1,74 @@
 /**
- * WireMock Admin API client and asynchronous data loader.
- * Endpoints: /__admin/mappings, /__admin/requests, /__admin/scenarios, /__admin/stubs/*
+ * Pure WireMock Admin API client.
+ * Zero DOM dependencies, zero XHR fallback, and lazy on-demand Demo Mode loading.
  */
 import { state } from './state.js';
-import { elements } from './dom.js';
-import { renderStubList } from './stubs.js';
-import { renderJournal } from './journal.js';
-import { renderScenarios } from './scenarios.js';
-import { renderProjectSelector, updateFilterCounts } from './projects.js';
-import { updateBulkToolbar } from './bulk-actions.js';
-import {
-  parseHeadersInput,
-  updateTesterRoute,
-  displaySentRequest,
-  displayResponseResult,
-  saveTesterHistoryItem,
-  loadTesterHistoryFromStorage
-} from './tester.js';
-import { applyRouteFromUrl } from './router.js';
 import { detectCapabilities } from './capabilities.js';
+import {
+  stubCatalog,
+  PRIORITY_ACTIVE_PROXY,
+  PRIORITY_ACTIVE_STUB,
+  PRIORITY_PARKED,
+  isProxyStub,
+  isStubParked
+} from './stub-catalog.js';
+
+let demoBackendInstance = null;
+let demoLoadPromise = null;
+let startupDemoPromise = null;
+let onDemoActivated = null;
+
+export function registerDemoFallbackHandler(cb) {
+  onDemoActivated = typeof cb === 'function' ? cb : null;
+}
+
+export function isExplicitDemoStartup() {
+  if (typeof window === 'undefined') return false;
+  const params = new URLSearchParams(window.location.search || '');
+  if (params.get('demo') === 'true' || params.get('demo') === '1') return true;
+  if (params.get('demo') === 'false') return false;
+  if (window.location.protocol === 'file:') return true;
+  if (window.location.hostname && window.location.hostname.endsWith('github.io')) {
+    return !(params.get('wiremock') || params.get('target'));
+  }
+  return false;
+}
+
+async function loadDemoBackendModule() {
+  if (demoBackendInstance) return demoBackendInstance;
+  if (!demoLoadPromise) {
+    demoLoadPromise = import('./demo-backend.js')
+      .then(mod => {
+        demoBackendInstance = mod.demoBackend;
+        return demoBackendInstance;
+      })
+      .finally(() => {
+        demoLoadPromise = null;
+      });
+  }
+  return demoLoadPromise;
+}
+
+export async function enableDemoMode() {
+  const instance = await loadDemoBackendModule();
+  instance.setDemoMode(true);
+  state.demoMode = true;
+  if (typeof onDemoActivated === 'function') {
+    onDemoActivated();
+  }
+  return instance;
+}
+
+export function disableDemoMode() {
+  if (demoBackendInstance) {
+    demoBackendInstance.setDemoMode(false);
+  }
+  state.demoMode = false;
+}
+
+export function isDemoModeActive() {
+  return Boolean(state.demoMode || (demoBackendInstance && demoBackendInstance.isDemoMode()));
+}
 
 export function apiUrl(endpoint) {
   if (!endpoint) return '';
@@ -32,7 +82,30 @@ export function apiUrl(endpoint) {
   return clean;
 }
 
-export function doFetch(url, options = {}) {
+export async function doFetch(url, options = {}) {
+  const isTargetingRemote = Boolean(state.targetConfig);
+
+  if (!demoBackendInstance) {
+    if (!isTargetingRemote && isExplicitDemoStartup()) {
+      if (!startupDemoPromise) {
+        startupDemoPromise = enableDemoMode().finally(() => {
+          startupDemoPromise = null;
+        });
+      }
+      await startupDemoPromise;
+    } else if (state.demoMode) {
+      await loadDemoBackendModule();
+    }
+  }
+
+  const isAbsoluteExternal = typeof url === 'string' &&
+    (url.startsWith('http://') || url.startsWith('https://')) &&
+    (typeof window === 'undefined' || !window.location || !url.startsWith(window.location.origin));
+
+  if (isDemoModeActive() && demoBackendInstance && !isTargetingRemote && !isAbsoluteExternal) {
+    return demoBackendInstance.handleRequest(url, options);
+  }
+
   const targetUrl = apiUrl(url);
   const headers = Object.assign({}, options.headers || {});
   if (state.connectionStrategy === 'proxy' && state.targetConfig) {
@@ -43,84 +116,36 @@ export function doFetch(url, options = {}) {
     }
   }
   const fetchOptions = Object.assign({}, options, { headers });
-
-  if (typeof fetch !== 'undefined') {
-    return fetch(targetUrl, fetchOptions);
-  }
-  return new Promise((resolve, reject) => {
-    try {
-      const xhr = new XMLHttpRequest();
-      xhr.open(fetchOptions.method || 'GET', targetUrl);
-      if (fetchOptions.headers) {
-        Object.entries(fetchOptions.headers).forEach(([k, v]) => xhr.setRequestHeader(k, v));
-      }
-      xhr.onload = () => {
-        const respHeaders = {
-          forEach(cb) {
-            const raw = xhr.getAllResponseHeaders() || '';
-            raw.trim().split(/[\r\n]+/).forEach(line => {
-              const parts = line.split(': ');
-              if (parts.length >= 2) cb(parts.slice(1).join(': '), parts[0]);
-            });
-          }
-        };
-        resolve({
-          status: xhr.status,
-          statusText: xhr.statusText,
-          headers: respHeaders,
-          text: () => Promise.resolve(xhr.responseText),
-          json: () => Promise.resolve(JSON.parse(xhr.responseText)),
-          ok: xhr.status >= 200 && xhr.status < 300
-        });
-      };
-      xhr.onerror = () => reject(new Error('Network error from ' + targetUrl));
-      xhr.send(fetchOptions.body || null);
-    } catch (err) {
-      reject(err);
-    }
-  });
+  return fetch(targetUrl, fetchOptions);
 }
 
 export function apiGet(endpoint) {
-  return doFetch(endpoint, { method: 'GET' }).then(res => {
+  return doFetch(endpoint).then(res => {
     if (!res.ok) throw new Error(`HTTP ${res.status} from ${endpoint}`);
     return res.json();
   });
 }
 
-export function apiPost(endpoint, body = {}) {
-  return doFetch(endpoint, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: typeof body === 'string' ? body : JSON.stringify(body)
-  }).then(res => {
+export function apiPost(endpoint, payload = null) {
+  const opts = { method: 'POST' };
+  if (payload !== null) {
+    opts.headers = { 'Content-Type': 'application/json' };
+    opts.body = typeof payload === 'string' ? payload : JSON.stringify(payload);
+  }
+  return doFetch(endpoint, opts).then(res => {
     if (!res.ok) throw new Error(`HTTP ${res.status} from ${endpoint}`);
-    return res.text().then(text => {
-      if (!text || !text.trim()) return {};
-      try {
-        return JSON.parse(text);
-      } catch {
-        return {};
-      }
-    });
+    return res.status === 204 ? {} : res.json().catch(() => ({}));
   });
 }
 
-export function apiPut(endpoint, body = {}) {
+export function apiPut(endpoint, payload) {
   return doFetch(endpoint, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
-    body: typeof body === 'string' ? body : JSON.stringify(body)
+    body: typeof payload === 'string' ? payload : JSON.stringify(payload)
   }).then(res => {
     if (!res.ok) throw new Error(`HTTP ${res.status} from ${endpoint}`);
-    return res.text().then(text => {
-      if (!text || !text.trim()) return {};
-      try {
-        return JSON.parse(text);
-      } catch {
-        return {};
-      }
-    });
+    return res.json().catch(() => ({}));
   });
 }
 
@@ -131,347 +156,196 @@ export function apiDelete(endpoint) {
   });
 }
 
-export function loadMappings() {
-  return apiGet('/__admin/mappings')
-    .then(data => {
-      state.currentStubs = data.mappings || [];
-    })
-    .catch(err => {
-      if (elements.stubList) {
-        elements.stubList.innerHTML = `<div class="empty-state text-error">Failed to load stubs: ${err.message}</div>`;
-      }
-    });
+export function buildToggledStubPayload(stub, forceParked = null) {
+  const payload = JSON.parse(JSON.stringify(stub || {}));
+  delete payload._disabled;
+
+  const targetParked = forceParked !== null ? Boolean(forceParked) : !isStubParked(stub);
+  const meta = payload.metadata && typeof payload.metadata === 'object' ? { ...payload.metadata } : {};
+  const defaultActivePriority = isProxyStub(stub) ? PRIORITY_ACTIVE_PROXY : PRIORITY_ACTIVE_STUB;
+
+  if (targetParked) {
+    if (
+      typeof stub.priority === 'number' &&
+      stub.priority < PRIORITY_PARKED &&
+      stub.priority !== defaultActivePriority
+    ) {
+      meta.previousPriority = stub.priority;
+    }
+    payload.priority = PRIORITY_PARKED;
+  } else {
+    const prev = meta.previousPriority;
+    const restored =
+      typeof prev === 'number' && prev > 0 && prev < PRIORITY_PARKED ? prev : defaultActivePriority;
+    delete meta.previousPriority;
+    payload.priority = restored;
+  }
+
+  if (Object.keys(meta).length > 0) {
+    payload.metadata = meta;
+  } else {
+    delete payload.metadata;
+  }
+  return payload;
 }
 
-export function loadDisabledStubs() {
-  return apiGet('/__admin/stubs/disabled')
-    .then(data => {
-      state.disabledStubs = data.mappings || [];
-    })
-    .catch(err => {
-      // In case endpoint is not available or empty
-      state.disabledStubs = [];
-    });
+async function resolveStubById(stubId) {
+  const cached = stubCatalog.getById(stubId);
+  if (cached) return cached;
+  return apiGet(`/__admin/mappings/${stubId}`);
 }
 
-export function toggleStubState(stubId) {
-  return apiPost(`/__admin/stubs/${stubId}/toggle`);
+export async function toggleStubState(stubId) {
+  const stub = await resolveStubById(stubId);
+  const updated = buildToggledStubPayload(stub);
+  return apiPut(`/__admin/mappings/${stubId}`, updated);
 }
 
 export function deleteStubMapping(stubId) {
-  // Try /__admin/stubs/${stubId} first (cleans up active and disabled), fallback to mappings
-  return apiDelete(`/__admin/stubs/${stubId}`)
-    .catch(() => apiDelete(`/__admin/mappings/${stubId}`).catch(() => bulkStubs('delete', [stubId])));
+  return apiDelete(`/__admin/mappings/${stubId}`);
 }
 
 export function saveStubMapping(stubId, stubData) {
-  // Use /__admin/stubs/${stubId} which supports both active and disabled stubs safely
-  return apiPut(`/__admin/stubs/${stubId}`, stubData)
-    .catch(err => {
-      // Fallback to core /__admin/mappings/${stubId} if stubs endpoint unavailable
-      return apiPut(`/__admin/mappings/${stubId}`, stubData);
-    });
+  return apiPut(`/__admin/mappings/${stubId}`, stubData);
 }
 
 export function createStubMapping(stubData) {
   return apiPost('/__admin/mappings', stubData);
 }
 
-export function bulkStubs(action, ids) {
-  return apiPost('/__admin/stubs/bulk', { action, ids });
+export async function bulkStubs(action, ids) {
+  const targetIds = Array.isArray(ids) ? ids.filter(Boolean) : [];
+  if (action === 'delete') {
+    await Promise.all(targetIds.map(id => deleteStubMapping(id)));
+    return { action, processed: targetIds.length };
+  }
+  if (action === 'disable' || action === 'enable') {
+    const wantParked = action === 'disable';
+    let processed = 0;
+    await Promise.all(
+      targetIds.map(async id => {
+        const stub = await resolveStubById(id);
+        if (isStubParked(stub) === wantParked) return;
+        await saveStubMapping(id, buildToggledStubPayload(stub, wantParked));
+        processed++;
+      })
+    );
+    return { action, processed };
+  }
+  throw new Error(`Unsupported bulk action: ${action}`);
 }
 
 export function importMappings(payload) {
   return apiPost('/__admin/mappings/import', payload);
 }
 
-export function loadJournal() {
-  const limit = state.journalLimit || 100;
-  const unmatchedOnly = elements.filterUnmatchedOnly && elements.filterUnmatchedOnly.checked;
-  const q = (elements.journalSearch ? elements.journalSearch.value : '').trim();
-  const verdict = state.journalVerdictFilter || 'all';
-
-  const params = new URLSearchParams();
-  params.set('limit', limit);
-  if (q) params.set('q', q);
-  if (verdict && verdict !== 'all') params.set('verdict', verdict);
-  if (unmatchedOnly) params.set('unmatched', 'true');
-  if (state.journalSince) params.set('since', state.journalSince);
-  if (state.journalUntil) params.set('until', state.journalUntil);
-
-  const serverEndpoint = `/__admin/ui/api/requests?${params.toString()}`;
-
-  return apiGet(serverEndpoint)
-    .then(data => {
-      state.currentRequests = data.requests || [];
-      state.journalMeta = data.meta || null;
-      state.journalServerFiltered = true;
-      if (elements.statRequests) {
-        elements.statRequests.textContent = (data.meta && data.meta.total !== undefined)
-          ? data.meta.total
-          : state.currentRequests.length;
-      }
-      if (elements.journalCount) {
-        elements.journalCount.textContent = (data.meta && data.meta.filtered !== undefined)
-          ? data.meta.filtered
-          : state.currentRequests.length;
-      }
-      renderJournal();
-    })
-    .catch(() => {
-      // Fallback for vanilla WireMock instances without /ui/api/requests
-      const fallbackEndpoint = unmatchedOnly
-        ? `/__admin/requests?limit=${limit}&unmatched=true`
-        : `/__admin/requests?limit=${limit}`;
-      return apiGet(fallbackEndpoint).then(data => {
-        state.currentRequests = data.requests || [];
-        state.journalMeta = null;
-        state.journalServerFiltered = false;
-        if (elements.statRequests) elements.statRequests.textContent = state.currentRequests.length;
-        if (elements.journalCount) elements.journalCount.textContent = state.currentRequests.length;
-        renderJournal();
-      });
-    })
-    .catch(err => {
-      console.warn('Could not load journal', err);
-    });
+export function publishAsyncMessage(payload) {
+  return apiPost('/__admin/async/publish', payload);
 }
 
-export function loadScenarios() {
-  return apiGet('/__admin/scenarios')
-    .then(data => {
-      const apiScenarios = data.scenarios || [];
-      const scenarioMap = new Map();
-
-      apiScenarios.forEach(sc => {
-        scenarioMap.set(sc.name, {
-          id: sc.id || sc.name,
-          name: sc.name,
-          state: sc.state || 'Started',
-          possibleStates: new Set(sc.possibleStates || ['Started'])
-        });
-      });
-
-      const allStubs = [...state.currentStubs, ...state.disabledStubs];
-      allStubs.forEach(stub => {
-        if (stub.scenarioName) {
-          if (!scenarioMap.has(stub.scenarioName)) {
-            scenarioMap.set(stub.scenarioName, {
-              id: stub.scenarioName,
-              name: stub.scenarioName,
-              state: 'Started',
-              possibleStates: new Set(['Started'])
-            });
-          }
-          const entry = scenarioMap.get(stub.scenarioName);
-          if (stub.requiredScenarioState) entry.possibleStates.add(stub.requiredScenarioState);
-          if (stub.newScenarioState) entry.possibleStates.add(stub.newScenarioState);
-        }
-      });
-
-      const allScenarios = Array.from(scenarioMap.values()).map(sc => ({
-        ...sc,
-        possibleStates: Array.from(sc.possibleStates)
-      }));
-
-      state.allScenarios = allScenarios;
-      if (elements.statScenarios) elements.statScenarios.textContent = allScenarios.length;
-      renderScenarios(allScenarios);
-    })
-    .catch(err => {
-      console.warn('Could not load scenarios', err);
-    });
+export function fetchAsyncDestinations() {
+  return apiGet('/__admin/async/destinations')
+    .then(data => data.destinations || [])
+    .catch(() => []);
 }
 
-export function loadStatefulModels() {
-  return apiGet('/__admin/stateful/models')
-    .then(data => {
-      state.statefulModels = Array.isArray(data) ? data : [];
-    })
-    .catch(() => {
-      state.statefulModels = [];
-    });
+export function fetchAsyncMessages(protocol, destination) {
+  return apiGet(`/__admin/async/destinations/${encodeURIComponent(protocol)}/${encodeURIComponent(destination)}/messages`)
+    .then(data => data.messages || [])
+    .catch(() => []);
 }
 
-export function createStatefulModel(modelData) {
-  return apiPost('/__admin/stateful/rules', modelData);
+export function deleteAsyncMessage(protocol, destination, messageId) {
+  return doFetch(`/__admin/async/destinations/${encodeURIComponent(protocol)}/${encodeURIComponent(destination)}/messages/${encodeURIComponent(messageId)}`, {
+    method: 'DELETE'
+  })
+    .then(res => res.status === 204 || res.ok)
+    .catch(() => false);
 }
 
-export function deleteStatefulSession(correlationId) {
-  return apiDelete(`/__admin/stateful/sessions/${encodeURIComponent(correlationId)}`);
+export function purgeAsyncDestination(protocol, destination) {
+  return doFetch(`/__admin/async/destinations/${encodeURIComponent(protocol)}/${encodeURIComponent(destination)}`, {
+    method: 'DELETE'
+  })
+    .then(res => res.status === 204 || res.ok)
+    .catch(() => false);
 }
 
-export function loadData() {
-  loadTesterHistoryFromStorage();
-  return detectCapabilities(doFetch)
-    .then(caps => {
-      const promises = [loadMappings(), loadJournal()];
-      if (caps.lifecycle) {
-        promises.push(loadDisabledStubs());
-      } else {
-        state.disabledStubs = [];
-      }
-      if (caps.stateful) {
-        promises.push(loadStatefulModels());
-      } else {
-        state.statefulModels = [];
-      }
-      return Promise.all(promises);
-    })
-    .then(() => {
-      renderStubList();
-      renderProjectSelector();
-      updateFilterCounts();
-      updateBulkToolbar();
-      const dynamicCount = (state.statefulModels || []).reduce((acc, m) => acc + ((m.rules && m.rules.length) || 0), 0);
-      const totalStubs = state.currentStubs.length + state.disabledStubs.length + dynamicCount;
-      if (elements.statStubs) elements.statStubs.textContent = totalStubs;
-      if (elements.stubsCountLabel) {
-        if (!state.capabilities.lifecycle && !state.capabilities.stateful) {
-          elements.stubsCountLabel.textContent = `${state.currentStubs.length} active`;
-        } else if (!state.capabilities.lifecycle) {
-          elements.stubsCountLabel.textContent = dynamicCount > 0
-            ? `${state.currentStubs.length} active · ${dynamicCount} dynamic`
-            : `${state.currentStubs.length} active`;
-        } else {
-          elements.stubsCountLabel.textContent = dynamicCount > 0
-            ? `${state.currentStubs.length} active · ${state.disabledStubs.length} disabled · ${dynamicCount} dynamic`
-            : `${state.currentStubs.length} active · ${state.disabledStubs.length} disabled`;
-        }
-      }
-      return loadScenarios();
-    })
-    .then(() => {
-      applyRouteFromUrl();
-    })
-    .catch(err => {
-      console.error('Error refreshing data', err);
-    });
-}
-
-export function executeTesterRequest() {
-  if (!elements.testerUrl || !elements.testerMethod) return;
-  const method = elements.testerMethod.value;
-  let url = elements.testerUrl.value.trim();
-  if (!url.startsWith('/') && !url.startsWith('http')) {
-    url = '/' + url;
-  }
-  const headersText = elements.testerHeaders ? elements.testerHeaders.value : '';
-  const headers = parseHeadersInput(headersText);
-  const bodyText = elements.testerBody ? elements.testerBody.value.trim() : '';
-
-  updateTesterRoute(false);
-  displaySentRequest(method, url, headersText, bodyText);
-
-  if (elements.btnTesterSend) {
-    elements.btnTesterSend.disabled = true;
-    elements.btnTesterSend.textContent = '⏳ Sending...';
-  }
-  if (elements.testerResponseStatus) {
-    elements.testerResponseStatus.textContent = '...';
-    elements.testerResponseStatus.className = 'card-value';
-  }
-  if (elements.testerResponseTime) {
-    elements.testerResponseTime.textContent = 'measuring...';
-  }
-  if (elements.testerResponseSize) {
-    elements.testerResponseSize.textContent = '—';
-  }
-
-  const startTime = performance.now();
-  const fetchOptions = {
-    method: method,
-    headers: headers
-  };
-  if (bodyText && ['POST', 'PUT', 'PATCH', 'DELETE'].indexOf(method) !== -1) {
-    fetchOptions.body = bodyText;
-  }
-
-  let responseMeta = { status: 0, statusText: '', headerLines: [] };
-
-  doFetch(url, fetchOptions)
-    .then(res => {
-      responseMeta.status = res.status;
-      responseMeta.statusText = res.statusText || '';
-      const headerLines = [];
-      if (res.headers && res.headers.forEach) {
-        res.headers.forEach((val, key) => {
-          headerLines.push(`${key}: ${val}`);
-        });
-      }
-      responseMeta.headerLines = headerLines;
-      return res.text();
-    })
-    .then(body => {
-      const elapsed = Math.round(performance.now() - startTime);
-      displayResponseResult(responseMeta.status, responseMeta.statusText, elapsed, responseMeta.headerLines, body);
-
-      saveTesterHistoryItem({
-        timestamp: Date.now(),
-        method: method,
-        url: url,
-        headersText: headersText,
-        bodyText: bodyText,
-        status: responseMeta.status,
-        statusText: responseMeta.statusText,
-        duration: elapsed,
-        size: new Blob([body]).size,
-        responseHeaders: responseMeta.headerLines,
-        responseBody: body
-      });
-
-      loadJournal();
-    })
-    .catch(err => {
-      const elapsed = Math.round(performance.now() - startTime);
-      displayResponseResult('ERROR', err.message, elapsed, [], 'Fetch error: ' + err.message);
-
-      saveTesterHistoryItem({
-        timestamp: Date.now(),
-        method: method,
-        url: url,
-        headersText: headersText,
-        bodyText: bodyText,
-        status: 0,
-        statusText: err.message,
-        duration: elapsed,
-        size: 0,
-        responseHeaders: [],
-        responseBody: 'Fetch error: ' + err.message
-      });
-    })
-    .finally(() => {
-      if (elements.btnTesterSend) {
-        elements.btnTesterSend.disabled = false;
-        elements.btnTesterSend.textContent = '🚀 Send';
-      }
-    });
-}
-
-export function inspectOpenApi(spec) {
-  return doFetch('/__admin/openapi/inspect', {
+export function publishAsyncDestinationMessage(protocol, destination, messageObj) {
+  return doFetch(`/__admin/async/destinations/${encodeURIComponent(protocol)}/${encodeURIComponent(destination)}/messages`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ spec })
+    body: JSON.stringify(messageObj)
+  })
+    .then(res => res.status === 201 || res.ok)
+    .catch(() => false);
+}
+
+export function fetchAsyncConnections() {
+  return apiGet('/__admin/async/connections')
+    .then(data => data.connections || [])
+    .catch(() => []);
+}
+
+export function registerAsyncConnection(connPayload) {
+  return doFetch('/__admin/async/connections', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(connPayload)
+  })
+    .then(res => res.status === 201 || res.ok)
+    .catch(() => false);
+}
+
+export function deleteAsyncConnection(id) {
+  return apiDelete(`/__admin/async/connections/${encodeURIComponent(id)}`)
+    .then(() => true)
+    .catch(() => false);
+}
+
+export function callCasualService(payload) {
+  return doFetch('/__admin/casual/call', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
   }).then(res => res.json());
 }
 
-export function snapshotProjectRecordings(project) {
-  const enc = encodeURIComponent(project || '*');
-  return apiPost(`/__admin/projects/${enc}/recordings/snapshot`);
+export function inspectOpenApi(spec) {
+  return apiPost('/__admin/openapi/inspect', { spec });
 }
 
-export function snapshotFilteredRecordings(requestIds, project, activate = false) {
-  return apiPost('/__admin/stubs/snapshot-filtered', {
-    requestIds,
-    project,
-    activate
+export function snapshotProjectRecordings(project, excludedJsonPaths = null, useEqualToJson = false) {
+  return apiPost('/__admin/lifecycle/snapshots', {
+    project: project || '_all',
+    excludedJsonPaths,
+    useEqualToJson
   });
 }
 
-export function setProjectMode(project, mode) {
-  const enc = encodeURIComponent(project);
-  return apiPost(`/__admin/projects/${enc}/mode`, { mode });
+export function snapshotFilteredRecordings(requestIds, project, activate = false, excludedJsonPaths = null, useEqualToJson = false) {
+  return apiPost('/__admin/lifecycle/snapshots', {
+    requestIds,
+    project,
+    activate,
+    excludedJsonPaths,
+    useEqualToJson
+  });
+}
+
+export function getSnapshotStubTemplate(requestId, project = null, excludedJsonPaths = null, useEqualToJson = false) {
+  return apiPost('/__admin/lifecycle/snapshot-template', {
+    requestId,
+    project,
+    excludedJsonPaths,
+    useEqualToJson
+  });
+}
+
+export function fetchJournalRequestDetail(requestId) {
+  const encodedId = encodeURIComponent(requestId);
+  return apiGet(`/__admin/ui/api/requests/${encodedId}`)
+    .catch(() => apiGet(`/__admin/requests/${encodedId}`));
 }
 
 export { detectCapabilities };

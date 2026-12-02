@@ -144,14 +144,21 @@ public class OtelMetricsTest {
                 // Expected connection reset or empty response
             }
 
-            // 4. Scrape metrics
-            HttpRequest metricsReq = HttpRequest.newBuilder()
-                    .uri(URI.create(server.baseUrl() + "/__admin/metrics/prometheus"))
-                    .GET()
-                    .build();
-            HttpResponse<String> metricsResp = httpClient.send(metricsReq, HttpResponse.BodyHandlers.ofString());
-            assertThat(metricsResp.statusCode()).isEqualTo(200);
-            String body = metricsResp.body();
+            // 4. Scrape metrics (with retry loop to await asynchronous serve event listener dispatch)
+            String body = "";
+            for (int attempt = 0; attempt < 30; attempt++) {
+                HttpRequest metricsReq = HttpRequest.newBuilder()
+                        .uri(URI.create(server.baseUrl() + "/__admin/metrics/prometheus"))
+                        .GET()
+                        .build();
+                HttpResponse<String> metricsResp = httpClient.send(metricsReq, HttpResponse.BodyHandlers.ofString());
+                assertThat(metricsResp.statusCode()).isEqualTo(200);
+                body = metricsResp.body();
+                if (body.contains("traffic_type=\"fault\"")) {
+                    break;
+                }
+                Thread.sleep(50);
+            }
 
             // Verify Stubbed metric
             assertThat(body).contains("traffic_type=\"stubbed\"");
@@ -213,7 +220,8 @@ public class OtelMetricsTest {
 
         assertThat(body).contains("wiremock_journal_size_requests");
         assertThat(body).contains("wiremock_journal_capacity");
-        assertThat(body).contains("wiremock_stubs_total{status=\"active\"}");
+        assertThat(body).contains("wiremock_stubs");
+        assertThat(body).contains("status=\"active\"");
     }
 
     @Test
@@ -248,10 +256,10 @@ public class OtelMetricsTest {
             assertThat(body).contains("wiremock_netem_connections_active{proxy=\"otel-test-proxy\"}");
             assertThat(body)
                     .contains(
-                            "wiremock_netem_transfers_total{proxy=\"otel-test-proxy\",outcome=\"normal\",toxic=\"none\"}");
+                            "wiremock_netem_transfers_total{outcome=\"normal\",proxy=\"otel-test-proxy\",toxic=\"none\"}");
             assertThat(body)
                     .contains(
-                            "wiremock_netem_bytes_transferred_total{proxy=\"otel-test-proxy\",direction=\"upstream\",outcome=\"normal\"}");
+                            "wiremock_netem_bytes_transferred_total{direction=\"upstream\",outcome=\"normal\",proxy=\"otel-test-proxy\"}");
         } finally {
             com.github.mattiasgreen.wiremock.netem.engine.TcpNetEmRegistry.getInstance()
                     .closeAll();

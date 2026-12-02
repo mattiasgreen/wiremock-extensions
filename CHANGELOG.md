@@ -5,6 +5,119 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.15.0](https://github.com/mattiasgreen/wiremock-extensions/compare/v1.14.0...v1.15.0) (2026-11-29)
+
+
+### Features
+
+* **async,casual,ui:** add Kafka Testcontainers suite and deepen architecture seams ([#108](https://github.com/mattiasgreen/wiremock-extensions/issues/108)) ([75e725a](https://github.com/mattiasgreen/wiremock-extensions/commit/75e725a69f3ea334af50f2c0b73ce5d02df4b3bb))
+* **async,casual:** in-process AMQP 1.0 server, Kafka consumer coordinator, and Casual queue gateway ([#98](https://github.com/mattiasgreen/wiremock-extensions/issues/98)) ([3e1c8d4](https://github.com/mattiasgreen/wiremock-extensions/commit/3e1c8d4ab5052d81d8aa9becb1c804946d544748))
+* **async,docs:** clarify async harvested endpoint and expand official docs and gh pages ([#102](https://github.com/mattiasgreen/wiremock-extensions/issues/102)) ([d719a40](https://github.com/mattiasgreen/wiremock-extensions/commit/d719a40845d3dbdcbd6d6320d9d1e47e62c8363a))
+* **async,ui:** add optional IBM MQ support with two-task fat-JAR packaging and Testcontainers suite ([#107](https://github.com/mattiasgreen/wiremock-extensions/issues/107)) ([1994cf0](https://github.com/mattiasgreen/wiremock-extensions/commit/1994cf0370240263cd2b26418c2ad1e57ddbe066))
+* **async,ui:** cross-protocol async destination explorer and broker registry ([#106](https://github.com/mattiasgreen/wiremock-extensions/issues/106)) ([c477cd0](https://github.com/mattiasgreen/wiremock-extensions/commit/c477cd044a307a06a550e8ac05d16d03fe8360a6))
+* **async:** implement asynchronous messaging and queue mocking extension (Beta) ([#95](https://github.com/mattiasgreen/wiremock-extensions/issues/95)) ([e5a6c61](https://github.com/mattiasgreen/wiremock-extensions/commit/e5a6c61c168adc1d79ee6a5992fe8c28eea73ef6))
+* **journal:** add adaptive zstandard journal compression extension (beta) ([#83](https://github.com/mattiasgreen/wiremock-extensions/issues/83)) ([225f38c](https://github.com/mattiasgreen/wiremock-extensions/commit/225f38cafa4e3010685c7ac12d16751748a88954))
+* **logging:** add runtime Logback log level Admin API and LOG_LEVEL env support ([#109](https://github.com/mattiasgreen/wiremock-extensions/issues/109)) ([d306cca](https://github.com/mattiasgreen/wiremock-extensions/commit/d306cca9a5aad1c2c70b998d44cc21668d6b1880))
+* **synergy:** align async messaging, otel, zstd journal, and ui console ([#97](https://github.com/mattiasgreen/wiremock-extensions/issues/97)) ([9121fc9](https://github.com/mattiasgreen/wiremock-extensions/commit/9121fc9e0851c76da8c3250b344b06a04352cb9e))
+* **ui,async:** add protocol column and refine SUT operation semantics in journal ([#103](https://github.com/mattiasgreen/wiremock-extensions/issues/103)) ([a44ff97](https://github.com/mattiasgreen/wiremock-extensions/commit/a44ff97bf0842e68928f5425fa33c35e1ccaaf7b))
+* **ui,async:** add unified multi-protocol tester workbench with protocol picker ([#104](https://github.com/mattiasgreen/wiremock-extensions/issues/104)) ([d685e92](https://github.com/mattiasgreen/wiremock-extensions/commit/d685e920a152749d1a2e36e0cd667f2fbc324191))
+* **ui,casual,cli:** add caller source IP and reverse-DNS hostname to request journal ([#112](https://github.com/mattiasgreen/wiremock-extensions/issues/112)) ([6c38068](https://github.com/mattiasgreen/wiremock-extensions/commit/6c38068a2bda07d0297ab76bf2fd98aec678753e))
+* **ui:** add async messaging showcase to in-browser demo mode ([#101](https://github.com/mattiasgreen/wiremock-extensions/issues/101)) ([4e326b5](https://github.com/mattiasgreen/wiremock-extensions/commit/4e326b587a70aafd0465559aec6a783419679905))
+* **ui:** in-line nested payload editor, surgical cascade, and viewport hardening ([#84](https://github.com/mattiasgreen/wiremock-extensions/issues/84)) ([a355e1f](https://github.com/mattiasgreen/wiremock-extensions/commit/a355e1fec1df9054beb1fb98f3b4d76e0e883615))
+* **ui:** unified polyglot document workspace, CSS.highlights beta editor, and UI consolidation ([#115](https://github.com/mattiasgreen/wiremock-extensions/issues/115)) ([befdcd9](https://github.com/mattiasgreen/wiremock-extensions/commit/befdcd92c650e20a58c31bd1ea443a60b739247b))
+* **ui:** update version and git hash in UI assets during build ([#80](https://github.com/mattiasgreen/wiremock-extensions/issues/80)) ([b8184c7](https://github.com/mattiasgreen/wiremock-extensions/commit/b8184c7d9a692eca7610eb57621b3040d6155e9e))
+
+
+### Bug Fixes
+
+* **bundle:** enable file-backed working directory mappings in StandaloneDevServer ([#82](https://github.com/mattiasgreen/wiremock-extensions/issues/82)) ([f49f67e](https://github.com/mattiasgreen/wiremock-extensions/commit/f49f67e39294489a9f08cb86af5328ad02e1fc7c))
+* **casual:** upgrade casual-java to 3.7.3 and fix proxy loops, TPNOREPLY, and event-loop deadlock ([#111](https://github.com/mattiasgreen/wiremock-extensions/issues/111)) ([48f8af2](https://github.com/mattiasgreen/wiremock-extensions/commit/48f8af2de3fed51fd41208e55318431a8108ce93))
+* **ui:** render journal detail shell synchronously while lazy-loading bodies ([#128](https://github.com/mattiasgreen/wiremock-extensions/issues/128)) ([50cfd7e](https://github.com/mattiasgreen/wiremock-extensions/commit/50cfd7e53996c6ce493cd9a3ad373a2ac8251aa6))
+
+
+### Performance Improvements
+
+* **ui:** add CDP E2E profiler and eliminate CLS, ICU, and Base64 hotspots ([#116](https://github.com/mattiasgreen/wiremock-extensions/issues/116)) ([a97ea2a](https://github.com/mattiasgreen/wiremock-extensions/commit/a97ea2ab34315dbdf19d191e1beeeb6a4c464ecd))
+* **ui:** lazy-fetch full request/response bodies in Request Journal ([#117](https://github.com/mattiasgreen/wiremock-extensions/issues/117)) ([#121](https://github.com/mattiasgreen/wiremock-extensions/issues/121)) ([5d7d6a6](https://github.com/mattiasgreen/wiremock-extensions/commit/5d7d6a6d9d8a46d88ccdd7038b17410141f1a0ce))
+
+## [1.14.0](https://github.com/mattiasgreen/wiremock-extensions/compare/v1.13.0...v1.14.0) (2026-11-03)
+
+
+### Features
+
+* **casual:** support schema-less fielded buffer mediation and binary safety ([d981ad9](https://github.com/mattiasgreen/wiremock-extensions/commit/d981ad90da7c0c6d3e0f75bef3f3d7e5255afc85))
+* **casual:** support schema-less fielded buffer mediation and binary safety ([67df96e](https://github.com/mattiasgreen/wiremock-extensions/commit/67df96ea6f30cf43fd5450026a5843bea48ad09c))
+* **ui:** canonical payload surface, fullscreen maximized viewport, and lenient KV unnesting ([#79](https://github.com/mattiasgreen/wiremock-extensions/issues/79)) ([3e17770](https://github.com/mattiasgreen/wiremock-extensions/commit/3e17770024516bff8771b2bd2375d24e6f642c5c))
+
+## [1.13.0](https://github.com/mattiasgreen/wiremock-extensions/compare/v1.12.0...v1.13.0) (2026-11-02)
+
+
+### Features
+
+* **bundle:** provide fat-jar gradle task for standalone wiremock and extensions ([#74](https://github.com/mattiasgreen/wiremock-extensions/issues/74)) ([265d712](https://github.com/mattiasgreen/wiremock-extensions/commit/265d712ea5fc7d89e38b9843fd5b5f95e0c0dffc))
+* **ui:** canonical payload surface, fullscreen maximized viewport, and contextual save lifecycle ([#76](https://github.com/mattiasgreen/wiremock-extensions/issues/76)) ([8891dae](https://github.com/mattiasgreen/wiremock-extensions/commit/8891daee077823d29f0102544d37fe45e7a3b619))
+
+## [1.12.0](https://github.com/mattiasgreen/wiremock-extensions/compare/v1.11.0...v1.12.0) (2026-11-01)
+
+
+### Features
+
+* **ui,casual:** character encoding detection, badge presentation, and round-trip wire fidelity ([#72](https://github.com/mattiasgreen/wiremock-extensions/issues/72)) ([dca53f0](https://github.com/mattiasgreen/wiremock-extensions/commit/dca53f0fcae52a0c8c5015dd7aee805ffe26e80e))
+
+## [1.11.0](https://github.com/mattiasgreen/wiremock-extensions/compare/v1.10.1...v1.11.0) (2026-11-01)
+
+
+### Features
+
+* **ui:** universal payload lens, recursive auto-unnesting, and casual buffer descriptors ([#69](https://github.com/mattiasgreen/wiremock-extensions/issues/69)) ([20bfbe8](https://github.com/mattiasgreen/wiremock-extensions/commit/20bfbe854a08ffbc771938f814dd08dd797bffcc))
+
+## [1.10.1](https://github.com/mattiasgreen/wiremock-extensions/compare/v1.10.0...v1.10.1) (2026-11-01)
+
+
+### Bug Fixes
+
+* **ui:** eliminate remote target error fallback race in demo mode and stabilize target host test ([#67](https://github.com/mattiasgreen/wiremock-extensions/issues/67)) ([35abfd0](https://github.com/mattiasgreen/wiremock-extensions/commit/35abfd024caf1ff727f57de3df3efa771373b1dd))
+
+## [1.10.0](https://github.com/mattiasgreen/wiremock-extensions/compare/v1.9.0...v1.10.0) (2026-11-01)
+
+
+### Features
+
+* **ui:** in-browser mock backend and preloaded interactive showcase for static hosting ([#64](https://github.com/mattiasgreen/wiremock-extensions/issues/64)) ([e782849](https://github.com/mattiasgreen/wiremock-extensions/commit/e782849814f6c482320072593fbd3b5b8962efe7))
+* **ui:** nested payload lens round-tripping & architectural deepening ([#66](https://github.com/mattiasgreen/wiremock-extensions/issues/66)) ([019d107](https://github.com/mattiasgreen/wiremock-extensions/commit/019d10795fe94de5a4eca86d241792dbfb80be3c))
+
+## [1.9.0](https://github.com/mattiasgreen/wiremock-extensions/compare/v1.8.0...v1.9.0) (2026-10-31)
+
+
+### Features
+
+* **ui:** implement nested payload unnesting, truncated previews, and stacked lens round-tripping ([#62](https://github.com/mattiasgreen/wiremock-extensions/issues/62)) ([9d4fa81](https://github.com/mattiasgreen/wiremock-extensions/commit/9d4fa81405ede141d532daf9ce820bd5fa071ac3))
+
+## [1.8.0](https://github.com/mattiasgreen/wiremock-extensions/compare/v1.7.0...v1.8.0) (2026-10-31)
+
+
+### Features
+
+* architecture deepening across casual gateway, ui modules, and cli proxy ([#61](https://github.com/mattiasgreen/wiremock-extensions/issues/61)) ([96008c0](https://github.com/mattiasgreen/wiremock-extensions/commit/96008c027ec374801e70ce7f6506169d4930e6e6))
+* **casual:** standalone CasualClient CLI, clientJar, and in-browser Casual tester ([#60](https://github.com/mattiasgreen/wiremock-extensions/issues/60)) ([0c61dcc](https://github.com/mattiasgreen/wiremock-extensions/commit/0c61dcc53cfdeba476e29d8bd0c1a7c11f613ae6))
+* **ui, casual, bundle:** port config simplification, enhanced snapshotting, and casual unmatched logging ([#57](https://github.com/mattiasgreen/wiremock-extensions/issues/57)) ([334bcb8](https://github.com/mattiasgreen/wiremock-extensions/commit/334bcb805c4240aa56972b71ff9fb95652da4c2b))
+
+## [1.7.0](https://github.com/mattiasgreen/wiremock-extensions/compare/v1.6.0...v1.7.0) (2026-10-26)
+
+
+### Features
+
+* **stateful:** mark extension as experimental alpha and document crossing line guidance ([#53](https://github.com/mattiasgreen/wiremock-extensions/issues/53)) ([d2f5316](https://github.com/mattiasgreen/wiremock-extensions/commit/d2f53163225b673be1d0f0ee4d361c46313c2508))
+* **ui, casual:** snapshot stubs exact body matching, raw JSON editor, and fielded buffer mediation ([#55](https://github.com/mattiasgreen/wiremock-extensions/issues/55)) ([3fd0de9](https://github.com/mattiasgreen/wiremock-extensions/commit/3fd0de935be040abfea0289ddcf6976e1441d709))
+
+## [1.6.0](https://github.com/mattiasgreen/wiremock-extensions/compare/v1.5.1...v1.6.0) (2026-10-24)
+
+
+### Features
+
+* **casual:** integrate direct upstream git repositories workflow and sync tooling ([#47](https://github.com/mattiasgreen/wiremock-extensions/issues/47)) ([901fce4](https://github.com/mattiasgreen/wiremock-extensions/commit/901fce42b383304c1e82996e799a0a2e476a1a36))
+* **casual:** stub-driven dynamic proxying, multi-upstream 2PC, and human-readable buffer mediation ([#49](https://github.com/mattiasgreen/wiremock-extensions/issues/49)) ([a1be1b8](https://github.com/mattiasgreen/wiremock-extensions/commit/a1be1b85f64072143b252594b93cf67787910918))
+
 ## [1.5.1](https://github.com/mattiasgreen/wiremock-extensions/compare/v1.5.0...v1.5.1) (2026-10-24)
 
 

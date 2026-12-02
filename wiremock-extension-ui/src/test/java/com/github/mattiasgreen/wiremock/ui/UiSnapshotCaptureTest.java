@@ -7,7 +7,6 @@ import com.github.tomakehurst.wiremock.core.WireMockConfiguration;
 import com.microsoft.playwright.Browser;
 import com.microsoft.playwright.BrowserContext;
 import com.microsoft.playwright.Page;
-import com.microsoft.playwright.Playwright;
 import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -16,7 +15,6 @@ import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
@@ -34,8 +32,6 @@ import org.junit.jupiter.api.TestInstance;
 public class UiSnapshotCaptureTest {
 
     private WireMockServer wireMockServer;
-    private DisabledStubStore disabledStubStore;
-    private Playwright playwright;
     private Browser browser;
     private Path webOutputDir;
 
@@ -52,18 +48,21 @@ public class UiSnapshotCaptureTest {
         webOutputDir = baseReports.resolve("web");
         Files.createDirectories(webOutputDir);
 
-        disabledStubStore = new DisabledStubStore();
         wireMockServer = new WireMockServer(WireMockConfiguration.options()
                 .dynamicPort()
-                .extensions(new UiAdminApiEndpoint(), new StubLifecycleAdminEndpoint(disabledStubStore)));
+                .extensions(new UiAdminApiEndpoint(), new StubLifecycleAdminEndpoint(new StubLifecycleService())));
         wireMockServer.start();
 
         seedSampleData();
 
-        playwright = Playwright.create();
-        browser = playwright
-                .chromium()
-                .launch(new com.microsoft.playwright.BrowserType.LaunchOptions().setHeadless(true));
+        browser = AbstractUiPlaywrightTest.getSharedBrowser();
+    }
+
+    @org.junit.jupiter.api.AfterAll
+    void stopAll() {
+        if (wireMockServer != null && wireMockServer.isRunning()) {
+            wireMockServer.stop();
+        }
     }
 
     private void seedSampleData() throws Exception {
@@ -108,6 +107,7 @@ public class UiSnapshotCaptureTest {
                 HttpRequest.newBuilder()
                         .uri(URI.create(base + "/api/v1/orders"))
                         .header("Content-Type", "application/json")
+                        .header("X-Forwarded-For", "10.24.8.15")
                         .POST(HttpRequest.BodyPublishers.ofString("{\"item\": \"Widget\", \"quantity\": 3}"))
                         .build(),
                 HttpResponse.BodyHandlers.discarding());
@@ -119,13 +119,6 @@ public class UiSnapshotCaptureTest {
                         .GET()
                         .build(),
                 HttpResponse.BodyHandlers.discarding());
-    }
-
-    @AfterAll
-    void stopAll() {
-        if (browser != null) browser.close();
-        if (playwright != null) playwright.close();
-        if (wireMockServer != null && wireMockServer.isRunning()) wireMockServer.stop();
     }
 
     // ─── Web SPA Snapshots ──────────────────────────────────────────────────
@@ -163,14 +156,52 @@ public class UiSnapshotCaptureTest {
             page.waitForTimeout(500);
             page.screenshot(new Page.ScreenshotOptions().setPath(webOutputDir.resolve("04-scenarios-view.png")));
 
-            // 5. Target Server Modal View
+            // 5. Merged Settings Modal View (Target Host tab)
             page.locator("#btn-target-host").click();
-            page.waitForSelector("#target-host-modal:not(.hidden)");
+            page.waitForSelector("#modal-settings:not(.hidden)");
             page.waitForTimeout(300);
             page.screenshot(new Page.ScreenshotOptions().setPath(webOutputDir.resolve("05-target-host-modal.png")));
-            page.locator("#btn-close-target-host").click();
+            page.locator("#btn-close-settings-modal").click();
             page.waitForSelector(
-                    "#target-host-modal",
+                    "#modal-settings",
+                    new Page.WaitForSelectorOptions()
+                            .setState(com.microsoft.playwright.options.WaitForSelectorState.HIDDEN));
+
+            // 6. HTTP Tester with Polyglot Nested Payload Block
+            String innerXml =
+                    "<soap:Envelope xmlns:soap=\"http://schemas.xmlsoap.org/soap/envelope/\"><soap:Body><account>ACC-7788</account><balance>9400.50</balance></soap:Body></soap:Envelope>";
+            String middleJson = com.github.tomakehurst.wiremock.common.Json.write(
+                    java.util.Map.of("coreBankingXml", innerXml, "service", "cbs-mock"));
+            String rootJson = com.github.tomakehurst.wiremock.common.Json.write(
+                    java.util.Map.of("transactionId", "TXN-9012", "payload", middleJson));
+
+            wireMockServer.stubFor(get(urlEqualTo("/api/v1/nested-banking"))
+                    .willReturn(aResponse()
+                            .withStatus(200)
+                            .withHeader("Content-Type", "application/json")
+                            .withBody(rootJson)));
+
+            page.locator("#nav-tab-tester").click();
+            page.waitForSelector("#tab-tester.active");
+            page.locator("#tester-url").fill("/api/v1/nested-banking");
+            page.locator("#btn-tester-send").click();
+            page.waitForSelector("#tester-response-status:has-text('200')");
+            page.waitForSelector("#tester-response-body .nested-payload-block");
+            page.waitForTimeout(300);
+            page.screenshot(
+                    new Page.ScreenshotOptions().setPath(webOutputDir.resolve("06-nested-payload-preview.png")));
+
+            // 7. Unified Document Workspace Modal View
+            page.locator("#tester-response-body .btn-nested-open-workspace")
+                    .first()
+                    .click();
+            page.waitForSelector("#modal-document-workspace:not(.hidden)");
+            page.waitForTimeout(300);
+            page.screenshot(
+                    new Page.ScreenshotOptions().setPath(webOutputDir.resolve("07-nested-payload-lens-modal.png")));
+            page.locator("#btn-close-workspace").click();
+            page.waitForSelector(
+                    "#modal-document-workspace",
                     new Page.WaitForSelectorOptions()
                             .setState(com.microsoft.playwright.options.WaitForSelectorState.HIDDEN));
 
@@ -179,6 +210,8 @@ public class UiSnapshotCaptureTest {
             Assertions.assertTrue(Files.exists(webOutputDir.resolve("03-http-tester.png")));
             Assertions.assertTrue(Files.exists(webOutputDir.resolve("04-scenarios-view.png")));
             Assertions.assertTrue(Files.exists(webOutputDir.resolve("05-target-host-modal.png")));
+            Assertions.assertTrue(Files.exists(webOutputDir.resolve("06-nested-payload-preview.png")));
+            Assertions.assertTrue(Files.exists(webOutputDir.resolve("07-nested-payload-lens-modal.png")));
         } finally {
             context.close();
         }

@@ -4,7 +4,9 @@
  */
 import { state } from './state.js';
 import { elements, escapeHtml } from './dom.js';
-import { getStubUrl, sendStubToTester } from './stubs.js';
+import { confirmDialog, showToast } from './dialog.js';
+import { getStubUrl } from './stub-catalog.js';
+import { sendStubToTester } from './tester.js';
 
 let doFetchFn = null;
 let loadScenariosFn = null;
@@ -16,7 +18,7 @@ export function registerScenarioFetchers({ doFetch, loadScenarios }) {
 
 export function renderScenarios(scenarios) {
   if (!scenarios || scenarios.length === 0) {
-    elements.scenariosContainer.innerHTML = '<div class="empty-state">No active stateful scenarios defined.</div>';
+    elements.scenariosContainer.innerHTML = '<div class="empty-state">No active scenarios defined.</div>';
     return;
   }
 
@@ -201,8 +203,11 @@ export function attachScenarioEventListeners() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ state: targetState })
         })
-        .then(() => { if (loadScenariosFn) loadScenariosFn(); })
-        .catch(err => alert('Failed to set scenario state: ' + err.message))
+        .then(() => {
+          if (loadScenariosFn) loadScenariosFn();
+          showToast(`Scenario state set to "${targetState}"`, { type: 'success' });
+        })
+        .catch(err => showToast('Failed to set scenario state: ' + err.message, { type: 'error' }))
         .finally(() => { btn.disabled = false; });
       }
     });
@@ -218,8 +223,11 @@ export function attachScenarioEventListeners() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ state: 'Started' })
         })
-        .then(() => { if (loadScenariosFn) loadScenariosFn(); })
-        .catch(err => alert('Failed to reset scenario: ' + err.message))
+        .then(() => {
+          if (loadScenariosFn) loadScenariosFn();
+          showToast(`Reset scenario "${scenarioName}"`, { type: 'success' });
+        })
+        .catch(err => showToast('Failed to reset scenario: ' + err.message, { type: 'error' }))
         .finally(() => { btn.disabled = false; });
       }
     });
@@ -234,4 +242,37 @@ export function attachScenarioEventListeners() {
       }
     });
   });
+}
+
+export function initScenariosTab() {
+  if (elements.btnRefreshScenarios) {
+    elements.btnRefreshScenarios.addEventListener('click', () => {
+      elements.btnRefreshScenarios.disabled = true;
+      if (loadScenariosFn) {
+        loadScenariosFn().finally(() => {
+          elements.btnRefreshScenarios.disabled = false;
+        });
+      }
+    });
+  }
+  if (elements.btnResetScenarios) {
+    elements.btnResetScenarios.addEventListener('click', async () => {
+      const outcome = await confirmDialog({
+        title: 'Reset Scenarios',
+        message: 'Reset all scenarios to their Started state?',
+        confirmLabel: 'Reset All',
+        cancelLabel: 'Cancel',
+        danger: true
+      });
+      if (outcome !== 'confirm') return;
+      if (doFetchFn) {
+        doFetchFn('/__admin/scenarios/reset', { method: 'POST' })
+          .then(() => {
+            if (loadScenariosFn) loadScenariosFn();
+            showToast('All scenarios reset to Started state', { type: 'success' });
+          })
+          .catch(err => showToast('Failed to reset scenarios: ' + err.message, { type: 'error' }));
+      }
+    });
+  }
 }

@@ -5,6 +5,7 @@ plugins {
     id 'com.diffplug.spotless' version '7.0.2'
     alias(libs.plugins.spotbugs) apply false
     id 'com.gradleup.nmcp.aggregation' version '1.6.2'
+    id 'com.gradleup.shadow' version '8.3.6' apply false
 }
 
 def resolveBuildGitCommit = { File dir ->
@@ -69,6 +70,7 @@ subprojects {
     spotless {
         lineEndings 'UNIX'
         java {
+            target 'src/*/java/**/*.java'
             palantirJavaFormat('2.50.0')
             removeUnusedImports()
             trimTrailingWhitespace()
@@ -123,6 +125,8 @@ subprojects {
 
     dependencies {
         spotbugsPlugins libs.findsecbugs.plugin
+        compileOnly libs.spotbugs.annotations
+        testCompileOnly libs.spotbugs.annotations
         compileOnly libs.wiremock
         testImplementation libs.wiremock
 
@@ -158,6 +162,11 @@ subprojects {
 
     tasks.withType(Test).configureEach {
         jvmArgs '-XX:TieredStopAtLevel=1', '-XX:+UseParallelGC'
+        maxParallelForks = Math.max(1, Math.min(3, Runtime.runtime.availableProcessors() / 2 as int))
+        testLogging {
+            events 'failed'
+            exceptionFormat 'full'
+        }
         if (!file('src/test/resources/logback-test.xml').exists()) {
             systemProperty 'logback.configurationFile', rootProject.file('config/logback-test.xml').absolutePath
         }
@@ -165,7 +174,7 @@ subprojects {
 
     tasks.named('test') {
         useJUnitPlatform {
-            excludeTags 'recording', 'pitch-deck', 'ui-snapshot'
+            excludeTags 'recording', 'pitch-deck', 'ui-snapshot', 'benchmark'
         }
     }
 
@@ -233,7 +242,7 @@ subprojects {
 }
 
 dependencies {
-    subprojects.findAll { it.name != 'wiremock-examples' }.each { subproj ->
+    subprojects.findAll { it.name != 'wiremock-examples' && it.name != 'wiremock-cli' }.each { subproj ->
         nmcpAggregation subproj
     }
 }
@@ -277,4 +286,16 @@ tasks.register('launchServer', JavaExec) {
     args = project.hasProperty('args') ?
         project.property('args').toString().split('\\s+') as List :
         ['--port', '8080', '--verbose']
+}
+
+tasks.register('fatJar') {
+    group = 'build'
+    description = 'Builds the lean standalone executable fat-jar containing WireMock and all open extensions'
+    dependsOn ':wiremock-extension-bundle:shadowJar'
+}
+
+tasks.register('fatJarIbmMq') {
+    group = 'build'
+    description = 'Builds the opt-in standalone executable fat-jar bundled with IBM MQ client libraries'
+    dependsOn ':wiremock-extension-bundle:shadowJarIbmMq'
 }

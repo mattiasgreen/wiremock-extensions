@@ -1,224 +1,431 @@
 /**
- * Stub lifecycle operations: enable, disable, toggle, clone, edit, delete.
- * Interacts with /__admin/stubs/* and /__admin/mappings/*.
+ * WireMock Console — Stub Lifecycle & Document Workspace Integration
+ * Handles stub creation, editing, cloning, toggling, deletion, bulk action wiring,
+ * and import-modal/welcome-guide entry points.
  */
-import { state } from './state.js';
-import { elements, escapeHtml } from './dom.js';
+
+import { state, uiActions } from './state.js';
+import { elements } from './dom.js';
+import { confirmDialog, showToast } from './dialog.js';
+import { openDocumentWorkspace, closeDocumentWorkspace } from './document-workspace.js';
+import { normalizeJsonPayload } from './base64.js';
 import {
   toggleStubState,
   deleteStubMapping,
   saveStubMapping,
-  createStubMapping,
-  loadData
+  createStubMapping
 } from './api.js';
-import { selectStub, renderStubList } from './stubs.js';
-import { renderProjectSelector } from './projects.js';
-
-let activeEditingStub = null;
-let isCloneMode = false;
-
-export function handleToggleStub(stubId) {
-  if (!stubId) return;
-  return toggleStubState(stubId)
-    .then(() => loadData())
-    .then(() => {
-      // Re-select if it was currently selected
-      if (state.selectedStubId === stubId) {
-        const found = [...state.currentStubs, ...state.disabledStubs].find(s => s.id === stubId);
-        if (found) selectStub(found, false);
-      }
-    })
-    .catch(err => {
-      alert('Failed to toggle stub: ' + err.message);
-    });
-}
-
-export function handleDeleteStub(stubId) {
-  if (!stubId) return;
-  const found = [...state.currentStubs, ...state.disabledStubs].find(s => s.id === stubId);
-  const name = found ? (found.name || stubId) : stubId;
-  if (!confirm(`Are you sure you want to permanently delete stub "${name}"?`)) {
-    return;
-  }
-
-  return deleteStubMapping(stubId)
-    .then(() => {
-      state.selectedStubIds.delete(stubId);
-      if (state.selectedStubId === stubId) {
-        state.selectedStubId = null;
-        if (elements.stubDetailView) elements.stubDetailView.classList.add('hidden');
-        if (elements.stubDetailEmpty) elements.stubDetailEmpty.classList.remove('hidden');
-      }
-      return loadData();
-    })
-    .catch(err => {
-      alert('Failed to delete stub: ' + err.message);
-    });
-}
+import { stubCatalog } from './stub-catalog.js';
+import { executeBulkAction } from './bulk-actions.js';
+import {
+  switchImportTab,
+  handleBundleImport,
+  openImportModal,
+  initBundleImport
+} from './import-export.js';
 
 export const STUB_TEMPLATES = {
   'uri-get': {
     name: 'Get Item List (URI Match)',
     priority: 5,
-    method: 'GET',
-    url: '/api/v1/items',
-    bodyMatchType: 'none',
-    bodyMatchPattern: '',
-    status: 200,
-    headers: 'Content-Type: application/json',
-    body: JSON.stringify({
-      items: [
-        { id: 1, name: 'Item Alpha' },
-        { id: 2, name: 'Item Beta' }
-      ]
-    }, null, 2)
+    request: {
+      method: 'GET',
+      url: '/api/v1/items'
+    },
+    response: {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/json'
+      },
+      jsonBody: {
+        items: [
+          { id: 1, name: 'Item Alpha' },
+          { id: 2, name: 'Item Beta' }
+        ]
+      }
+    }
   },
   'body-contains': {
     name: 'Submit Message (Body Contains)',
     priority: 5,
-    method: 'POST',
-    url: '/api/v1/messages',
-    bodyMatchType: 'contains',
-    bodyMatchPattern: 'string X',
-    status: 200,
-    headers: 'Content-Type: application/json',
-    body: JSON.stringify({
-      status: 'received',
-      matched: 'body contains string X'
-    }, null, 2)
+    request: {
+      method: 'POST',
+      url: '/api/v1/messages',
+      bodyPatterns: [
+        { contains: 'string X' }
+      ]
+    },
+    response: {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/json'
+      },
+      jsonBody: {
+        status: 'received',
+        matched: 'body contains string X'
+      }
+    }
   },
   'body-json': {
     name: 'Create Order (JSON Match)',
     priority: 5,
-    method: 'POST',
-    url: '/api/v1/orders',
-    bodyMatchType: 'equalToJson',
-    bodyMatchPattern: JSON.stringify({
-      item: 'widget',
-      quantity: 1
-    }, null, 2),
-    status: 201,
-    headers: 'Content-Type: application/json',
-    body: JSON.stringify({
-      id: 101,
-      status: 'created',
-      item: 'widget'
-    }, null, 2)
+    request: {
+      method: 'POST',
+      url: '/api/v1/orders',
+      bodyPatterns: [
+        {
+          equalToJson: JSON.stringify({
+            item: 'widget',
+            quantity: 1
+          }, null, 2),
+          ignoreArrayOrder: true,
+          ignoreExtraElements: true
+        }
+      ]
+    },
+    response: {
+      status: 201,
+      headers: {
+        'Content-Type': 'application/json'
+      },
+      jsonBody: {
+        orderId: 'ORD-1001',
+        status: 'created'
+      }
+    }
   },
   'url-pattern': {
     name: 'Get Item by ID (Regex Pattern)',
     priority: 5,
-    method: 'GET',
-    url: '/api/v1/items/[0-9]+',
-    bodyMatchType: 'none',
-    bodyMatchPattern: '',
-    status: 200,
-    headers: 'Content-Type: application/json',
-    body: JSON.stringify({
-      id: 1,
-      name: 'Dynamic Item'
-    }, null, 2)
+    request: {
+      method: 'GET',
+      urlPattern: '/api/v1/items/[0-9]+'
+    },
+    response: {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/json'
+      },
+      jsonBody: {
+        id: 1,
+        name: 'Dynamic Item'
+      }
+    }
   },
   'error-response': {
     name: 'Resource Not Found (404)',
     priority: 10,
-    method: 'GET',
-    url: '/api/v1/missing',
-    bodyMatchType: 'none',
-    bodyMatchPattern: '',
-    status: 404,
-    headers: 'Content-Type: application/json',
-    body: JSON.stringify({
-      error: 'Not Found',
-      message: 'The requested resource does not exist'
-    }, null, 2),
-    proxyBaseUrl: ''
+    request: {
+      method: 'GET',
+      url: '/api/v1/missing'
+    },
+    response: {
+      status: 404,
+      headers: {
+        'Content-Type': 'application/json'
+      },
+      jsonBody: {
+        error: 'Not Found',
+        message: 'The requested resource does not exist'
+      }
+    }
   },
   'proxy-route': {
     name: 'Live Service Proxy (ERP System)',
     priority: 10,
-    method: 'ANY',
-    url: '/api/v1/erp/.*',
-    bodyMatchType: 'none',
-    bodyMatchPattern: '',
-    status: 200,
-    headers: '',
-    body: '',
-    proxyBaseUrl: 'http://erp-system:8089',
-    project: 'ERP System'
+    request: {
+      method: 'ANY',
+      urlPattern: '/api/v1/erp/.*'
+    },
+    response: {
+      proxyBaseUrl: 'http://erp-system:8089'
+    },
+    metadata: {
+      project: 'ERP System'
+    }
+  },
+  'offline-guard': {
+    name: 'Offline Catch-All Guard (501)',
+    priority: 50,
+    request: {
+      method: 'ANY',
+      urlPattern: '.*'
+    },
+    response: {
+      status: 501,
+      headers: {
+        'Content-Type': 'application/json'
+      },
+      jsonBody: {
+        error: 'Not Implemented: offline simulation guard'
+      }
+    },
+    metadata: {
+      role: 'offline-guard'
+    }
+  },
+  'casual-stub': {
+    name: 'Casual XATMI: Service Stub',
+    priority: 5,
+    request: {
+      method: 'POST',
+      url: '/__casual/services/echoService'
+    },
+    response: {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'X-Casual-Service': 'echoService',
+        'X-Casual-Error-State': 'OK'
+      },
+      jsonBody: {
+        service: 'echoService',
+        status: 'OK',
+        xatmiReturnCode: 0,
+        message: 'Simulated Casual XATMI reply'
+      }
+    },
+    metadata: {
+      protocol: 'casual',
+      service: 'echoService'
+    }
+  },
+  'casual-proxy': {
+    name: 'Casual XATMI: Domain Proxy / Bridge',
+    priority: 10,
+    request: {
+      method: 'POST',
+      urlPattern: '/__casual/services/.*'
+    },
+    response: {
+      proxyBaseUrl: 'casual://upstream-casual:7772'
+    },
+    metadata: {
+      mode: 'proxy',
+      protocol: 'casual',
+      targetBaseUrl: 'casual://upstream-casual:7772'
+    }
+  },
+  'amqp-stub': {
+    name: 'AMQP Queue: Local Stub',
+    priority: 5,
+    request: {
+      method: 'POST',
+      url: '/__async/amqp/orders.inbound'
+    },
+    response: {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'X-Async-Ack': 'ack',
+        'X-Async-Protocol': 'amqp'
+      },
+      jsonBody: {
+        status: 'ACKNOWLEDGED',
+        queue: 'orders.inbound'
+      }
+    },
+    metadata: {
+      protocol: 'amqp',
+      channel: 'orders.inbound',
+      async: {
+        mode: 'mock',
+        protocol: 'amqp',
+        channel: 'orders.inbound',
+        ackPolicy: 'ack'
+      }
+    }
+  },
+  'amqp-proxy': {
+    name: 'AMQP Queue: Broker Bridge / Proxy',
+    priority: 10,
+    request: {
+      method: 'ANY',
+      urlPattern: '/__async/amqp/.*'
+    },
+    response: {
+      proxyBaseUrl: 'async://upstream-amqp'
+    },
+    metadata: {
+      mode: 'proxy',
+      protocol: 'amqp',
+      async: {
+        mode: 'proxy',
+        protocol: 'amqp',
+        broker: 'downstream-artemis',
+        channelPattern: 'orders\\.(.*)',
+        proxyBroker: 'upstream-amqp',
+        proxyChannel: 'upstream.orders.$1'
+      }
+    }
+  },
+  'kafka-stub': {
+    name: 'Kafka Topic: Local Stub',
+    priority: 5,
+    request: {
+      method: 'POST',
+      url: '/__async/kafka/orders.events'
+    },
+    response: {
+      status: 204,
+      headers: {
+        'X-Async-Ack': 'ack',
+        'X-Async-Protocol': 'kafka'
+      }
+    },
+    metadata: {
+      protocol: 'kafka',
+      channel: 'orders.events',
+      async: {
+        mode: 'mock',
+        protocol: 'kafka',
+        channel: 'orders.events',
+        ackPolicy: 'ack'
+      }
+    }
+  },
+  'kafka-proxy': {
+    name: 'Kafka Topic: Broker Bridge / Proxy',
+    priority: 10,
+    request: {
+      method: 'ANY',
+      urlPattern: '/__async/kafka/.*'
+    },
+    response: {
+      proxyBaseUrl: 'async://upstream-kafka'
+    },
+    metadata: {
+      mode: 'proxy',
+      protocol: 'kafka',
+      async: {
+        mode: 'proxy',
+        protocol: 'kafka',
+        broker: 'downstream-kafka',
+        channelPattern: 'orders\\.events\\.(.*)',
+        proxyBroker: 'upstream-kafka',
+        proxyChannel: 'upstream.orders.events.$1'
+      }
+    }
   }
 };
 
-export function updateBodyMatchLabel(type) {
-  const label = document.getElementById('editor-body-match-label');
-  const input = document.getElementById('editor-body-match-pattern');
-  if (!label || !input) return;
-
-  switch (type) {
-    case 'contains':
-      label.textContent = 'Expected Substring ("contains"):';
-      input.placeholder = 'e.g. string X';
-      break;
-    case 'equalToJson':
-      label.textContent = 'Expected JSON Body ("equalToJson"):';
-      input.placeholder = '{\n  "key": "value"\n}';
-      break;
-    case 'equalTo':
-      label.textContent = 'Exact Expected Body ("equalTo"):';
-      input.placeholder = 'exact string content';
-      break;
-    case 'matchesJsonPath':
-      label.textContent = 'JSONPath Expression ("matchesJsonPath"):';
-      input.placeholder = '$.item';
-      break;
-    default:
-      label.textContent = 'Expected Request Body Pattern:';
-      input.placeholder = 'Expected pattern...';
-      break;
-  }
+function cleanStubForWireMock(stub) {
+  if (!stub || typeof stub !== 'object') return stub;
+  const clean = { ...stub };
+  delete clean._disabled;
+  return clean;
 }
 
-export function applyStubTemplate(templateKey) {
-  const tpl = STUB_TEMPLATES[templateKey];
-  if (!tpl) return;
-
-  const nameInput = document.getElementById('editor-name');
-  const methodSelect = document.getElementById('editor-method');
-  const urlInput = document.getElementById('editor-url');
-  const statusInput = document.getElementById('editor-status');
-  const priorityInput = document.getElementById('editor-priority');
-  const projectInput = document.getElementById('editor-project');
-  const proxyUrlInput = document.getElementById('editor-proxy-url');
-  const headersText = document.getElementById('editor-headers');
-  const bodyText = document.getElementById('editor-body');
-  const bodyMatchTypeSelect = document.getElementById('editor-body-match-type');
-  const bodyMatchPatternInput = document.getElementById('editor-body-match-pattern');
-  const bodyMatchContainer = document.getElementById('editor-body-match-container');
-
-  if (nameInput) nameInput.value = tpl.name;
-  if (methodSelect) methodSelect.value = tpl.method;
-  if (urlInput) urlInput.value = tpl.url;
-  if (statusInput) statusInput.value = tpl.status;
-  if (priorityInput) priorityInput.value = tpl.priority;
-  if (projectInput && tpl.project) projectInput.value = tpl.project;
-  if (proxyUrlInput) proxyUrlInput.value = tpl.proxyBaseUrl || '';
-  if (headersText) headersText.value = tpl.headers;
-  if (bodyText) bodyText.value = tpl.body;
-
-  if (bodyMatchTypeSelect) {
-    bodyMatchTypeSelect.value = tpl.bodyMatchType;
+export function buildStubFromTemplate(key, project = '') {
+  const base = STUB_TEMPLATES[key] || STUB_TEMPLATES['uri-get'];
+  const cloned = JSON.parse(JSON.stringify(base));
+  const cleanProject = typeof project === 'string' ? project.trim() : '';
+  if (cleanProject) {
+    cloned.metadata = {
+      ...(cloned.metadata || {}),
+      project: cleanProject
+    };
   }
-  if (bodyMatchPatternInput) {
-    bodyMatchPatternInput.value = tpl.bodyMatchPattern;
+  return cloned;
+}
+
+function buildWorkspaceTemplates(project = '') {
+  return Object.entries(STUB_TEMPLATES).map(([key, tpl]) => ({
+    key,
+    label: tpl.name || key,
+    buildText: () => JSON.stringify(buildStubFromTemplate(key, project), null, 2)
+  }));
+}
+
+function getActiveProjectFilter() {
+  return '';
+}
+
+export function openStubEditor(stub, clone = false, customTitle = null) {
+  const activeProj = getActiveProjectFilter();
+  let initialStub;
+
+  if (stub && clone) {
+    initialStub = cleanStubForWireMock(stub);
+    initialStub.name = `${stub.name || 'Stub'} (Copy)`;
+    delete initialStub.id;
+    delete initialStub.uuid;
+  } else if (stub) {
+    initialStub = cleanStubForWireMock(stub);
+  } else {
+    initialStub = buildStubFromTemplate('uri-get', activeProj);
   }
-  if (bodyMatchContainer) {
-    if (tpl.bodyMatchType === 'none') {
-      bodyMatchContainer.classList.add('hidden');
-    } else {
-      bodyMatchContainer.classList.remove('hidden');
+
+  const title = customTitle || (clone
+    ? 'Duplicate Stub Mapping'
+    : (stub ? 'Edit Stub Mapping' : 'Create New Stub'));
+
+  openDocumentWorkspace({
+    title,
+    text: JSON.stringify(initialStub, null, 2),
+    format: 'json',
+    editable: true,
+    saveLabel: '💾 Save Mapping',
+    templates: !stub ? buildWorkspaceTemplates(activeProj) : null,
+    defaultTemplateKey: 'uri-get',
+    onOpenOpenApi: !stub ? () => {
+      closeDocumentWorkspace(true);
+      openImportModal('openapi');
+    } : null,
+    onCommit: async (nextText) => {
+      if (!nextText || !nextText.trim()) {
+        showToast('Stub mapping JSON cannot be empty.', { type: 'error' });
+        return false;
+      }
+
+      let parsed;
+      try {
+        parsed = JSON.parse(nextText);
+      } catch (err) {
+        showToast('Cannot save: Invalid JSON: ' + err.message, { type: 'error' });
+        return false;
+      }
+
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        showToast('Cannot save: Stub mapping root must be a JSON object.', { type: 'error' });
+        return false;
+      }
+
+      const stubPayload = cleanStubForWireMock(parsed);
+      const existingId = (!clone && stub) ? (stub.id || stub.uuid) : null;
+      const payloadId = (stubPayload && !clone) ? (stubPayload.id || stubPayload.uuid) : null;
+      const targetId = existingId || payloadId;
+      const existsInCatalog = Boolean(targetId)
+        && (state.currentStubs || []).some(s => (s.id || s.uuid) === targetId);
+
+      if (clone && stubPayload) {
+        delete stubPayload.id;
+        delete stubPayload.uuid;
+      }
+
+      try {
+        const saved = (!clone && existsInCatalog)
+          ? await saveStubMapping(targetId, { ...stubPayload, id: targetId })
+          : await createStubMapping(stubPayload);
+
+        if (uiActions.loadData) {
+          await uiActions.loadData();
+        }
+        const savedId = (saved && (saved.id || saved.uuid)) || targetId;
+        if (savedId) {
+          const found = stubCatalog.getById(savedId);
+          if (found && uiActions.selectStub) {
+            uiActions.selectStub(found, true);
+          }
+        }
+        showToast('Stub saved', { type: 'success' });
+        return true;
+      } catch (err) {
+        showToast('Failed to save stub mapping: ' + err.message, { type: 'error' });
+        return false;
+      }
     }
-  }
-  updateBodyMatchLabel(tpl.bodyMatchType);
+  });
 }
 
 export function openStubEditorFromRequest(reqObj) {
@@ -228,290 +435,148 @@ export function openStubEditorFromRequest(reqObj) {
   const rawBody = reqObj.body || '';
   const bodyPatterns = [];
   if (rawBody.trim()) {
-    try {
-      JSON.parse(rawBody);
-      bodyPatterns.push({ equalToJson: rawBody.trim() });
-    } catch {
+    const normalized = normalizeJsonPayload(rawBody);
+    if (normalized !== null) {
+      bodyPatterns.push({
+        equalToJson: normalized,
+        ignoreArrayOrder: true,
+        ignoreExtraElements: true
+      });
+    } else {
       bodyPatterns.push({ equalTo: rawBody });
     }
   }
+  const activeProj = getActiveProjectFilter();
   const syntheticStub = {
     name: `${method} ${url}`,
     priority: 5,
     request: {
       method,
       url,
-      bodyPatterns: bodyPatterns.length > 0 ? bodyPatterns : undefined
+      ...(bodyPatterns.length > 0 ? { bodyPatterns } : {})
     },
     response: {
       status: 200,
       headers: { 'Content-Type': 'application/json' },
       jsonBody: { status: 'ok' }
     },
-    metadata: {}
+    metadata: activeProj ? { project: activeProj } : {}
   };
-  openStubEditor(syntheticStub, false);
-  const titleEl = document.getElementById('editor-modal-title');
-  if (titleEl) {
-    titleEl.textContent = 'Create Stub from Unmatched Request';
+  openStubEditor(syntheticStub, false, 'Create Stub from Journal Request');
+}
+
+export async function handleToggleStub(stubId) {
+  if (!stubId) return;
+  try {
+    await toggleStubState(stubId);
+    if (uiActions.loadData) {
+      await uiActions.loadData();
+    }
+    if (state.selectedStubId === stubId) {
+      const found = stubCatalog.getById(stubId);
+      if (found && uiActions.selectStub) {
+        uiActions.selectStub(found, false);
+      }
+    }
+    showToast('Stub state updated', { type: 'success' });
+  } catch (err) {
+    showToast('Failed to toggle stub: ' + err.message, { type: 'error' });
   }
 }
 
-export function openStubEditor(stub, clone = false) {
-  const modal = document.getElementById('stub-editor-modal');
-  if (!modal) return;
+export async function handleDeleteStub(stubId) {
+  if (!stubId) return;
+  const found = stubCatalog.getById(stubId);
+  const name = found ? (found.name || stubId) : stubId;
+  const outcome = await confirmDialog({
+    title: 'Delete Stub Mapping',
+    message: `Are you sure you want to permanently delete stub "${name}"?`,
+    confirmLabel: 'Delete Stub',
+    cancelLabel: 'Cancel',
+    danger: true
+  });
+  if (outcome !== 'confirm') return;
 
-  activeEditingStub = stub;
-  isCloneMode = clone;
-
-  const titleEl = document.getElementById('editor-modal-title');
-  if (titleEl) {
-    titleEl.textContent = clone ? 'Duplicate Stub Mapping' : (stub ? 'Edit Stub Mapping' : 'Create New Stub');
+  try {
+    await deleteStubMapping(stubId);
+    state.selectedStubIds.delete(stubId);
+    if (state.selectedStubId === stubId) {
+      state.selectedStubId = null;
+      if (elements.stubDetailView) elements.stubDetailView.classList.add('hidden');
+      if (elements.stubDetailEmpty) elements.stubDetailEmpty.classList.remove('hidden');
+    }
+    if (uiActions.loadData) {
+      await uiActions.loadData();
+    }
+    showToast(`Deleted stub "${name}"`, { type: 'success' });
+  } catch (err) {
+    showToast('Failed to delete stub: ' + err.message, { type: 'error' });
   }
-
-  const openApiBanner = document.getElementById('editor-openapi-banner');
-  const templateGroup = document.getElementById('editor-template-group');
-  const templateSelect = document.getElementById('editor-template-select');
-  const bodyMatchTypeSelect = document.getElementById('editor-body-match-type');
-  const bodyMatchPatternInput = document.getElementById('editor-body-match-pattern');
-  const bodyMatchContainer = document.getElementById('editor-body-match-container');
-
-  const nameInput = document.getElementById('editor-name');
-  const methodSelect = document.getElementById('editor-method');
-  const urlInput = document.getElementById('editor-url');
-  const statusInput = document.getElementById('editor-status');
-  const priorityInput = document.getElementById('editor-priority');
-  const projectInput = document.getElementById('editor-project');
-  const tagsInput = document.getElementById('editor-tags');
-  const proxyUrlInput = document.getElementById('editor-proxy-url');
-  const headersText = document.getElementById('editor-headers');
-  const bodyText = document.getElementById('editor-body');
-
-  const req = stub ? stub.request : {};
-  const res = stub ? stub.response : {};
-  const meta = stub ? (stub.metadata || {}) : {};
-  const activeProj = (state.activeProjectFilter && state.activeProjectFilter !== '*' && state.activeProjectFilter !== '_all')
-    ? state.activeProjectFilter
-    : '';
-
-  if (!stub) {
-    // New stub creation: show OpenAPI guidance & template presets
-    if (openApiBanner) openApiBanner.classList.remove('hidden');
-    if (templateGroup) templateGroup.classList.remove('hidden');
-    if (templateSelect) templateSelect.value = 'uri-get';
-
-    // Populate with uri-get template
-    applyStubTemplate('uri-get');
-    if (projectInput) projectInput.value = activeProj;
-  } else {
-    // Editing or duplicating existing stub: hide OpenAPI banner and template presets
-    if (openApiBanner) openApiBanner.classList.add('hidden');
-    if (templateGroup) templateGroup.classList.add('hidden');
-    if (templateSelect) templateSelect.value = 'custom';
-
-    if (nameInput) nameInput.value = clone ? `${stub.name || 'Stub'} (Copy)` : (stub.name || '');
-    if (methodSelect) methodSelect.value = (req.method || 'GET').toUpperCase();
-    if (urlInput) urlInput.value = stub ? (req.url || req.urlPath || req.urlPathTemplate || req.urlPattern || '/') : '/';
-    if (statusInput) statusInput.value = (res.status != null) ? res.status : 200;
-    if (priorityInput) priorityInput.value = (stub && stub.priority) ? stub.priority : 5;
-    if (projectInput) projectInput.value = meta.project || activeProj;
-    if (tagsInput) tagsInput.value = Array.isArray(meta.tags) ? meta.tags.join(', ') : (meta.tags || '');
-    if (proxyUrlInput) proxyUrlInput.value = res.proxyBaseUrl || meta.proxyBaseUrl || '';
-
-    // Extract request body patterns
-    let matchType = 'none';
-    let matchPattern = '';
-    if (req.bodyPatterns && req.bodyPatterns.length > 0) {
-      const bp = req.bodyPatterns[0];
-      if (bp.contains) {
-        matchType = 'contains';
-        matchPattern = bp.contains;
-      } else if (bp.equalToJson) {
-        matchType = 'equalToJson';
-        matchPattern = typeof bp.equalToJson === 'string' ? bp.equalToJson : JSON.stringify(bp.equalToJson, null, 2);
-      } else if (bp.equalTo) {
-        matchType = 'equalTo';
-        matchPattern = bp.equalTo;
-      } else if (bp.matchesJsonPath) {
-        matchType = 'matchesJsonPath';
-        matchPattern = bp.matchesJsonPath;
-      }
-    }
-
-    if (bodyMatchTypeSelect) bodyMatchTypeSelect.value = matchType;
-    if (bodyMatchPatternInput) bodyMatchPatternInput.value = matchPattern;
-    if (bodyMatchContainer) {
-      if (matchType === 'none') {
-        bodyMatchContainer.classList.add('hidden');
-      } else {
-        bodyMatchContainer.classList.remove('hidden');
-      }
-    }
-    updateBodyMatchLabel(matchType);
-
-    // Extract response headers
-    const headerLines = [];
-    if (res.headers) {
-      for (const [k, v] of Object.entries(res.headers)) {
-        headerLines.push(`${k}: ${v}`);
-      }
-    }
-    if (headersText) headersText.value = headerLines.join('\n');
-
-    // Response body
-    let bodyContent = '';
-    if (res.body != null) {
-      bodyContent = res.body;
-    } else if (res.jsonBody != null) {
-      bodyContent = JSON.stringify(res.jsonBody, null, 2);
-    }
-    if (bodyText) bodyText.value = bodyContent;
-  }
-
-  modal.classList.remove('hidden');
 }
 
-export function closeStubEditor() {
-  const modal = document.getElementById('stub-editor-modal');
-  if (modal) modal.classList.add('hidden');
-  activeEditingStub = null;
-  isCloneMode = false;
-}
-
-export function saveStubEditor() {
-  const nameInput = document.getElementById('editor-name');
-  const methodSelect = document.getElementById('editor-method');
-  const urlInput = document.getElementById('editor-url');
-  const statusInput = document.getElementById('editor-status');
-  const priorityInput = document.getElementById('editor-priority');
-  const projectInput = document.getElementById('editor-project');
-  const tagsInput = document.getElementById('editor-tags');
-  const proxyUrlInput = document.getElementById('editor-proxy-url');
-  const headersText = document.getElementById('editor-headers');
-  const bodyText = document.getElementById('editor-body');
-  const bodyMatchTypeSelect = document.getElementById('editor-body-match-type');
-  const bodyMatchPatternInput = document.getElementById('editor-body-match-pattern');
-
-  const method = methodSelect ? methodSelect.value : 'GET';
-  const url = (urlInput ? urlInput.value.trim() : '') || '/';
-  const status = statusInput ? parseInt(statusInput.value, 10) : 200;
-  const priority = priorityInput ? parseInt(priorityInput.value, 10) : 5;
-  const name = nameInput ? nameInput.value.trim() : '';
-  const project = projectInput ? projectInput.value.trim() : '';
-  const tags = tagsInput ? tagsInput.value.split(',').map(s => s.trim()).filter(Boolean) : [];
-  const proxyUrl = proxyUrlInput ? proxyUrlInput.value.trim() : '';
-
-  // Parse headers
-  const responseHeaders = {};
-  if (headersText && headersText.value.trim()) {
-    headersText.value.trim().split('\n').forEach(line => {
-      const idx = line.indexOf(':');
-      if (idx > 0) {
-        responseHeaders[line.substring(0, idx).trim()] = line.substring(idx + 1).trim();
-      }
+export function initStubLifecycleHandlers() {
+  if (elements.btnCreateStub) {
+    elements.btnCreateStub.addEventListener('click', () => openStubEditor(null, false));
+  }
+  if (elements.btnEditStub) {
+    elements.btnEditStub.addEventListener('click', () => {
+      if (!state.selectedStubId) return;
+      const stub = stubCatalog.getById(state.selectedStubId);
+      if (stub) openStubEditor(stub, false);
+    });
+  }
+  if (elements.btnCloneStub) {
+    elements.btnCloneStub.addEventListener('click', () => {
+      if (!state.selectedStubId) return;
+      const stub = stubCatalog.getById(state.selectedStubId);
+      if (stub) openStubEditor(stub, true);
+    });
+  }
+  if (elements.btnToggleStub) {
+    elements.btnToggleStub.addEventListener('click', () => {
+      if (!state.selectedStubId) return;
+      handleToggleStub(state.selectedStubId);
+    });
+  }
+  if (elements.btnDeleteStub) {
+    elements.btnDeleteStub.addEventListener('click', () => {
+      if (!state.selectedStubId) return;
+      handleDeleteStub(state.selectedStubId);
     });
   }
 
-  // Build Request Pattern
-  const requestPattern = { method };
-  if (url.includes('{') && url.includes('}')) {
-    requestPattern.urlPathTemplate = url;
-  } else if (url.includes('*') || url.includes('.*')) {
-    requestPattern.urlPattern = url;
-  } else {
-    requestPattern.url = url;
-  }
-
-  // Preserve existing request headers/queryParameters/cookies if editing
-  if (activeEditingStub && !isCloneMode && activeEditingStub.request) {
-    if (activeEditingStub.request.headers) {
-      requestPattern.headers = activeEditingStub.request.headers;
-    }
-    if (activeEditingStub.request.queryParameters) {
-      requestPattern.queryParameters = activeEditingStub.request.queryParameters;
-    }
-    if (activeEditingStub.request.cookies) {
-      requestPattern.cookies = activeEditingStub.request.cookies;
-    }
-  }
-
-  // Request body matching
-  const bodyMatchType = bodyMatchTypeSelect ? bodyMatchTypeSelect.value : 'none';
-  const bodyMatchPattern = bodyMatchPatternInput ? bodyMatchPatternInput.value : '';
-
-  if (bodyMatchType !== 'none' && bodyMatchPattern.trim()) {
-    if (bodyMatchType === 'contains') {
-      requestPattern.bodyPatterns = [{ contains: bodyMatchPattern.trim() }];
-    } else if (bodyMatchType === 'equalTo') {
-      requestPattern.bodyPatterns = [{ equalTo: bodyMatchPattern }];
-    } else if (bodyMatchType === 'equalToJson') {
-      requestPattern.bodyPatterns = [{
-        equalToJson: bodyMatchPattern.trim(),
-        ignoreArrayOrder: true,
-        ignoreExtraElements: true
-      }];
-    } else if (bodyMatchType === 'matchesJsonPath') {
-      requestPattern.bodyPatterns = [{ matchesJsonPath: bodyMatchPattern.trim() }];
-    }
-  }
-
-  // Build Response Definition
-  const responseDef = { status };
-  if (proxyUrl) {
-    responseDef.proxyBaseUrl = proxyUrl;
-  }
-  if (Object.keys(responseHeaders).length > 0) {
-    responseDef.headers = responseHeaders;
-  }
-  const rawBody = bodyText ? bodyText.value : '';
-  if (rawBody && !proxyUrl) {
-    try {
-      responseDef.jsonBody = JSON.parse(rawBody);
-    } catch {
-      responseDef.body = rawBody;
-    }
-  }
-
-  // Preserve existing metadata, update project & tags
-  const originalMeta = activeEditingStub && activeEditingStub.metadata ? { ...activeEditingStub.metadata } : {};
-  if (project) originalMeta.project = project;
-  if (tags.length > 0) originalMeta.tags = tags;
-  if (proxyUrl) {
-    originalMeta.mode = 'proxy';
-    originalMeta.proxyBaseUrl = proxyUrl;
-  }
-
-  const stubPayload = {
-    name: name || undefined,
-    priority,
-    request: requestPattern,
-    response: responseDef,
-    metadata: originalMeta
-  };
-
-  // Preserve scenario attributes if present
-  if (activeEditingStub && !isCloneMode) {
-    if (activeEditingStub.scenarioName) stubPayload.scenarioName = activeEditingStub.scenarioName;
-    if (activeEditingStub.requiredScenarioState) stubPayload.requiredScenarioState = activeEditingStub.requiredScenarioState;
-    if (activeEditingStub.newScenarioState) stubPayload.newScenarioState = activeEditingStub.newScenarioState;
-  }
-
-  const savePromise = (isCloneMode || !activeEditingStub || !activeEditingStub.id)
-    ? createStubMapping(stubPayload)
-    : saveStubMapping(activeEditingStub.id, { ...stubPayload, id: activeEditingStub.id });
-
-  return savePromise
-    .then(saved => {
-      closeStubEditor();
-      return loadData().then(() => {
-        if (saved && saved.id) {
-          const found = [...state.currentStubs, ...state.disabledStubs].find(s => s.id === saved.id);
-          if (found) selectStub(found, true);
-        }
-      });
-    })
-    .catch(err => {
-      alert('Failed to save stub mapping: ' + err.message);
+  if (elements.btnWelcomeOpenApi) {
+    elements.btnWelcomeOpenApi.addEventListener('click', () => {
+      openImportModal('openapi');
     });
-}
+  }
+  if (elements.btnWelcomeCreate) {
+    elements.btnWelcomeCreate.addEventListener('click', () => {
+      openStubEditor(null, false);
+    });
+  }
 
+  if (elements.btnBulkEnable) {
+    elements.btnBulkEnable.addEventListener('click', () => executeBulkAction('enable'));
+  }
+  if (elements.btnBulkDisable) {
+    elements.btnBulkDisable.addEventListener('click', () => executeBulkAction('disable'));
+  }
+  if (elements.btnBulkExport) {
+    elements.btnBulkExport.addEventListener('click', () => executeBulkAction('export'));
+  }
+  if (elements.btnBulkDelete) {
+    elements.btnBulkDelete.addEventListener('click', () => executeBulkAction('delete'));
+  }
+
+  if (elements.importTabOpenApi) {
+    elements.importTabOpenApi.addEventListener('click', () => switchImportTab('openapi'));
+  }
+  if (elements.importTabBundle) {
+    elements.importTabBundle.addEventListener('click', () => switchImportTab('bundle'));
+  }
+  if (elements.btnSubmitBundleImport) {
+    elements.btnSubmitBundleImport.addEventListener('click', handleBundleImport);
+  }
+  initBundleImport();
+}

@@ -16,9 +16,12 @@ dependencies {
     api libs.casual.api
     api libs.casual.network
     api libs.casual.network.protocol
+    api libs.casual.json.provider.gson
     implementation libs.netty.all
     implementation libs.jackson.databind
-    testImplementation 'jakarta.enterprise.concurrent:jakarta.enterprise.concurrent-api:3.0.3'
+    implementation 'jakarta.enterprise.concurrent:jakarta.enterprise.concurrent-api:3.0.3'
+    compileOnly project(':wiremock-extension-async')
+    testImplementation project(':wiremock-extension-async')
     testImplementation project(':wiremock-extension-tcp-netem')
 }
 
@@ -28,6 +31,33 @@ tasks.register('quarkusIntegrationTest', Test) {
     testClassesDirs = sourceSets.quarkusTest.output.classesDirs
     classpath = sourceSets.quarkusTest.runtimeClasspath
     useJUnitPlatform()
+}
+
+tasks.withType(Test).configureEach {
+    systemProperty 'CASUAL_OUTBOUND_UNMANAGED', 'true'
+    systemProperty 'CASUAL_UNMANAGED', 'true'
+    environment 'CASUAL_OUTBOUND_UNMANAGED', 'true'
+    environment 'CASUAL_UNMANAGED', 'true'
+}
+
+tasks.register('clientJar', Jar) {
+    group = 'build'
+    description = 'Assembles a standalone, executable fat-jar for the CasualClient CLI.'
+    archiveBaseName = 'wiremock-casual-client'
+    archiveClassifier = ''
+    manifest {
+        attributes(
+            'Main-Class': 'com.github.mattiasgreen.wiremock.casual.CasualClient',
+            'Implementation-Title': 'WireMock Casual Standalone Client',
+            'Implementation-Version': project.version
+        )
+    }
+    from sourceSets.main.output
+    dependsOn configurations.runtimeClasspath
+    from {
+        configurations.runtimeClasspath.findAll { it.name.endsWith('.jar') }.collect { zipTree(it) }
+    }
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
 }
 
 

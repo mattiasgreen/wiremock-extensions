@@ -1,0 +1,9 @@
+dependencies {
+    implementation project(':wiremock-extension-common')
+    implementation libs.zstd.jni
+    implementation libs.jackson.databind
+}
+
+tasks.withType(Test).configureEach {
+    maxHeapSize = '1024m'
+}

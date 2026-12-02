@@ -4,17 +4,14 @@ import com.github.mattiasgreen.wiremock.netem.journal.NetEmCircularJournal;
 import com.github.mattiasgreen.wiremock.netem.model.NetEmProxyConfig;
 import java.io.IOException;
 import java.util.Collection;
-import java.util.Objects;
 import java.util.Optional;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentMap;
 
+/**
+ * Backward-compatible registry delegate exposing the default {@link NetEmEngine}.
+ */
 public class TcpNetEmRegistry {
 
     private static final TcpNetEmRegistry INSTANCE = new TcpNetEmRegistry();
-
-    private final NetEmCircularJournal journal = new NetEmCircularJournal();
-    private final ConcurrentMap<String, TcpNetEmProxy> proxies = new ConcurrentHashMap<>();
 
     private TcpNetEmRegistry() {}
 
@@ -22,56 +19,35 @@ public class TcpNetEmRegistry {
         return INSTANCE;
     }
 
+    public NetEmEngine getEngine() {
+        return NetEmEngine.getDefault();
+    }
+
     public NetEmCircularJournal getJournal() {
-        return journal;
+        return getEngine().getJournal();
     }
 
     public TcpNetEmProxy register(NetEmProxyConfig config) throws IOException {
-        Objects.requireNonNull(config, "config must not be null");
-        TcpNetEmProxy existing = proxies.get(config.getName());
-        if (existing != null) {
-            existing.stop();
-        }
-        TcpNetEmProxy proxy = new TcpNetEmProxy(config, journal);
-        proxy.start();
-        proxies.put(config.getName(), proxy);
-        return proxy;
+        return getEngine().register(config);
     }
 
     public Optional<TcpNetEmProxy> get(String name) {
-        if (name == null) {
-            return Optional.empty();
-        }
-        return Optional.ofNullable(proxies.get(name));
+        return getEngine().get(name);
     }
 
     public Collection<TcpNetEmProxy> list() {
-        return proxies.values();
+        return getEngine().list();
     }
 
     public boolean remove(String name) {
-        if (name == null) {
-            return false;
-        }
-        TcpNetEmProxy removed = proxies.remove(name);
-        if (removed != null) {
-            removed.stop();
-            return true;
-        }
-        return false;
+        return getEngine().remove(name);
     }
 
     public void resetAll() {
-        for (TcpNetEmProxy proxy : proxies.values()) {
-            proxy.clearToxics();
-            proxy.setEnabled(true);
-        }
+        getEngine().resetAll();
     }
 
     public void closeAll() {
-        for (TcpNetEmProxy proxy : proxies.values()) {
-            proxy.stop();
-        }
-        proxies.clear();
+        getEngine().closeAll();
     }
 }

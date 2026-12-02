@@ -2,162 +2,85 @@
  * Stubs master-detail viewer, filtering, project grouping, and cURL generator.
  * Handles search filtering, detail card rendering, and transfer to HTTP tester.
  */
-import { state } from './state.js';
+import { state, uiActions, registerUiActions } from './state.js';
 import { elements, escapeHtml } from './dom.js';
-import { highlightJson } from './highlighter.js';
-import { setRoute, toBase64, activateTab } from './router.js';
-import { getStubProject } from './projects.js';
-import { handleToggleStub, handleDeleteStub, openStubEditor } from './lifecycle.js';
-import { handleStubCheckboxClick, updateBulkToolbar } from './bulk-actions.js';
-import { normalizeStatefulModelsToStubs } from './dynamic-stubs.js';
-import { matchesStub } from './filter.js';
+import { showToast } from './dialog.js';
+import { detectFormat } from './highlighter.js';
+import {
+  mountPolyglotViewer,
+  formatCasualBufferDescriptor,
+  formatPayloadDescriptor,
+  detectCharset
+} from './polyglot-viewer.js';
+import { openDocumentWorkspace } from './document-workspace.js';
+import { setRoute, activateTab } from './router.js';
+import {
+  stubCatalog,
+  getStubUrl,
+  generateCurl,
+  generateCreateStubCurl,
+  generateJavaStubFor,
+  getStubProject,
+  isStubParked
+} from './stub-catalog.js';
+import { openStubEditor } from './lifecycle.js';
+import { handleStubCheckboxClick, updateBulkToolbar, handleSelectAllToggle } from './bulk-actions.js';
+import { exportStubs } from './import-export.js';
+import { sendStubToTester } from './tester.js';
 
-export function getStubUrl(req) {
-  if (!req) return '/';
-  return (
-    req.url ||
-    req.urlPath ||
-    req.urlPathTemplate ||
-    req.urlPattern ||
-    req.urlPathPattern ||
-    req.urlPathMatching ||
-    '/'
-  );
+export { getStubUrl, generateCurl, generateCreateStubCurl, generateJavaStubFor, sendStubToTester };
+
+export function updateFilterCounts() {
+  const counts = stubCatalog.getCounts();
+  const elAll = document.getElementById('count-filter-all');
+  const elAct = document.getElementById('count-filter-active');
+  const elDis = document.getElementById('count-filter-disabled');
+  if (elAll) elAll.textContent = counts.all;
+  if (elAct) elAct.textContent = counts.active;
+  if (elDis) elDis.textContent = counts.disabled;
 }
 
-export function generateCurl(method, path, headers = {}, body = '') {
-  const origin = (state.targetConfig && state.targetConfig.fullUrl) ||
-    state.apiBaseUrl ||
-    (typeof window !== 'undefined' ? window.location.origin : '') ||
-    'http://localhost:8080';
-  const cleanPath = path || '/';
-  const fullUrl = cleanPath.startsWith('http') ? cleanPath : `${origin}${cleanPath.startsWith('/') ? '' : '/'}${cleanPath}`;
-  const parts = [`curl -X ${method || 'GET'} "${fullUrl}"`];
-  for (const [k, v] of Object.entries(headers)) {
-    if (v) parts.push(`-H "${k}: ${v}"`);
-  }
-  if (body && ['POST', 'PUT', 'PATCH', 'DELETE'].includes((method || 'GET').toUpperCase())) {
-    const escapedBody = String(body).replace(/"/g, '\\"');
-    parts.push(`-d "${escapedBody}"`);
-  }
-  return parts.join(' \\\n  ');
+let currentStubViewMode = 'rich';
+let currentRawStubJson = '';
+let currentStubHeaders = {};
+let currentStubTitle = '';
+let stubViewerController = null;
+
+function closeStubDropdowns() {
+  const pairs = [
+    ['btn-stub-copy-menu', 'stub-copy-menu']
+  ];
+  pairs.forEach(([btnId, menuId]) => {
+    const btn = document.getElementById(btnId);
+    const menu = document.getElementById(menuId);
+    if (menu) menu.classList.add('hidden');
+    if (btn) btn.setAttribute('aria-expanded', 'false');
+  });
 }
 
-export function generateCreateStubCurl(stub) {
-  if (!stub) return '';
-  const origin = (state.targetConfig && state.targetConfig.fullUrl) ||
-    state.apiBaseUrl ||
-    (typeof window !== 'undefined' ? window.location.origin : '') ||
-    'http://localhost:8080';
-
-  const isDynamic = Boolean(stub.isDynamic);
-  const endpoint = isDynamic ? `${origin}/__admin/stateful/rules` : `${origin}/__admin/mappings`;
-  const payload = isDynamic ? (stub.rule || stub) : stub;
-  const jsonStr = JSON.stringify(payload, null, 2);
-
-  return [
-    `curl -X POST "${endpoint}" \\`,
-    `  -H "Content-Type: application/json" \\`,
-    `  --data-binary @- << 'EOF'`,
-    jsonStr,
-    `EOF`
-  ].join('\n');
+export function getAllCatalogStubs() {
+  return stubCatalog.getAll();
 }
 
-export function generateJavaStubFor(stub) {
-  if (!stub) return '';
-  const req = stub.request || {};
-  const res = stub.response || {};
-  const method = (req.method || 'ANY').toLowerCase();
-  const wmMethod = ['get', 'post', 'put', 'delete', 'patch', 'head', 'options'].includes(method) ? method : 'any';
+export function findCatalogStubById(id) {
+  return stubCatalog.getById(id);
+}
 
-  let urlMatcher = `urlEqualTo("${(req.url || '/').replace(/"/g, '\\"')}")`;
-  if (req.urlPathTemplate) {
-    urlMatcher = `urlPathTemplate("${req.urlPathTemplate.replace(/"/g, '\\"')}")`;
-  } else if (req.urlPattern || req.urlPathPattern || req.urlPathMatching) {
-    const pat = req.urlPattern || req.urlPathPattern || req.urlPathMatching;
-    urlMatcher = `urlMatching("${pat.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}")`;
-  } else if (req.urlPath) {
-    urlMatcher = `urlPathEqualTo("${req.urlPath.replace(/"/g, '\\"')}")`;
-  }
+export function getVisibleCatalogStubs(searchQuery) {
+  const filter = (searchQuery !== undefined ? searchQuery : (elements.searchBox && elements.searchBox.value || '')).trim();
+  return stubCatalog.query({
+    search: filter,
+    status: state.statusFilter
+  });
+}
 
-  const lines = [`stubFor(${wmMethod}(${urlMatcher})`];
-  if (stub.name) {
-    lines.push(`    .withName("${String(stub.name).replace(/"/g, '\\"')}")`);
-  }
-  if (stub.priority && stub.priority !== 5) {
-    lines.push(`    .atPriority(${stub.priority})`);
-  }
-  if (req.headers) {
-    for (const [k, v] of Object.entries(req.headers)) {
-      const val = v.equalTo || v.contains || v.matches || '';
-      const op = v.contains ? 'containing' : (v.matches ? 'matching' : 'equalTo');
-      if (val) {
-        lines.push(`    .withHeader("${k.replace(/"/g, '\\"')}", ${op}("${String(val).replace(/"/g, '\\"')}"))`);
-      }
-    }
-  }
-  if (req.bodyPatterns && req.bodyPatterns.length > 0) {
-    const bp = req.bodyPatterns[0];
-    if (bp.equalToJson) {
-      const jsonStr = typeof bp.equalToJson === 'string' ? bp.equalToJson : JSON.stringify(bp.equalToJson);
-      lines.push(`    .withRequestBody(equalToJson("${jsonStr.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}", true, true))`);
-    } else if (bp.contains) {
-      lines.push(`    .withRequestBody(containing("${String(bp.contains).replace(/"/g, '\\"')}"))`);
-    } else if (bp.matchesJsonPath) {
-      lines.push(`    .withRequestBody(matchingJsonPath("${String(bp.matchesJsonPath).replace(/"/g, '\\"')}"))`);
-    } else if (bp.equalTo) {
-      lines.push(`    .withRequestBody(equalTo("${String(bp.equalTo).replace(/"/g, '\\"')}"))`);
-    }
-  }
-
-  if (res.proxyBaseUrl) {
-    lines.push(`    .willReturn(aResponse().proxiedFrom("${String(res.proxyBaseUrl).replace(/"/g, '\\"')}")));`);
-    return lines.join('\n');
-  }
-
-  const status = res.status || 200;
-  lines.push(`    .willReturn(aResponse()`);
-  lines.push(`        .withStatus(${status})`);
-  if (res.headers) {
-    for (const [k, v] of Object.entries(res.headers)) {
-      lines.push(`        .withHeader("${k.replace(/"/g, '\\"')}", "${String(v).replace(/"/g, '\\"')}")`);
-    }
-  }
-  const rawBody = res.jsonBody ? JSON.stringify(res.jsonBody) : (res.body || '');
-  if (rawBody) {
-    lines.push(`        .withBody("${String(rawBody).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\r?\n/g, '\\n')}")`);
-  }
-  if (Array.isArray(res.transformers) && res.transformers.includes('response-template')) {
-    lines.push(`        .withTransformers("response-template")`);
-  }
-  lines.push(`    ));`);
-  return lines.join('\n');
+export function getCatalogCounts(projectFilter = null) {
+  return stubCatalog.getCounts(projectFilter);
 }
 
 export function renderStubList() {
-  const filter = (elements.searchBox && elements.searchBox.value || '').trim();
-  const dynamicStubs = normalizeStatefulModelsToStubs(state.statefulModels || []);
-  const allStubs = [...state.currentStubs, ...state.disabledStubs, ...dynamicStubs];
-
-  const filtered = allStubs.filter(s => {
-    const isDynamic = !!s.isDynamic;
-    const isDisabled = state.disabledStubs.some(d => d.id === s.id);
-
-    if (state.statusFilter === 'active' && (isDisabled || isDynamic)) return false;
-    if (state.statusFilter === 'disabled' && (!isDisabled || isDynamic)) return false;
-    if (state.statusFilter === 'dynamic' && !isDynamic) return false;
-
-    if (state.selectedProject) {
-      const proj = isDynamic ? (s.metadata && s.metadata.project) : getStubProject(s);
-      if (proj !== state.selectedProject) return false;
-    }
-
-    if (!filter) return true;
-    const url = getStubUrl(s.request);
-    const proj = isDynamic ? (s.metadata && s.metadata.project || '') : getStubProject(s);
-    return matchesStub(s, filter, url, proj);
-  });
+  const allStubs = getAllCatalogStubs();
+  const filtered = getVisibleCatalogStubs();
 
   if (allStubs.length === 0) {
     elements.stubList.innerHTML = `
@@ -206,13 +129,12 @@ export function renderStubList() {
 
   elements.stubList.innerHTML = '';
   filtered.forEach(stub => {
-    const isDynamic = !!stub.isDynamic;
-    const isDisabled = state.disabledStubs.some(d => d.id === stub.id);
+    const isDisabled = isStubParked(stub);
     const isSelected = stub.id === state.selectedStubId;
     const isChecked = state.selectedStubIds.has(stub.id);
 
     const card = document.createElement('div');
-    card.className = `stub-card ${isSelected ? 'selected' : ''} ${isDisabled ? 'stub-disabled' : ''} ${isDynamic ? 'stub-dynamic' : ''}`;
+    card.className = `stub-card ${isSelected ? 'selected' : ''} ${isDisabled ? 'stub-disabled' : ''}`;
     card.setAttribute('data-stub-id', stub.id);
     card.setAttribute('data-testid', 'stub-card');
 
@@ -227,7 +149,7 @@ export function renderStubList() {
       ? (casualErrorHeader || (rawStatus >= 200 && rawStatus < 300 ? 'OK' : (rawStatus === 404 ? 'TPENOENT' : 'TPESVCFAIL')))
       : null;
     const name = stub.name || (isCasual ? `Casual ${casualState}` : (stub.response && stub.response.status ? `Status ${stub.response.status}` : 'Unnamed'));
-    const project = isDynamic ? (stub.metadata && stub.metadata.project) : getStubProject(stub);
+    const project = getStubProject(stub);
     const isProxy = (stub.response && !!stub.response.proxyBaseUrl) || (stub.metadata && stub.metadata.mode === 'proxy');
     const isTemplated = Boolean(stub.response && Array.isArray(stub.response.transformers) && stub.response.transformers.includes('response-template'));
     const statusCode = isProxy ? 'PROXY' : (isCasual ? casualState : rawStatus);
@@ -243,7 +165,6 @@ export function renderStubList() {
           <span class="stub-card-url" title="${escapeHtml(url)}">${escapeHtml(url)}</span>
           <span class="stub-status-pill ${statusCls}">${escapeHtml(String(statusCode))}</span>
           ${isTemplated ? '<span class="status-badge badge-tpl" title="Uses WireMock response-template Handlebars transformer">TPL</span>' : ''}
-          ${isDynamic ? '<span class="status-badge badge-dynamic" title="In-memory Stateful AST simulation rule">🧠 STATEFUL</span>' : ''}
           ${isDisabled ? '<span class="status-badge badge-disabled">DISABLED</span>' : ''}
         </div>
         <div class="stub-card-bottom">
@@ -304,8 +225,7 @@ export function selectStub(stub, updateRoute = true) {
     return;
   }
 
-  const isDynamic = !!stub.isDynamic;
-  const isDisabled = state.disabledStubs.some(d => d.id === stub.id);
+  const isDisabled = isStubParked(stub);
   elements.stubDetailEmpty.classList.add('hidden');
   elements.stubDetailView.classList.remove('hidden');
 
@@ -329,213 +249,312 @@ export function selectStub(stub, updateRoute = true) {
   elements.detailStatus.textContent = status;
   elements.detailStatus.className = `card-value ${isProxy ? 'status-proxy' : (rawStatus >= 500 ? 'status-500' : (rawStatus >= 400 ? 'status-400' : 'status-200'))}`;
 
-  elements.detailPriority.textContent = stub.priority || (isDynamic ? 1 : 5);
-  elements.detailScenario.textContent = isDynamic
-    ? (stub.invariants && stub.invariants.length > 0 ? `${stub.invariants.length} Invariant Guard(s)` : 'Stateful Relational FSM')
-    : (stub.scenarioName
-      ? `${stub.scenarioName} [${stub.requiredScenarioState || 'Start'} -> ${stub.newScenarioState || 'Same'}]`
-      : 'None');
+  elements.detailPriority.textContent = stub.priority || 5;
+  elements.detailScenario.textContent = stub.scenarioName
+    ? `${stub.scenarioName} [${stub.requiredScenarioState || 'Start'} -> ${stub.newScenarioState || 'Same'}]`
+    : 'None';
 
   // Project card
   const detailProject = document.getElementById('detail-project');
   if (detailProject) {
-    const proj = isDynamic ? (stub.metadata && stub.metadata.project) : getStubProject(stub);
-    detailProject.textContent = proj;
+    detailProject.textContent = getStubProject(stub);
   }
 
   // Lifecycle state card
   const detailState = document.getElementById('detail-lifecycle-state');
   if (detailState) {
-    if (isDynamic) {
-      detailState.textContent = 'STATEFUL SIMULATION';
-      detailState.className = 'card-value text-dynamic';
-    } else if (!state.capabilities.lifecycle) {
-      detailState.textContent = 'ACTIVE';
-      detailState.className = 'card-value text-success';
-    } else {
-      detailState.textContent = isDisabled ? 'DISABLED' : 'ACTIVE';
-      detailState.className = `card-value ${isDisabled ? 'text-warning' : 'text-success'}`;
-    }
+    detailState.textContent = isDisabled ? 'DISABLED' : 'ACTIVE';
+    detailState.className = `card-value ${isDisabled ? 'text-warning' : 'text-success'}`;
   }
 
   // Toggle button label
   const btnToggle = document.getElementById('btn-toggle-stub');
   if (btnToggle) {
-    if (isDynamic) {
-      btnToggle.classList.add('hidden');
-    } else if (!state.capabilities.lifecycle) {
-      btnToggle.classList.remove('hidden');
-      btnToggle.setAttribute('disabled', 'true');
-      btnToggle.classList.add('cap-disabled');
-      btnToggle.textContent = '⏸️ Disable Stub';
-      btnToggle.setAttribute('title', 'Pausing/disabling stubs requires wiremock-extension-ui lifecycle endpoint');
-    } else {
-      btnToggle.classList.remove('hidden');
-      btnToggle.removeAttribute('disabled');
-      btnToggle.classList.remove('cap-disabled');
-      btnToggle.textContent = isDisabled ? '🟢 Enable Stub' : '⏸️ Disable Stub';
-      btnToggle.className = `btn btn-small ${isDisabled ? 'btn-success' : 'btn-warning'}`;
-      btnToggle.removeAttribute('title');
-    }
+    btnToggle.classList.remove('hidden');
+    btnToggle.removeAttribute('disabled');
+    btnToggle.classList.remove('cap-disabled');
+    btnToggle.textContent = isDisabled ? '🟢 Enable Stub' : '⏸️ Disable Stub';
+    btnToggle.className = `btn btn-small ${isDisabled ? 'btn-success' : 'btn-warning'}`;
+    btnToggle.title = isDisabled
+      ? 'Restore stub priority to active tier (<= 10)'
+      : 'Park stub at priority 100 (below active stubs and proxies)';
   }
 
   // Edit / Clone buttons
   const btnEdit = document.getElementById('btn-edit-stub');
   const btnClone = document.getElementById('btn-clone-stub');
-  if (btnEdit) btnEdit.style.display = isDynamic ? 'none' : '';
-  if (btnClone) btnClone.style.display = isDynamic ? 'none' : '';
+  if (btnEdit) btnEdit.style.display = '';
+  if (btnClone) btnClone.style.display = '';
 
-  // Dynamic / Stateful Specification section
-  const statefulSection = elements.detailStatefulSection || document.getElementById('detail-stateful-section');
-  if (statefulSection) {
-    if (isDynamic) {
-      statefulSection.classList.remove('hidden');
-      const entityLabel = document.getElementById('stateful-entity-label');
-      const scopeLabel = document.getElementById('stateful-route-scope');
-      const invCount = document.getElementById('stateful-invariants-count');
-      const invList = document.getElementById('stateful-invariants-list');
-      const mutCount = document.getElementById('stateful-mutations-count');
-      const mutList = document.getElementById('stateful-mutations-list');
+  closeStubDropdowns();
+  const rawStubJson = typeof stub === 'string' ? stub : JSON.stringify(stub, null, 2);
 
-      if (entityLabel) entityLabel.textContent = stub.entity || 'entity';
-      if (scopeLabel) scopeLabel.textContent = stub.urlRange || stub.request.urlPathTemplate;
-      if (invCount) invCount.textContent = stub.invariants ? stub.invariants.length : 0;
-      if (mutCount) mutCount.textContent = stub.mutations ? stub.mutations.length : 0;
-
-      if (invList) {
-        if (!stub.invariants || stub.invariants.length === 0) {
-          invList.innerHTML = '<span class="muted-text">No invariant guards (always accepted)</span>';
-        } else {
-          invList.innerHTML = stub.invariants.map(inv => {
-            const guardTitle = inv.name || inv.failMessage || 'Invariant Guard';
-            const rejectCode = inv.failStatus || inv.rejectStatusCode || 400;
-            return `
-            <div class="stateful-rule-item">
-              <div><strong>Guard:</strong> ${escapeHtml(guardTitle)}</div>
-              <div class="muted-text" style="font-size: 0.75rem;">Condition: <code>${escapeHtml(JSON.stringify(inv.condition))}</code> &rarr; Reject HTTP ${rejectCode}</div>
-            </div>
-          `;
-          }).join('');
-        }
-      }
-
-      if (mutList) {
-        if (!stub.mutations || stub.mutations.length === 0) {
-          mutList.innerHTML = '<span class="muted-text">Read-only (no state mutations)</span>';
-        } else {
-          mutList.innerHTML = stub.mutations.map(m => `
-            <div class="stateful-rule-item">
-              <div><strong>Action:</strong> <code>${escapeHtml(m.type)}</code></div>
-              <div class="muted-text" style="font-size: 0.75rem;">${escapeHtml(JSON.stringify(m))}</div>
-            </div>
-          `).join('');
-        }
-      }
-    } else {
-      statefulSection.classList.add('hidden');
-    }
+  const resBody = (stub.response && stub.response.body) || '';
+  const bodyFormat = resBody ? detectFormat(resBody).toUpperCase() : 'JSON';
+  const stubCharset = detectCharset(resBody, resHeaders);
+  const sizeKb = (new Blob([rawStubJson]).size / 1024).toFixed(1);
+  let normBuf = null;
+  if (isCasual) {
+    const bufferType = (stub.metadata && stub.metadata.bufferType)
+      || (resHeaders['X-Casual-Buffer-Type'] || resHeaders['x-casual-buffer-type'])
+      || (stub.request && stub.request.headers && (stub.request.headers['x-casual-buffer-type'] || stub.request.headers['X-Casual-Buffer-Type']))
+      || 'JSON';
+    normBuf = typeof bufferType === 'object' && bufferType.equalTo ? bufferType.equalTo : String(bufferType);
   }
 
-  elements.stubJsonViewer.innerHTML = highlightJson(isDynamic ? (stub.rule || stub) : stub);
+  currentRawStubJson = rawStubJson;
+  currentStubHeaders = resHeaders;
+  currentStubTitle = `Stub: ${stub.name || stubUrl || stub.id}`;
+
+  const topPill = document.getElementById('stub-top-pill');
+  if (topPill) {
+    topPill.textContent = (isCasual && normBuf)
+      ? formatCasualBufferDescriptor(normBuf, bodyFormat, sizeKb, stubCharset)
+      : formatPayloadDescriptor({ format: 'JSON', charset: stubCharset, sizeKb });
+    topPill.title = 'Click to collapse / expand stub JSON';
+  }
+
+  const modeToggle = document.getElementById('stub-viewer-mode-toggle');
+  if (modeToggle) {
+    modeToggle.querySelectorAll('[data-mode]').forEach(btn => {
+      btn.classList.toggle('active', btn.getAttribute('data-mode') === currentStubViewMode);
+    });
+  }
+
+  if (stubViewerController) {
+    stubViewerController.destroy();
+    stubViewerController = null;
+  }
+
+  if (elements.stubJsonViewer) {
+    elements.stubJsonViewer.classList.remove('hidden');
+    stubViewerController = mountPolyglotViewer(elements.stubJsonViewer, {
+      text: rawStubJson,
+      mode: currentStubViewMode,
+      editable: false,
+      headers: resHeaders,
+      onOpenWorkspace: (chainOrPath) => {
+        const sectionPath = Array.isArray(chainOrPath) && chainOrPath.length > 0
+          ? chainOrPath[chainOrPath.length - 1].path
+          : (typeof chainOrPath === 'string' ? chainOrPath : null);
+        openDocumentWorkspace({
+          title: currentStubTitle,
+          text: rawStubJson,
+          format: 'json',
+          editable: false,
+          headers: resHeaders,
+          mode: currentStubViewMode,
+          initialSectionPath: sectionPath
+        });
+      }
+    });
+  }
 
   if (updateRoute) {
     setRoute('stubs', { stubId: stub.id });
   }
 }
 
-export function sendStubToTester(stub, switchTab = true) {
-  if (!stub) return;
-  state.selectedStubId = stub.id;
-
-  document.querySelectorAll('.stub-card').forEach(el => {
-    const id = el.getAttribute('data-stub-id') || (el.dataset && el.dataset.stubId);
-    if (id === stub.id) {
-      el.classList.add('selected');
-    } else {
-      el.classList.remove('selected');
+export function initStubsTab() {
+  if (elements.searchBox) {
+    elements.searchBox.addEventListener('input', () => {
+      renderStubList();
+      updateBulkToolbar();
+      setRoute('stubs', { q: elements.searchBox.value.trim() }, true);
+    });
+  }
+  ['all', 'active', 'disabled'].forEach(filter => {
+    const btn = document.getElementById(`btn-filter-${filter}`);
+    if (btn) {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.filter-pill').forEach(p => p.classList.remove('active'));
+        btn.classList.add('active');
+        state.statusFilter = filter;
+        renderStubList();
+        updateBulkToolbar();
+      });
     }
   });
 
-  const method = (stub.request && stub.request.method) || 'GET';
-  const example = stub.metadata && stub.metadata.exampleRequest;
-
-  let path = example && example.path ? example.path : getStubUrl(stub.request);
-  if (stub.isDynamic) {
-    const idPrefix = (stub.model && stub.model.idPrefix) || (stub.entity ? stub.entity + '-' : 'item-');
-    path = path.replace(/\{([^}]+)\}/g, () => `${idPrefix}100`);
+  if (elements.chkSelectAll) {
+    elements.chkSelectAll.addEventListener('change', (e) => {
+      handleSelectAllToggle(e.target.checked);
+    });
+  }
+  if (elements.btnExportStubs) {
+    elements.btnExportStubs.addEventListener('click', () => {
+      exportStubs('all');
+    });
+  }
+  if (elements.btnRefresh) {
+    elements.btnRefresh.addEventListener('click', () => {
+      if (uiActions.loadData) uiActions.loadData();
+    });
+  }
+  if (elements.btnRefreshStubs) {
+    elements.btnRefreshStubs.addEventListener('click', () => {
+      elements.btnRefreshStubs.disabled = true;
+      (uiActions.loadData ? uiActions.loadData() : Promise.resolve()).finally(() => {
+        elements.btnRefreshStubs.disabled = false;
+      });
+    });
   }
 
-  const headerLines = [];
-
-  if (stub.isDynamic) {
-    headerLines.push('X-Correlation-Id: test-scenario-1');
-    headerLines.push('Content-Type: application/json');
+  // Stubs Detail Actions
+  if (elements.btnTestStub) {
+    elements.btnTestStub.addEventListener('click', () => {
+      if (!state.selectedStubId) return;
+      const stub = findCatalogStubById(state.selectedStubId);
+      if (stub) sendStubToTester(stub);
+    });
   }
-
-  if (example && example.headers && Object.keys(example.headers).length > 0) {
-    for (const [k, v] of Object.entries(example.headers)) {
-      headerLines.push(`${k}: ${v}`);
-    }
-  } else if (stub.request && stub.request.headers) {
-    for (const [k, v] of Object.entries(stub.request.headers)) {
-      headerLines.push(`${k}: ${v.equalTo || v.matches || v.contains || Object.values(v)[0] || ''}`);
-    }
-  }
-
-  let body = '';
-  if (stub.isDynamic && ['POST', 'PUT', 'PATCH'].includes(method)) {
-    if (path.includes('/tasks')) {
-      body = JSON.stringify({ title: 'Verification Task', status: 'PENDING' }, null, 2);
-    } else if (path.includes('/items')) {
-      body = JSON.stringify({ sku: 'WIDGET-01', quantity: 2 }, null, 2);
-    } else if (path.includes('/close') || path.includes('/ship')) {
-      body = '{\n  \n}';
-    } else {
-      body = JSON.stringify({ title: 'Sample ' + (stub.entity || 'Item'), status: 'OPEN' }, null, 2);
-    }
-  } else if (example && example.body) {
-    body = typeof example.body === 'object' ? JSON.stringify(example.body, null, 2) : String(example.body);
-  } else if (stub.request && stub.request.bodyPatterns && stub.request.bodyPatterns.length > 0) {
-    const bp = stub.request.bodyPatterns[0];
-    if (bp.equalToJson) {
-      body = typeof bp.equalToJson === 'string' ? bp.equalToJson : JSON.stringify(bp.equalToJson, null, 2);
-    } else if (bp.equalTo) {
-      body = bp.equalTo;
-    } else if (bp.matchesJsonPath) {
-      const match = bp.matchesJsonPath.match(/\$\.([a-zA-Z0-9_-]+)/);
-      if (match && match[1]) {
-        body = JSON.stringify({ [match[1]]: "sample_value" }, null, 2);
-      } else {
-        body = '{\n  \n}';
+  if (elements.btnViewStubInJournal) {
+    elements.btnViewStubInJournal.addEventListener('click', () => {
+      if (!state.selectedStubId) return;
+      const stub = findCatalogStubById(state.selectedStubId);
+      if (!stub) return;
+      const path = getStubUrl(stub.request);
+      state.journalCurrentPage = 1;
+      activateTab('tab-journal', false);
+      if (elements.journalSearch) {
+        elements.journalSearch.value = path;
       }
-    } else if (bp.contains) {
-      body = bp.contains;
+      if (elements.journalContextBanner) {
+        elements.journalContextBanner.classList.remove('hidden');
+        if (elements.journalFilterChipText) {
+          elements.journalFilterChipText.textContent = `Filtered by Stub: ${path}`;
+        }
+      }
+      if (uiActions.renderJournal) uiActions.renderJournal();
+      setRoute('journal', { q: path }, false);
+    });
+  }
+  if (elements.btnCopyJson) {
+    elements.btnCopyJson.addEventListener('click', () => {
+      if (currentRawStubJson) {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(currentRawStubJson).catch(() => {});
+        }
+        elements.btnCopyJson.textContent = '✅ Copied!';
+        showToast('Stub JSON copied to clipboard', { type: 'success' });
+        setTimeout(() => elements.btnCopyJson.textContent = '📋 Copy JSON', 1500);
+      }
+    });
+  }
+  const btnStubCopy = document.getElementById('btn-stub-copy');
+  if (btnStubCopy) {
+    btnStubCopy.addEventListener('click', () => {
+      if (!currentRawStubJson) return;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(currentRawStubJson).catch(() => {});
+      }
+      btnStubCopy.textContent = '✅ Copied!';
+      showToast('Stub JSON copied to clipboard', { type: 'success' });
+      setTimeout(() => btnStubCopy.textContent = '📋 Copy', 1500);
+    });
+  }
+  const btnStubMaximize = document.getElementById('btn-stub-maximize');
+  if (btnStubMaximize) {
+    btnStubMaximize.addEventListener('click', () => {
+      if (!currentRawStubJson) return;
+      openDocumentWorkspace({
+        title: currentStubTitle || 'Stub Mapping JSON',
+        text: currentRawStubJson,
+        format: 'json',
+        editable: false,
+        headers: currentStubHeaders,
+        mode: currentStubViewMode
+      });
+    });
+  }
+  const modeToggle = document.getElementById('stub-viewer-mode-toggle');
+  if (modeToggle) {
+    modeToggle.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-mode]');
+      if (!btn) return;
+      const mode = btn.getAttribute('data-mode') === 'raw' ? 'raw' : 'rich';
+      currentStubViewMode = mode;
+      modeToggle.querySelectorAll('[data-mode]').forEach(b => {
+        b.classList.toggle('active', b.getAttribute('data-mode') === mode);
+      });
+      if (stubViewerController) {
+        stubViewerController.setMode(mode);
+      }
+    });
+  }
+
+  // Dropdown menu (#btn-stub-copy-menu)
+  const dropdownConfigs = [
+    ['btn-stub-copy-menu', 'stub-copy-menu']
+  ];
+  dropdownConfigs.forEach(([btnId, menuId]) => {
+    const btn = document.getElementById(btnId);
+    const menu = document.getElementById(menuId);
+    if (!btn || !menu) return;
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const wasHidden = menu.classList.contains('hidden');
+      closeStubDropdowns();
+      if (wasHidden) {
+        menu.classList.remove('hidden');
+        btn.setAttribute('aria-expanded', 'true');
+      }
+    });
+    menu.addEventListener('click', (e) => {
+      if (e.target.closest('.dropdown-item')) {
+        closeStubDropdowns();
+      }
+    });
+  });
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('.action-dropdown')) {
+      closeStubDropdowns();
     }
-  } else if (['POST', 'PUT', 'PATCH'].includes(method)) {
-    body = '{\n  \n}';
-  }
-
-  if (elements.testerMethod) elements.testerMethod.value = method === 'ANY' ? 'GET' : method;
-  if (elements.testerUrl) elements.testerUrl.value = path;
-  if (elements.testerHeaders) elements.testerHeaders.value = headerLines.join('\n');
-  if (elements.testerBody) elements.testerBody.value = body;
-
-  state.contextStub = stub;
-  if (elements.testerContextBanner) {
-    elements.testerContextBanner.classList.remove('hidden');
-    if (elements.testerContextTitle) {
-      const stubDesc = stub.name ? `"${stub.name}" (${method} ${path})` : `${method} ${path}`;
-      elements.testerContextTitle.textContent = `Pre-filled from stub: ${stubDesc}`;
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      closeStubDropdowns();
     }
+  });
+
+  if (elements.btnCopyCurl) {
+    elements.btnCopyCurl.addEventListener('click', () => {
+      if (!state.selectedStubId) return;
+      const stub = findCatalogStubById(state.selectedStubId);
+      if (!stub) return;
+      const cmd = generateCreateStubCurl(stub);
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(cmd).catch(() => {});
+      }
+      elements.btnCopyCurl.textContent = '✅ Copied!';
+      showToast('cURL copied to clipboard', { type: 'success' });
+      setTimeout(() => elements.btnCopyCurl.textContent = '📋 Copy cURL', 1500);
+    });
+  }
+  if (elements.btnCopyJava) {
+    elements.btnCopyJava.addEventListener('click', () => {
+      if (!state.selectedStubId) return;
+      const stub = findCatalogStubById(state.selectedStubId);
+      if (!stub) return;
+      const snippet = generateJavaStubFor(stub);
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(snippet).catch(() => {});
+      }
+      elements.btnCopyJava.textContent = '✅ Copied!';
+      showToast('Java DSL snippet copied to clipboard', { type: 'success' });
+      setTimeout(() => elements.btnCopyJava.textContent = '☕ Copy Java', 1500);
+    });
   }
 
-  if (switchTab) {
-    activateTab('tab-tester', false);
+  const topPill = document.getElementById('stub-top-pill');
+  if (topPill) {
+    topPill.addEventListener('click', () => {
+      if (elements.stubJsonViewer) {
+        const isHidden = elements.stubJsonViewer.classList.toggle('hidden');
+        topPill.title = isHidden ? 'Click to expand' : 'Click to collapse';
+      }
+    });
   }
-  setRoute('tester', {
-    m: method === 'ANY' ? 'GET' : method,
-    p: path,
-    h: headerLines.length ? toBase64(headerLines.join('\n')) : null,
-    b: body ? toBase64(body) : null
-  }, false);
 }
+
+registerUiActions({ selectStub, renderStubList });

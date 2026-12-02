@@ -6,7 +6,6 @@ import static com.github.tomakehurst.wiremock.client.WireMock.post;
 import static com.github.tomakehurst.wiremock.client.WireMock.urlMatching;
 import static com.github.tomakehurst.wiremock.core.WireMockConfiguration.wireMockConfig;
 
-import com.github.mattiasgreen.wiremock.casual.CasualProxyTransformer;
 import com.github.mattiasgreen.wiremock.casual.CasualWireMockGateway;
 import com.github.mattiasgreen.wiremock.ui.UiExtensionFactory;
 import com.github.tomakehurst.wiremock.WireMockServer;
@@ -28,6 +27,7 @@ public final class BankingSimulationHarness implements AutoCloseable {
     private final WireMockServer wireMockServer;
     private final CasualWireMockGateway casualGateway;
     private final ProductPortalServer productPortal;
+    private final java.nio.file.Path tempFieldTable;
 
     /**
      * Starts all 3 nodes and seeds the initial Live Proxy stubs in WireMock for
@@ -36,22 +36,27 @@ public final class BankingSimulationHarness implements AutoCloseable {
      * @throws Exception if any node fails to start
      */
     public BankingSimulationHarness() throws Exception {
+        this.tempFieldTable = java.nio.file.Files.createTempFile("casual-banking-fields", ".json");
+        try (java.io.InputStream is =
+                BankingSimulationHarness.class.getResourceAsStream("/casual-banking-fields.json")) {
+            if (is != null) {
+                java.nio.file.Files.copy(is, tempFieldTable, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            }
+        }
+        System.setProperty("CASUAL_FIELD_TABLE", tempFieldTable.toAbsolutePath().toString());
+        se.laz.casual.config.ConfigurationService.setConfiguration(
+                se.laz.casual.config.ConfigurationOptions.CASUAL_FIELD_TABLE,
+                tempFieldTable.toAbsolutePath().toString());
+
         this.upstreamBackend = new UpstreamBackendServer();
         this.upstreamBackend.start();
 
-        CasualProxyTransformer casualProxyTransformer = new CasualProxyTransformer();
-        this.wireMockServer = new WireMockServer(wireMockConfig()
-                .dynamicPort()
-                .extensions(new UiExtensionFactory())
-                .extensions(casualProxyTransformer));
+        this.wireMockServer = new WireMockServer(wireMockConfig().dynamicPort().extensions(new UiExtensionFactory()));
         this.wireMockServer.start();
 
         this.casualGateway = CasualWireMockGateway.builder()
                 .port(0)
-                .wireMockBaseUrl(wireMockServer.baseUrl())
-                .upstream("127.0.0.1", upstreamBackend.getCasualPort())
-                .recordStubs(false)
-                .proxyTransformer(casualProxyTransformer)
+                .wireMockServer(wireMockServer)
                 .build();
         this.casualGateway.start();
 
@@ -93,7 +98,7 @@ public final class BankingSimulationHarness implements AutoCloseable {
                         "mode", "proxy",
                         "protocol", "casual",
                         "targetBaseUrl", "casual://127.0.0.1:" + upstreamBackend.getCasualPort()))
-                .willReturn(aResponse().withStatus(200).withTransformers(CasualProxyTransformer.NAME)));
+                .willReturn(aResponse().withStatus(200)));
     }
 
     /**
@@ -142,6 +147,15 @@ public final class BankingSimulationHarness implements AutoCloseable {
 
     @Override
     public void close() {
+        System.clearProperty("CASUAL_FIELD_TABLE");
+        se.laz.casual.config.ConfigurationService.setConfiguration(
+                se.laz.casual.config.ConfigurationOptions.CASUAL_FIELD_TABLE, null);
+        if (tempFieldTable != null) {
+            try {
+                java.nio.file.Files.deleteIfExists(tempFieldTable);
+            } catch (java.io.IOException ignored) {
+            }
+        }
         if (productPortal != null) {
             productPortal.close();
         }

@@ -18,18 +18,10 @@ export const CAPABILITY_METADATA = [
   {
     key: 'lifecycle',
     module: 'wiremock-extension-ui',
-    name: 'Stub Lifecycle & Pause',
-    desc: 'Non-destructive pause/resume and bulk disable extensions',
+    name: 'Lifecycle Snapshots & Modes',
+    desc: 'Server-side traffic snapshotting and project proxy/stubs mode switching',
     icon: '⏸️',
-    endpoint: '/__admin/stubs/disabled'
-  },
-  {
-    key: 'stateful',
-    module: 'wiremock-extension-stateful',
-    name: 'Dynamic Stateful API',
-    desc: 'In-memory stateful AST simulation and multi-tenant rules',
-    icon: '🧠',
-    endpoint: '/__admin/stateful/models'
+    endpoint: '/__admin/lifecycle/status'
   },
   {
     key: 'netem',
@@ -46,6 +38,30 @@ export const CAPABILITY_METADATA = [
     desc: 'In-process request count histograms and Prometheus scrape route',
     icon: '📊',
     endpoint: '/__admin/metrics/prometheus'
+  },
+  {
+    key: 'casual',
+    module: 'wiremock-extension-casual',
+    name: 'Casual Protocol Gateway',
+    desc: 'Netty XATMI Casual protocol gateway and transaction emulation',
+    icon: '🔌',
+    endpoint: '/__admin/casual/config'
+  },
+  {
+    key: 'async',
+    module: 'wiremock-extension-async',
+    name: 'Async Messaging & Queues (Beta)',
+    desc: 'In-process Netty Kafka wire sink and HTTP-to-queue trigger mediator',
+    icon: '📬',
+    endpoint: '/__admin/async/status'
+  },
+  {
+    key: 'journal',
+    module: 'wiremock-extension-journal',
+    name: 'Zstandard Journal Compression (Beta)',
+    desc: 'High-density adaptive dictionary compression and JVM headroom governor',
+    icon: '🗜️',
+    endpoint: '/__admin/journal/stats'
   }
 ];
 
@@ -61,12 +77,6 @@ const EXTRA_EXTENSION_METADATA = {
     name: 'JSON Traffic Logging',
     desc: 'Structured JSON logs with MDC correlation propagation',
     icon: '📝'
-  },
-  'wiremock-extension-casual': {
-    key: 'casual',
-    name: 'Casual / XATMI Gateway',
-    desc: 'In-process Netty XATMI TCP gateway and XA transaction support',
-    icon: '🔌'
   }
 };
 
@@ -174,6 +184,9 @@ export function applyCapabilityVisibility() {
     }
   }
 
+  // 1b. Casual Protocol Tester Controls & Container Banner
+  syncCasualCapabilityBanner();
+
   // 2. Prometheus / Otel Metrics Link
   if (elements.linkMetrics) {
     applyControlState(
@@ -183,71 +196,58 @@ export function applyCapabilityVisibility() {
     );
   }
 
-  // 3. Stateful / Dynamic Stubs Controls
-  if (elements.btnCreateDynamicStub) {
-    applyControlState(
-      elements.btnCreateDynamicStub,
-      caps.stateful,
-      'Stateful entity generator requires wiremock-extension-stateful'
-    );
-  }
-  if (elements.btnFilterDynamic) {
-    applyControlState(
-      elements.btnFilterDynamic,
-      caps.stateful,
-      'Dynamic stateful simulation requires wiremock-extension-stateful'
-    );
-    if (!caps.stateful && state.activeFilter === 'dynamic') {
-      state.activeFilter = 'all';
-      if (elements.btnFilterAll) {
-        document.querySelectorAll('.filter-pill').forEach(p => p.classList.remove('active'));
-        elements.btnFilterAll.classList.add('active');
-      }
-    }
-  }
-
-  // 4. Lifecycle / Pause / Disable / Snapshot Controls
-  if (elements.btnFilterDisabled) {
-    applyControlState(
-      elements.btnFilterDisabled,
-      caps.lifecycle,
-      'Disabled stub store requires wiremock-extension-ui lifecycle endpoint (/__admin/stubs/disabled)'
-    );
-    if (!caps.lifecycle && state.activeFilter === 'disabled') {
-      state.activeFilter = 'all';
-      if (elements.btnFilterAll) {
-        document.querySelectorAll('.filter-pill').forEach(p => p.classList.remove('active'));
-        elements.btnFilterAll.classList.add('active');
-      }
-    }
-  }
-  if (elements.btnBulkDisable) {
-    applyControlState(
-      elements.btnBulkDisable,
-      caps.lifecycle,
-      'Bulk pause requires wiremock-extension-ui lifecycle endpoint'
-    );
-  }
-  if (elements.btnBulkEnable) {
-    applyControlState(
-      elements.btnBulkEnable,
-      caps.lifecycle,
-      'Bulk resume requires wiremock-extension-ui lifecycle endpoint'
-    );
-  }
-  if (elements.btnToggleStub) {
-    applyControlState(
-      elements.btnToggleStub,
-      caps.lifecycle,
-      'Pausing/resuming stubs requires wiremock-extension-ui lifecycle endpoint'
-    );
-  }
+  // 3. Lifecycle Snapshots & Project Mode Controls (priority parking & filter work natively on all WireMock hosts)
   if (elements.btnProjectSnapshot) {
     applyControlState(
       elements.btnProjectSnapshot,
       caps.lifecycle,
       'Traffic snapshotting requires wiremock-extension-ui lifecycle endpoint'
     );
+  }
+  if (elements.btnProjectModeToggle) {
+    applyControlState(
+      elements.btnProjectModeToggle,
+      caps.lifecycle,
+      'Project proxy/stubs mode switching requires wiremock-extension-ui lifecycle endpoint'
+    );
+  }
+  if (elements.btnJournalSnapshotFiltered) {
+    applyControlState(
+      elements.btnJournalSnapshotFiltered,
+      caps.lifecycle,
+      'Batch snapshotting requires wiremock-extension-ui lifecycle endpoint'
+    );
+  }
+}
+
+/**
+ * Toggles Casual gateway send state and missing-extension banner inside #tab-tester.
+ */
+export function syncCasualCapabilityBanner() {
+  const caps = state.capabilities;
+  const isCasualActive = (state.testerProtocol || 'http') === 'casual';
+  if (elements.btnTesterSend) {
+    applyControlState(
+      elements.btnTesterSend,
+      isCasualActive ? caps.casual : true,
+      'Casual Tester requires wiremock-extension-casual (/__admin/casual/config)'
+    );
+  }
+  const tabTester = document.getElementById('tab-tester');
+  if (tabTester) {
+    let casualMissingBanner = document.getElementById('casual-cap-missing-banner');
+    if (!caps.casual && isCasualActive) {
+      if (!casualMissingBanner) {
+        casualMissingBanner = document.createElement('div');
+        casualMissingBanner.id = 'casual-cap-missing-banner';
+        casualMissingBanner.className = 'cap-missing-banner';
+        casualMissingBanner.innerHTML = '<span>🔌 <strong>Extension Not Installed:</strong> <code>wiremock-extension-casual</code> is not active on this WireMock instance. Install the extension to enable Casual XATMI protocol service calls, stubbing, and transaction simulation.</span>';
+        tabTester.prepend(casualMissingBanner);
+      }
+      casualMissingBanner.classList.remove('hidden');
+    } else if (casualMissingBanner) {
+      casualMissingBanner.classList.add('hidden');
+    }
   }
 }
 
