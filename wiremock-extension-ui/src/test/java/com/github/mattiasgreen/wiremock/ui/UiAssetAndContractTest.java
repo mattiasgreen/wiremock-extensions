@@ -117,19 +117,24 @@ public class UiAssetAndContractTest {
         HttpResponse<String> versionResp = httpClient.send(versionReq, HttpResponse.BodyHandlers.ofString());
         assertThat(versionResp.statusCode()).isEqualTo(200);
         JsonNode json = objectMapper.readTree(versionResp.body());
-        assertThat(json.has("version")).isTrue();
         assertThat(json.has("commit")).isTrue();
-        assertThat(json.has("branch")).isTrue();
-        assertThat(json.get("version").asText()).isNotBlank();
+        assertThat(json.has("buildTimestamp")).isTrue();
+        assertThat(json.has("extensions")).isTrue();
         assertThat(json.get("commit").asText()).isNotBlank();
-        assertThat(json.get("branch").asText()).isNotBlank();
+        assertThat(java.time.Instant.parse(json.get("buildTimestamp").asText())).isNotNull();
+        assertThat(json.get("extensions").has("wiremock-extension-ui")).isTrue();
 
-        Path versionJsonPath = Path.of("src/main/resources/ui/version.json");
-        assertThat(Files.isRegularFile(versionJsonPath)).isTrue();
-        String diskContent = Files.readString(versionJsonPath, StandardCharsets.UTF_8);
-        JsonNode diskJson = objectMapper.readTree(diskContent);
-        assertThat(diskJson.get("version").asText())
-                .isEqualTo(json.get("version").asText());
+        HttpRequest buildInfoReq = HttpRequest.newBuilder()
+                .uri(URI.create(server.baseUrl() + "/__admin/ui/build-info.json"))
+                .GET()
+                .build();
+        HttpResponse<String> buildInfoResp = httpClient.send(buildInfoReq, HttpResponse.BodyHandlers.ofString());
+        assertThat(buildInfoResp.statusCode()).isEqualTo(200);
+        JsonNode uiBuildJson = objectMapper.readTree(buildInfoResp.body());
+        assertThat(uiBuildJson.get("commit").asText())
+                .isEqualTo(json.get("commit").asText());
+        assertThat(uiBuildJson.get("buildTimestamp").asText())
+                .isEqualTo(json.get("buildTimestamp").asText());
     }
 
     @Test

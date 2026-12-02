@@ -624,6 +624,7 @@ export function initTargetConnectionModal({ loadData, loadVersionInfo, onHeaders
 
   const applyTargetHost = (newTarget, strategy) => {
     state.capabilitiesDetected = false;
+    state.backendVersionInfo = null;
     if (newTarget) {
       disableDemoMode();
     }
@@ -632,7 +633,6 @@ export function initTargetConnectionModal({ loadData, loadVersionInfo, onHeaders
     renderTargetCapabilities();
     closeSettingsModal();
     if (typeof loadData === 'function') loadData();
-    if (typeof loadVersionInfo === 'function') loadVersionInfo();
   };
 
   if (elements.btnSaveTargetHost) {

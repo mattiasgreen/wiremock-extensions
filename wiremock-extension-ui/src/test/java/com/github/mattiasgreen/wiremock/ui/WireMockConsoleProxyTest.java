@@ -164,20 +164,56 @@ class WireMockConsoleProxyTest {
     }
 
     @Test
-    @DisplayName("Serves version info endpoint at /__admin/ui/version with CORS headers and build metadata")
-    void shouldServeVersionInfo() throws Exception {
+    @DisplayName("Serves UI build-info.json statically with commit, ISO buildTimestamp, and CORS headers")
+    void shouldServeUiBuildInfo() throws Exception {
         HttpRequest req = HttpRequest.newBuilder()
-                .uri(URI.create("http://localhost:" + proxy.getLocalPort() + "/__admin/ui/version"))
+                .uri(URI.create("http://localhost:" + proxy.getLocalPort() + "/__admin/ui/build-info.json"))
                 .GET()
                 .build();
 
         HttpResponse<String> resp = client.send(req, HttpResponse.BodyHandlers.ofString());
         assertThat(resp.statusCode()).isEqualTo(200);
-        assertThat(resp.body()).contains("version");
-        assertThat(resp.body()).contains("commit");
-        assertThat(resp.body()).contains("branch");
+        assertThat(resp.body()).contains("\"commit\"").contains("\"buildTimestamp\"");
         assertThat(resp.headers().firstValue("Access-Control-Allow-Origin").orElse(""))
                 .contains("*");
+    }
+
+    @Test
+    @DisplayName("Proxies /__admin/ui/version to target backend so UI detects backend plugin versions")
+    void shouldProxyBackendVersionInfo() throws Exception {
+        // Against vanilla WireMock without wiremock-extension-ui, /__admin/ui/version is proxied and returns 404
+        HttpRequest vanillaReq = HttpRequest.newBuilder()
+                .uri(URI.create("http://localhost:" + proxy.getLocalPort() + "/__admin/ui/version"))
+                .GET()
+                .build();
+        HttpResponse<String> vanillaResp = client.send(vanillaReq, HttpResponse.BodyHandlers.ofString());
+        assertThat(vanillaResp.statusCode()).isEqualTo(404);
+
+        // Against a WireMock server with UiAdminApiEndpoint, /__admin/ui/version returns backend commit & extensions
+        WireMockServer extServer =
+                new WireMockServer(WireMockConfiguration.options().dynamicPort().extensions(new UiAdminApiEndpoint()));
+        extServer.start();
+        try {
+            HttpRequest extReq = HttpRequest.newBuilder()
+                    .uri(URI.create("http://localhost:" + proxy.getLocalPort() + "/__admin/ui/version"))
+                    .header("X-Forwarded-Host", "localhost:" + extServer.port())
+                    .header("X-Forwarded-Proto", "http")
+                    .GET()
+                    .build();
+            HttpResponse<String> extResp = client.send(extReq, HttpResponse.BodyHandlers.ofString());
+            assertThat(extResp.statusCode()).isEqualTo(200);
+            assertThat(extResp.body())
+                    .contains("\"commit\"")
+                    .contains("\"buildTimestamp\"")
+                    .contains("\"extensions\"")
+                    .contains("wiremock-extension-ui");
+            assertThat(extResp.headers()
+                            .firstValue("Access-Control-Allow-Origin")
+                            .orElse(""))
+                    .contains("*");
+        } finally {
+            extServer.stop();
+        }
     }
 
     @Test

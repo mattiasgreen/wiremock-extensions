@@ -260,16 +260,19 @@ elements.tabs.forEach(tab => {
 
 window.addEventListener('hashchange', applyRouteFromUrl);
 
-// Version Badge Loader
+// UI Build Version Badge Loader (always reads the UI's own build-info.json)
 function loadVersionInfo() {
   const badge = document.getElementById('app-version-badge');
   if (!badge) return;
-  doFetch('/__admin/ui/version')
-    .then(res => res.json())
+  fetch('build-info.json', { cache: 'no-store' })
+    .then(res => (res.ok ? res.json() : null))
     .then(data => {
-      if (data && data.version) {
-        badge.textContent = `v${data.version} (${data.branch}@${data.commit})`;
-        badge.title = `WireMock Extensions v${data.version} | Branch: ${data.branch} | Commit: ${data.commit}`;
+      if (data && data.commit) {
+        const ts = data.buildTimestamp || '';
+        badge.textContent = ts ? `${data.commit} · ${ts}` : data.commit;
+        badge.title = ts
+          ? `UI Commit: ${data.commit} | Built: ${ts}`
+          : `UI Commit: ${data.commit}`;
       }
     })
     .catch(() => {});

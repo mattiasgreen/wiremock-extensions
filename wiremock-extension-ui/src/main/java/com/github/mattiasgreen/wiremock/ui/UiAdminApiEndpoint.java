@@ -1,6 +1,7 @@
 package com.github.mattiasgreen.wiremock.ui;
 
 import com.fasterxml.jackson.annotation.JsonUnwrapped;
+import com.github.tomakehurst.wiremock.WireMockServer;
 import com.github.tomakehurst.wiremock.admin.Router;
 import com.github.tomakehurst.wiremock.admin.model.SingleServedStubResult;
 import com.github.tomakehurst.wiremock.client.ResponseDefinitionBuilder;
@@ -16,6 +17,9 @@ import com.github.tomakehurst.wiremock.http.ResponseDefinition;
 import com.github.tomakehurst.wiremock.stubbing.ServeEvent;
 import com.github.tomakehurst.wiremock.stubbing.StubMapping;
 import com.github.tomakehurst.wiremock.verification.LoggedRequest;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
@@ -24,6 +28,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public class UiAdminApiEndpoint implements AdminApiExtension {
 
@@ -299,13 +305,73 @@ public class UiAdminApiEndpoint implements AdminApiExtension {
         }
     }
 
+    private static final List<String> EXTENSION_MODULES = List.of(
+            "wiremock-extension-ui",
+            "wiremock-extension-common",
+            "wiremock-extension-tcp-netem",
+            "wiremock-extension-otel",
+            "wiremock-extension-openapi",
+            "wiremock-extension-json-logging",
+            "wiremock-extension-casual",
+            "wiremock-extension-async",
+            "wiremock-extension-journal",
+            "wiremock-extension-bundle");
+
+    private static final Pattern COMMIT_PATTERN = Pattern.compile("\"commit\"\\s*:\\s*\"([^\"]+)\"");
+    private static final Pattern TIMESTAMP_PATTERN = Pattern.compile("\"buildTimestamp\"\\s*:\\s*\"([^\"]+)\"");
+
     private ResponseDefinition serveVersionInfo() {
+        Map<String, Map<String, String>> extensions = loadExtensionBuildInfos();
+        Map<String, String> selfInfo =
+                extensions.getOrDefault("wiremock-extension-ui", readBuildInfo("/ui/build-info.json"));
+
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("commit", selfInfo.getOrDefault("commit", "unknown"));
+        payload.put("buildTimestamp", selfInfo.getOrDefault("buildTimestamp", ""));
+        String wiremockVersion = WireMockServer.class.getPackage().getImplementationVersion();
+        if (wiremockVersion != null && !wiremockVersion.isBlank()) {
+            payload.put("wiremockVersion", wiremockVersion);
+        }
+        payload.put("extensions", extensions);
+
         return ResponseDefinitionBuilder.responseDefinition()
                 .withStatus(200)
                 .withHeader("Content-Type", "application/json; charset=utf-8")
                 .withHeader("Cache-Control", "no-cache, no-store, must-revalidate")
-                .withBody(UiAssetLoader.resolveVersionJson())
+                .withBody(Json.write(payload))
                 .build();
+    }
+
+    private Map<String, Map<String, String>> loadExtensionBuildInfos() {
+        Map<String, Map<String, String>> result = new LinkedHashMap<>();
+        for (String module : EXTENSION_MODULES) {
+            Map<String, String> info = readBuildInfo("/META-INF/wiremock-extensions/" + module + ".json");
+            if (!info.isEmpty()) {
+                result.put(module, info);
+            }
+        }
+        return result;
+    }
+
+    private Map<String, String> readBuildInfo(String resourcePath) {
+        try (InputStream is = UiAdminApiEndpoint.class.getResourceAsStream(resourcePath)) {
+            if (is == null) {
+                return Map.of();
+            }
+            String raw = new String(is.readAllBytes(), StandardCharsets.UTF_8);
+            Map<String, String> info = new LinkedHashMap<>();
+            Matcher commitMatcher = COMMIT_PATTERN.matcher(raw);
+            if (commitMatcher.find()) {
+                info.put("commit", commitMatcher.group(1));
+            }
+            Matcher tsMatcher = TIMESTAMP_PATTERN.matcher(raw);
+            if (tsMatcher.find()) {
+                info.put("buildTimestamp", tsMatcher.group(1));
+            }
+            return info;
+        } catch (IOException ignored) {
+            return Map.of();
+        }
     }
 
     private ResponseDefinition serveResource(String resourcePath) {

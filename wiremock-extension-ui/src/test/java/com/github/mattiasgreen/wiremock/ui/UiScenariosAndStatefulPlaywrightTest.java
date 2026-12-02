@@ -171,5 +171,24 @@ public class UiScenariosAndStatefulPlaywrightTest extends AbstractUiPlaywrightTe
         assertThat(page.locator("#target-host-label").textContent()).contains("(same-origin)");
         assertThat(page.url()).doesNotContain("wiremock=");
         assertThat(page.url()).doesNotContain("strategy=");
+
+        // Verify top-left UI build badge and backend plugin versions in Target Host modal
+        page.waitForFunction("() => document.getElementById('app-version-badge')?.textContent?.includes('T')");
+        assertThat(page.locator("[data-testid='app-version-badge']").textContent())
+                .contains(" · ")
+                .contains("Z");
+
+        page.locator("#btn-target-host").click();
+        page.waitForSelector("#modal-settings:not(.hidden)");
+        page.waitForSelector("[data-testid='cap-version-lifecycle']");
+        assertThat(page.locator("[data-testid='cap-version-lifecycle']").textContent())
+                .contains(" · ")
+                .contains("Z");
+        assertThat(page.locator("[data-testid='cap-version-netem']").textContent())
+                .contains(" · ")
+                .contains("Z");
+        page.locator("#btn-close-settings-modal").click();
+        page.waitForSelector(
+                "#modal-settings", new Page.WaitForSelectorOptions().setState(WaitForSelectorState.HIDDEN));
     }
 }

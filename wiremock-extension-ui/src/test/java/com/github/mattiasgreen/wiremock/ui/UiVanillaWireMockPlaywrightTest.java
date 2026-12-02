@@ -108,7 +108,12 @@ class UiVanillaWireMockPlaywrightTest {
         page.locator("#btn-toggle-stub").click();
         page.waitForSelector("#detail-lifecycle-state:has-text('ACTIVE')");
 
-        // 3. Verify Settings modal Target tab capability matrix reports Core active and optional extensions disabled
+        // 3. Verify top-left UI version badge shows build commit & ISO timestamp even against vanilla WireMock
+        page.waitForFunction("() => document.getElementById('app-version-badge')?.textContent?.includes('T')");
+        String uiBadgeText = page.locator("[data-testid='app-version-badge']").textContent();
+        assertThat(uiBadgeText).contains(" · ").contains("Z");
+
+        // 4. Verify Settings modal Target tab capability matrix reports Core active and optional extensions disabled
         page.locator("#btn-target-host").click();
         page.waitForSelector("#modal-settings:not(.hidden)");
         page.waitForSelector("#settings-panel-target:not(.hidden)");
@@ -122,6 +127,8 @@ class UiVanillaWireMockPlaywrightTest {
 
         Locator lifecycleBadge = page.locator("[data-testid='cap-badge-lifecycle']");
         assertThat(lifecycleBadge.textContent()).isEqualTo("Not Installed");
+        assertThat(page.locator("[data-testid='cap-version-lifecycle']").count())
+                .isEqualTo(0);
 
         Locator netemBadge = page.locator("[data-testid='cap-badge-netem']");
         assertThat(netemBadge.textContent()).isEqualTo("Not Installed");

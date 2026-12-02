@@ -208,7 +208,8 @@ export const state = {
     metrics: true,
     casual: true
   },
-  capabilitiesDetected: false
+  capabilitiesDetected: false,
+  backendVersionInfo: null
 };
 
 setCatalogOriginResolver(getWireMockUri);
