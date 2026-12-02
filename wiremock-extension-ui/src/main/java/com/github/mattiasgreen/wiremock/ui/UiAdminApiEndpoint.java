@@ -373,6 +373,7 @@ public class UiAdminApiEndpoint implements AdminApiExtension {
             return Map.of();
         }
     }
+
     private ResponseDefinition serveResource(String resourcePath) {
         UiAssetLoader.StaticAsset asset = UiAssetLoader.loadStaticAsset(resourcePath);
         if (!asset.found()) {

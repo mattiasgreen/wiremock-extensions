@@ -190,9 +190,8 @@ class WireMockConsoleProxyTest {
         assertThat(vanillaResp.statusCode()).isEqualTo(404);
 
         // Against a WireMock server with UiAdminApiEndpoint, /__admin/ui/version returns backend commit & extensions
-        WireMockServer extServer = new WireMockServer(WireMockConfiguration.options()
-                .dynamicPort()
-                .extensions(new UiAdminApiEndpoint()));
+        WireMockServer extServer =
+                new WireMockServer(WireMockConfiguration.options().dynamicPort().extensions(new UiAdminApiEndpoint()));
         extServer.start();
         try {
             HttpRequest extReq = HttpRequest.newBuilder()

@@ -121,8 +121,7 @@ public class UiAssetAndContractTest {
         assertThat(json.has("buildTimestamp")).isTrue();
         assertThat(json.has("extensions")).isTrue();
         assertThat(json.get("commit").asText()).isNotBlank();
-        assertThat(java.time.Instant.parse(json.get("buildTimestamp").asText()))
-                .isNotNull();
+        assertThat(java.time.Instant.parse(json.get("buildTimestamp").asText())).isNotNull();
         assertThat(json.get("extensions").has("wiremock-extension-ui")).isTrue();
 
         HttpRequest buildInfoReq = HttpRequest.newBuilder()
