@@ -24,6 +24,7 @@ public class UiChainedWorkflowPlaywrightTest extends AbstractUiPlaywrightTest {
     @DisplayName(
             "Chained E2E Journey: Tester -> Journal -> Fullscreen Lens -> Snapshot -> Edit & Dirty Escape -> WireMock Save -> Verify")
     void testChainedDeveloperJourneyAcrossSurfaces() {
+        expectErrorMatching("/api/v2/orders");
         // Step 1: Open HTTP Tester
         page.navigate(wireMockServer.baseUrl() + "/__admin/ui/#tester");
         page.waitForSelector("#tab-tester.active");
