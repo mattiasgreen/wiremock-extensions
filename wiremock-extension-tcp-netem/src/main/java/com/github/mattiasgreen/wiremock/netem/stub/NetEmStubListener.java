@@ -49,91 +49,24 @@ public class NetEmStubListener implements ServeEventListener {
 
     @Override
     public void beforeResponseSent(ServeEvent serveEvent, Parameters parameters) {
-        if (serveEvent == null) {
+        Map<?, ?> netemMap = extractNetemMap(serveEvent);
+        if (netemMap == null) {
             return;
         }
 
-        StubMapping stubMapping = serveEvent.getStubMapping();
-        if (stubMapping == null || stubMapping.getMetadata() == null) {
-            return;
-        }
-
-        Metadata metadata = stubMapping.getMetadata();
-        if (!metadata.containsKey("netem")) {
-            return;
-        }
-
-        Object netemObj = metadata.get("netem");
-        if (!(netemObj instanceof Map<?, ?> netemMap)) {
-            return;
-        }
-
-        String correlationId = null;
-        if (serveEvent.getRequest() != null && serveEvent.getRequest().containsHeader(CORRELATION_HEADER)) {
-            correlationId = serveEvent.getRequest().getHeader(CORRELATION_HEADER);
-        }
-
-        List<NetEmToxicConfig> toxicsToApply = new ArrayList<>();
-
-        // 1. Check for preset
-        Object presetObj = netemMap.get("preset");
-        if (presetObj instanceof String presetName) {
-            List<NetEmToxicConfig> presetToxics = NetEmPreset.getPresetToxics(presetName);
-            for (NetEmToxicConfig p : presetToxics) {
-                String dynamicName = "stub-" + serveEvent.getId() + "-" + p.getName();
-                String pat = correlationId != null ? correlationId : p.getPattern();
-                toxicsToApply.add(new NetEmToxicConfig(
-                        dynamicName,
-                        p.getType(),
-                        p.getStream(),
-                        p.getToxicity(),
-                        pat,
-                        p.getPatternType(),
-                        p.getClientIp(),
-                        p.getAttributes()));
-            }
-        }
-
-        // 2. Check for explicit toxics array
-        Object toxicsObj = netemMap.get("toxics");
-        if (toxicsObj instanceof List<?> list) {
-            for (Object item : list) {
-                if (item instanceof Map<?, ?> tMap) {
-                    toxicsToApply.add(parseToxicConfig(serveEvent.getId(), tMap, correlationId));
-                }
-            }
-        }
-
+        String correlationId = extractCorrelationId(serveEvent);
+        List<NetEmToxicConfig> toxicsToApply = collectToxics(serveEvent.getId(), netemMap, correlationId);
         if (toxicsToApply.isEmpty()) {
             return;
         }
 
-        List<String> addedNames = new ArrayList<>();
-        for (TcpNetEmProxy proxy : TcpNetEmRegistry.getInstance().list()) {
-            for (NetEmToxicConfig toxic : toxicsToApply) {
-                proxy.addToxic(toxic);
-                addedNames.add(toxic.getName());
-            }
-        }
-
-        activeStubToxics.put(serveEvent.getId().toString(), addedNames);
+        List<String> addedNames = applyToxicsToAllProxies(toxicsToApply);
+        String eventKey = serveEvent.getId().toString();
+        activeStubToxics.put(eventKey, addedNames);
 
         // Schedule guaranteed TTL cleanup in case Jetty aborts or fails to call afterComplete
         // (e.g. during reset_peer or client disconnections where the servlet lifecycle aborts)
-        Thread.ofVirtual().name("netem-stub-ttl-" + serveEvent.getId()).start(() -> {
-            try {
-                Thread.sleep(1500);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                return;
-            }
-            activeStubToxics.remove(serveEvent.getId().toString());
-            for (TcpNetEmProxy proxy : TcpNetEmRegistry.getInstance().list()) {
-                for (String name : addedNames) {
-                    proxy.removeToxic(name);
-                }
-            }
-        });
+        scheduleToxicCleanup("netem-stub-ttl-" + serveEvent.getId(), 1500, eventKey, addedNames);
     }
 
     @Override
@@ -141,66 +74,150 @@ public class NetEmStubListener implements ServeEventListener {
         if (serveEvent == null) {
             return;
         }
-
         List<String> addedNames = activeStubToxics.remove(serveEvent.getId().toString());
         if (addedNames != null && !addedNames.isEmpty()) {
-            Thread.ofVirtual().name("netem-stub-cleanup-" + serveEvent.getId()).start(() -> {
-                try {
-                    Thread.sleep(1000);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    return;
-                }
-                for (TcpNetEmProxy proxy : TcpNetEmRegistry.getInstance().list()) {
-                    for (String name : addedNames) {
-                        proxy.removeToxic(name);
-                    }
-                }
-            });
+            scheduleToxicCleanup("netem-stub-cleanup-" + serveEvent.getId(), 1000, null, addedNames);
         }
     }
 
-    @SuppressWarnings("unchecked")
+    private static Map<?, ?> extractNetemMap(ServeEvent serveEvent) {
+        if (serveEvent == null) {
+            return null;
+        }
+        StubMapping stubMapping = serveEvent.getStubMapping();
+        if (stubMapping == null || stubMapping.getMetadata() == null) {
+            return null;
+        }
+        Metadata metadata = stubMapping.getMetadata();
+        return metadata.get("netem") instanceof Map<?, ?> netemMap ? netemMap : null;
+    }
+
+    private static String extractCorrelationId(ServeEvent serveEvent) {
+        if (serveEvent.getRequest() != null && serveEvent.getRequest().containsHeader(CORRELATION_HEADER)) {
+            return serveEvent.getRequest().getHeader(CORRELATION_HEADER);
+        }
+        return null;
+    }
+
+    private List<NetEmToxicConfig> collectToxics(Object eventId, Map<?, ?> netemMap, String correlationId) {
+        List<NetEmToxicConfig> toxics = new ArrayList<>();
+        collectPresetToxics(eventId, netemMap.get("preset"), correlationId, toxics);
+        collectExplicitToxics(eventId, netemMap.get("toxics"), correlationId, toxics);
+        return toxics;
+    }
+
+    private static void collectPresetToxics(
+            Object eventId, Object presetObj, String correlationId, List<NetEmToxicConfig> target) {
+        if (!(presetObj instanceof String presetName)) {
+            return;
+        }
+        for (NetEmToxicConfig preset : NetEmPreset.getPresetToxics(presetName)) {
+            String dynamicName = "stub-" + eventId + "-" + preset.getName();
+            String pattern = correlationId != null ? correlationId : preset.getPattern();
+            target.add(new NetEmToxicConfig(
+                    dynamicName,
+                    preset.getType(),
+                    preset.getStream(),
+                    preset.getToxicity(),
+                    pattern,
+                    preset.getPatternType(),
+                    preset.getClientIp(),
+                    preset.getAttributes()));
+        }
+    }
+
+    private void collectExplicitToxics(
+            Object eventId, Object toxicsObj, String correlationId, List<NetEmToxicConfig> target) {
+        if (!(toxicsObj instanceof List<?> list)) {
+            return;
+        }
+        for (Object item : list) {
+            if (item instanceof Map<?, ?> tMap) {
+                target.add(parseToxicConfig(eventId, tMap, correlationId));
+            }
+        }
+    }
+
+    private static List<String> applyToxicsToAllProxies(List<NetEmToxicConfig> toxicsToApply) {
+        List<String> addedNames = new ArrayList<>();
+        for (TcpNetEmProxy proxy : TcpNetEmRegistry.getInstance().list()) {
+            for (NetEmToxicConfig toxic : toxicsToApply) {
+                proxy.addToxic(toxic);
+                addedNames.add(toxic.getName());
+            }
+        }
+        return addedNames;
+    }
+
+    private void scheduleToxicCleanup(String threadName, long delayMs, String eventKey, List<String> addedNames) {
+        Thread.ofVirtual().name(threadName).start(() -> {
+            try {
+                Thread.sleep(delayMs);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+            if (eventKey != null) {
+                activeStubToxics.remove(eventKey);
+            }
+            removeToxicsFromAllProxies(addedNames);
+        });
+    }
+
+    private static void removeToxicsFromAllProxies(List<String> toxicNames) {
+        for (TcpNetEmProxy proxy : TcpNetEmRegistry.getInstance().list()) {
+            for (String name : toxicNames) {
+                proxy.removeToxic(name);
+            }
+        }
+    }
+
     private NetEmToxicConfig parseToxicConfig(Object eventId, Map<?, ?> map, String defaultCorrelationId) {
-        String baseName = map.get("name") instanceof String s ? s : "toxic";
+        String baseName = stringOrDefault(map.get("name"), "toxic");
         String uniqueName = "stub-" + eventId + "-" + baseName;
-
-        String typeStr = map.get("type") instanceof String s ? s : "latency";
-        NetEmToxicType type;
-        try {
-            type = NetEmToxicType.fromString(typeStr);
-        } catch (IllegalArgumentException e) {
-            type = NetEmToxicType.LATENCY;
-        }
-
-        String streamStr = map.get("stream") instanceof String s ? s : "downstream";
-        NetEmStreamDirection stream;
-        try {
-            stream = NetEmStreamDirection.fromString(streamStr);
-        } catch (IllegalArgumentException e) {
-            stream = NetEmStreamDirection.DOWNSTREAM;
-        }
-
-        double toxicity = 1.0;
-        if (map.get("toxicity") instanceof Number n) {
-            toxicity = n.doubleValue();
-        }
-
-        String pattern = map.get("pattern") instanceof String p && !p.isBlank() ? p : null;
-        if (pattern == null && map.get("correlationId") instanceof String c && !c.isBlank()) {
-            pattern = c;
-        }
-        if (pattern == null && defaultCorrelationId != null && !defaultCorrelationId.isBlank()) {
-            pattern = defaultCorrelationId;
-        }
-        String patternType = map.get("patternType") instanceof String pt ? pt : "ASCII";
+        NetEmToxicType type = parseToxicType(map.get("type"));
+        NetEmStreamDirection stream = parseStreamDirection(map.get("stream"));
+        double toxicity = map.get("toxicity") instanceof Number n ? n.doubleValue() : 1.0;
+        String pattern = resolvePattern(map, defaultCorrelationId);
+        String patternType = stringOrDefault(map.get("patternType"), "ASCII");
         String clientIp = map.get("clientIp") instanceof String cip ? cip : null;
-
-        Map<String, Object> attributes = Map.of();
-        if (map.get("attributes") instanceof Map<?, ?> attrMap) {
-            attributes = (Map<String, Object>) attrMap;
-        }
+        Map<String, Object> attributes = extractAttributes(map.get("attributes"));
 
         return new NetEmToxicConfig(uniqueName, type, stream, toxicity, pattern, patternType, clientIp, attributes);
+    }
+
+    private static String stringOrDefault(Object value, String defaultValue) {
+        return value instanceof String s ? s : defaultValue;
+    }
+
+    private static NetEmToxicType parseToxicType(Object rawType) {
+        try {
+            return NetEmToxicType.fromString(stringOrDefault(rawType, "latency"));
+        } catch (IllegalArgumentException e) {
+            return NetEmToxicType.LATENCY;
+        }
+    }
+
+    private static NetEmStreamDirection parseStreamDirection(Object rawStream) {
+        try {
+            return NetEmStreamDirection.fromString(stringOrDefault(rawStream, "downstream"));
+        } catch (IllegalArgumentException e) {
+            return NetEmStreamDirection.DOWNSTREAM;
+        }
+    }
+
+    private static String resolvePattern(Map<?, ?> map, String defaultCorrelationId) {
+        if (map.get("pattern") instanceof String p && !p.isBlank()) {
+            return p;
+        }
+        if (map.get("correlationId") instanceof String c && !c.isBlank()) {
+            return c;
+        }
+        return defaultCorrelationId != null && !defaultCorrelationId.isBlank() ? defaultCorrelationId : null;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> extractAttributes(Object rawAttributes) {
+        return rawAttributes instanceof Map<?, ?> attrMap ? (Map<String, Object>) attrMap : Map.of();
     }
 }

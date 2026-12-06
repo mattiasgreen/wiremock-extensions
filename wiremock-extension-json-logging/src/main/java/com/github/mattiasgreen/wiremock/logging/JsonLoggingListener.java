@@ -3,6 +3,7 @@ package com.github.mattiasgreen.wiremock.logging;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import com.github.mattiasgreen.wiremock.logging.core.TrafficClassifier;
 import com.github.tomakehurst.wiremock.extension.Parameters;
 import com.github.tomakehurst.wiremock.extension.ServeEventListener;
 import com.github.tomakehurst.wiremock.http.HttpHeader;
@@ -13,7 +14,6 @@ import com.github.tomakehurst.wiremock.http.ResponseDefinition;
 import com.github.tomakehurst.wiremock.stubbing.ServeEvent;
 import com.github.tomakehurst.wiremock.stubbing.StubMapping;
 import java.util.HashMap;
-import java.util.Locale;
 import java.util.Map;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -86,57 +86,62 @@ public class JsonLoggingListener implements ServeEventListener {
 
     private WireMockLogEvent buildLogEvent(ServeEvent serveEvent) {
         WireMockLogEvent event = new WireMockLogEvent();
-
         if (serveEvent.getTiming() != null) {
             event.setDurationMs(serveEvent.getTiming().getTotalTime());
         }
 
         boolean matched = serveEvent.getWasMatched();
         event.setMatched(matched);
+        populateStubInfo(event, serveEvent.getStubMapping());
+        populateTrafficMetadata(event, serveEvent, matched);
+        populateMdcTraceContext(event);
 
-        StubMapping stubMapping = serveEvent.getStubMapping();
-        if (stubMapping != null) {
-            if (stubMapping.getId() != null) {
-                event.setStubId(stubMapping.getId().toString());
-            }
-            event.setStubName(stubMapping.getName());
+        Request request = serveEvent.getRequest();
+        event.setProtocol(resolveProtocol(request));
+        if (request != null) {
+            event.setRequest(buildRequestDetails(request));
         }
 
+        LoggedResponse response = serveEvent.getResponse();
+        if (response != null) {
+            event.setResponse(buildResponseDetails(response));
+        }
+
+        if (!matched) {
+            event.setUnmatchedReason("No stub mapping matched the incoming request");
+        }
+        return event;
+    }
+
+    private static void populateStubInfo(WireMockLogEvent event, StubMapping stubMapping) {
+        if (stubMapping == null) {
+            return;
+        }
+        if (stubMapping.getId() != null) {
+            event.setStubId(stubMapping.getId().toString());
+        }
+        event.setStubName(stubMapping.getName());
+    }
+
+    private static void populateTrafficMetadata(WireMockLogEvent event, ServeEvent serveEvent, boolean matched) {
         ResponseDefinition respDef = serveEvent.getResponseDefinition();
         LoggedResponse response = serveEvent.getResponse();
+        StubMapping stubMapping = serveEvent.getStubMapping();
+        ResponseDefinition stubResponse = stubMapping != null ? stubMapping.getResponse() : null;
+
         boolean isFault =
                 (respDef != null && respDef.getFault() != null) || (response != null && response.getFault() != null);
-
         boolean isProxied = (respDef != null && respDef.isProxyResponse())
-                || (stubMapping != null
-                        && stubMapping.getResponse() != null
-                        && stubMapping.getResponse().isProxyResponse());
+                || (stubResponse != null && stubResponse.isProxyResponse());
+        String targetUpstream = TrafficClassifier.firstNonBlank(
+                respDef != null ? respDef.getProxyBaseUrl() : null,
+                stubResponse != null ? stubResponse.getProxyBaseUrl() : null);
 
-        String targetUpstream = null;
-        if (respDef != null
-                && respDef.getProxyBaseUrl() != null
-                && !respDef.getProxyBaseUrl().isBlank()) {
-            targetUpstream = respDef.getProxyBaseUrl();
-        } else if (stubMapping != null
-                && stubMapping.getResponse() != null
-                && stubMapping.getResponse().getProxyBaseUrl() != null
-                && !stubMapping.getResponse().getProxyBaseUrl().isBlank()) {
-            targetUpstream = stubMapping.getResponse().getProxyBaseUrl();
-        }
-
-        String trafficType;
-        if (isFault) {
-            trafficType = "fault";
-        } else if (isProxied) {
-            trafficType = "proxied";
-        } else if (matched) {
-            trafficType = "stubbed";
-        } else {
-            trafficType = "unmatched";
-        }
-        event.setTrafficType(trafficType);
+        event.setTrafficType(TrafficClassifier.resolveTrafficType(isFault, isProxied, matched));
         event.setTargetUpstream(targetUpstream);
+    }
 
+    private static void populateMdcTraceContext(WireMockLogEvent event) {
         String mdcTraceId = MDC.get("trace_id");
         if (mdcTraceId != null && !mdcTraceId.isBlank()) {
             event.setTraceId(mdcTraceId);
@@ -145,51 +150,47 @@ public class JsonLoggingListener implements ServeEventListener {
         if (mdcSpanId != null && !mdcSpanId.isBlank()) {
             event.setSpanId(mdcSpanId);
         }
+    }
 
-        Request request = serveEvent.getRequest();
-        String protocol = "http";
-        if (request != null) {
-            if (request.header("X-WireMock-Protocol").isPresent()) {
-                protocol = request.header("X-WireMock-Protocol").firstValue().toLowerCase(Locale.ROOT);
-            } else if (request.header("X-Casual-Service").isPresent()
-                    || (request.getUrl() != null && request.getUrl().startsWith("/__casual/"))) {
-                protocol = "casual";
-            } else if ((request.header("Content-Type").isPresent()
-                            && request.header("Content-Type").firstValue().contains("application/grpc"))
-                    || request.header("X-Grpc-Service").isPresent()) {
-                protocol = "grpc";
-            }
+    private static String resolveProtocol(Request request) {
+        if (request == null) {
+            return "http";
         }
-        event.setProtocol(protocol);
-        if (request != null) {
-            WireMockLogEvent.RequestDetails reqDetails = new WireMockLogEvent.RequestDetails();
-            reqDetails.setMethod(request.getMethod().getName());
-            reqDetails.setUrl(request.getUrl());
-            reqDetails.setClientIp(request.getClientIp());
+        String explicitProtocol = firstHeaderValue(request, "X-WireMock-Protocol");
+        String contentType = firstHeaderValue(request, "Content-Type");
+        return TrafficClassifier.resolveProtocol(
+                explicitProtocol,
+                request.header("X-Casual-Service").isPresent(),
+                request.getUrl(),
+                contentType,
+                request.header("X-Grpc-Service").isPresent());
+    }
 
-            if (verbose) {
-                reqDetails.setHeaders(extractHeadersMap(request.getHeaders()));
-                reqDetails.setBody(request.getBodyAsString());
-            }
-            event.setRequest(reqDetails);
+    private static String firstHeaderValue(Request request, String name) {
+        HttpHeader header = request.header(name);
+        return header.isPresent() ? header.firstValue() : null;
+    }
+
+    private WireMockLogEvent.RequestDetails buildRequestDetails(Request request) {
+        WireMockLogEvent.RequestDetails reqDetails = new WireMockLogEvent.RequestDetails();
+        reqDetails.setMethod(request.getMethod().getName());
+        reqDetails.setUrl(request.getUrl());
+        reqDetails.setClientIp(request.getClientIp());
+        if (verbose) {
+            reqDetails.setHeaders(extractHeadersMap(request.getHeaders()));
+            reqDetails.setBody(request.getBodyAsString());
         }
+        return reqDetails;
+    }
 
-        if (response != null) {
-            WireMockLogEvent.ResponseDetails respDetails = new WireMockLogEvent.ResponseDetails();
-            respDetails.setStatus(response.getStatus());
-
-            if (verbose) {
-                respDetails.setHeaders(extractHeadersMap(response.getHeaders()));
-                respDetails.setBody(response.getBodyAsString());
-            }
-            event.setResponse(respDetails);
+    private WireMockLogEvent.ResponseDetails buildResponseDetails(LoggedResponse response) {
+        WireMockLogEvent.ResponseDetails respDetails = new WireMockLogEvent.ResponseDetails();
+        respDetails.setStatus(response.getStatus());
+        if (verbose) {
+            respDetails.setHeaders(extractHeadersMap(response.getHeaders()));
+            respDetails.setBody(response.getBodyAsString());
         }
-
-        if (!matched) {
-            event.setUnmatchedReason("No stub mapping matched the incoming request");
-        }
-
-        return event;
+        return respDetails;
     }
 
     private Map<String, String> extractHeadersMap(HttpHeaders httpHeaders) {

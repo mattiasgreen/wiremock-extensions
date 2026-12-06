@@ -265,31 +265,37 @@ public class TcpNetEmAdminEndpoint implements AdminApiExtension {
         return map;
     }
 
+    private record TargetEndpoint(String host, int port) {}
+
     private NetEmProxyConfig parseProxyConfig(String body) throws IOException {
         Map<?, ?> map = MAPPER.readValue(body, Map.class);
         String name = (String) map.get("name");
-        int listenPort = 0;
-        if (map.containsKey("listenPort") && map.get("listenPort") instanceof Number num) {
-            listenPort = num.intValue();
-        } else if (map.containsKey("listen") && map.get("listen") instanceof String listenStr) {
-            listenPort = parsePort(listenStr);
-        }
-
-        String targetHost = "127.0.0.1";
-        int targetPort = 8080;
-        if (map.containsKey("targetHost") && map.get("targetHost") instanceof String h) {
-            targetHost = h;
-        }
-        if (map.containsKey("targetPort") && map.get("targetPort") instanceof Number num) {
-            targetPort = num.intValue();
-        } else if (map.containsKey("upstream") && map.get("upstream") instanceof String upstreamStr) {
-            String[] parts = upstreamStr.split(":");
-            targetHost = parts[0];
-            targetPort = Integer.parseInt(parts[1]);
-        }
-
+        int listenPort = extractListenPort(map);
+        TargetEndpoint target = extractTargetEndpoint(map);
         Boolean enabled = map.get("enabled") instanceof Boolean b ? b : Boolean.TRUE;
-        return new NetEmProxyConfig(name, listenPort, targetHost, targetPort, enabled);
+        return new NetEmProxyConfig(name, listenPort, target.host(), target.port(), enabled);
+    }
+
+    private int extractListenPort(Map<?, ?> map) {
+        if (map.get("listenPort") instanceof Number num) {
+            return num.intValue();
+        }
+        if (map.get("listen") instanceof String listenStr) {
+            return parsePort(listenStr);
+        }
+        return 0;
+    }
+
+    private static TargetEndpoint extractTargetEndpoint(Map<?, ?> map) {
+        String targetHost = map.get("targetHost") instanceof String h ? h : "127.0.0.1";
+        if (map.get("targetPort") instanceof Number num) {
+            return new TargetEndpoint(targetHost, num.intValue());
+        }
+        if (map.get("upstream") instanceof String upstreamStr) {
+            String[] parts = upstreamStr.split(":");
+            return new TargetEndpoint(parts[0], Integer.parseInt(parts[1]));
+        }
+        return new TargetEndpoint(targetHost, 8080);
     }
 
     private int parsePort(String hostPort) {
@@ -301,30 +307,10 @@ public class TcpNetEmAdminEndpoint implements AdminApiExtension {
     }
 
     private ResponseDefinition getJournalJson(Request request) {
-        int limit = 100;
-        if (request.queryParameter("limit") != null
-                && request.queryParameter("limit").isPresent()) {
-            try {
-                limit = Integer.parseInt(request.queryParameter("limit").firstValue());
-            } catch (NumberFormatException ignored) {
-            }
-        }
-        String scope = request.queryParameter("scope") != null
-                        && request.queryParameter("scope").isPresent()
-                ? request.queryParameter("scope").firstValue()
-                : (request.queryParameter("correlationId") != null
-                                && request.queryParameter("correlationId").isPresent()
-                        ? request.queryParameter("correlationId").firstValue()
-                        : null);
-        String proxy = request.queryParameter("proxy") != null
-                        && request.queryParameter("proxy").isPresent()
-                ? request.queryParameter("proxy").firstValue()
-                : null;
-        Boolean impaired = null;
-        if (request.queryParameter("impaired") != null
-                && request.queryParameter("impaired").isPresent()) {
-            impaired = Boolean.parseBoolean(request.queryParameter("impaired").firstValue());
-        }
+        int limit = parseIntQueryParam(request, "limit", 100);
+        String scope = resolveScopeParam(request);
+        String proxy = queryParamValue(request, "proxy");
+        Boolean impaired = parseBooleanQueryParam(request, "impaired").orElse(null);
 
         List<NetEmJournalEntry> entries = registry.getJournal().query(limit, proxy, scope, impaired);
         try {
@@ -332,6 +318,33 @@ public class TcpNetEmAdminEndpoint implements AdminApiExtension {
         } catch (IOException e) {
             return errorResponse(500, e.getMessage());
         }
+    }
+
+    private static String resolveScopeParam(Request request) {
+        String scope = queryParamValue(request, "scope");
+        return scope != null ? scope : queryParamValue(request, "correlationId");
+    }
+
+    private static String queryParamValue(Request request, String name) {
+        var param = request.queryParameter(name);
+        return param != null && param.isPresent() ? param.firstValue() : null;
+    }
+
+    private static int parseIntQueryParam(Request request, String name, int defaultValue) {
+        String raw = queryParamValue(request, name);
+        if (raw == null) {
+            return defaultValue;
+        }
+        try {
+            return Integer.parseInt(raw);
+        } catch (NumberFormatException ignored) {
+            return defaultValue;
+        }
+    }
+
+    private static Optional<Boolean> parseBooleanQueryParam(Request request, String name) {
+        String raw = queryParamValue(request, name);
+        return raw != null ? Optional.of(Boolean.parseBoolean(raw)) : Optional.empty();
     }
 
     private ResponseDefinition clearJournal() {

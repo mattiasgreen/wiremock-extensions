@@ -33,31 +33,45 @@ public class NetEmToxicConfig {
             @JsonProperty("correlationId") String legacyCorrelationId,
             @JsonProperty("attributes") Map<String, Object> attributes) {
         this.name = Objects.requireNonNull(name, "name must not be null");
-        if (type instanceof NetEmToxicType toxicType) {
-            this.type = toxicType;
-        } else if (type instanceof String typeStr) {
-            this.type = NetEmToxicType.fromString(typeStr);
-        } else {
-            this.type = NetEmToxicType.LATENCY;
-        }
+        this.type = resolveType(type);
         this.stream = stream != null ? stream : NetEmStreamDirection.DOWNSTREAM;
         this.toxicity = toxicity != null ? toxicity : 1.0;
-
-        if (pattern != null && !pattern.isBlank()) {
-            this.pattern = pattern;
-            this.patternType =
-                    (patternType != null && !patternType.isBlank()) ? patternType.toUpperCase(Locale.ROOT) : "ASCII";
-        } else if (legacyCorrelationId != null && !legacyCorrelationId.isBlank()) {
-            this.pattern = legacyCorrelationId;
-            this.patternType = "ASCII";
-        } else {
-            this.pattern = null;
-            this.patternType =
-                    (patternType != null && !patternType.isBlank()) ? patternType.toUpperCase(Locale.ROOT) : "ASCII";
-        }
-
-        this.clientIp = (clientIp != null && !clientIp.isBlank()) ? clientIp.trim() : null;
+        this.pattern = resolvePattern(pattern, legacyCorrelationId);
+        this.patternType = resolvePatternType(pattern, patternType, legacyCorrelationId);
+        this.clientIp = trimToNull(clientIp);
         this.attributes = attributes != null ? new HashMap<>(attributes) : new HashMap<>();
+    }
+
+    private static NetEmToxicType resolveType(Object type) {
+        if (type instanceof NetEmToxicType toxicType) {
+            return toxicType;
+        }
+        if (type instanceof String typeStr) {
+            return NetEmToxicType.fromString(typeStr);
+        }
+        return NetEmToxicType.LATENCY;
+    }
+
+    private static String resolvePattern(String pattern, String legacyCorrelationId) {
+        if (isNonBlank(pattern)) {
+            return pattern;
+        }
+        return isNonBlank(legacyCorrelationId) ? legacyCorrelationId : null;
+    }
+
+    private static String resolvePatternType(String pattern, String patternType, String legacyCorrelationId) {
+        if (!isNonBlank(pattern) && isNonBlank(legacyCorrelationId)) {
+            return "ASCII";
+        }
+        return isNonBlank(patternType) ? patternType.toUpperCase(Locale.ROOT) : "ASCII";
+    }
+
+    private static String trimToNull(String value) {
+        return isNonBlank(value) ? value.trim() : null;
+    }
+
+    private static boolean isNonBlank(String value) {
+        return value != null && !value.isBlank();
     }
 
     public NetEmToxicConfig(

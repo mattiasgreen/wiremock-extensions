@@ -1,5 +1,6 @@
 package com.github.mattiasgreen.wiremock.otel;
 
+import com.github.mattiasgreen.wiremock.otel.core.OtelTrafficClassifier;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.common.Attributes;
 import io.opentelemetry.api.common.AttributesBuilder;
@@ -102,15 +103,57 @@ public class OtelMetricsRegistry {
             double durationMs,
             double upstreamDurationMs) {
 
-        String safeProtocol = protocol != null && !protocol.isBlank() ? protocol : "http";
-        String safeTrafficType = trafficType != null && !trafficType.isBlank() ? trafficType : "stubbed";
+        String safeProtocol = OtelTrafficClassifier.nonBlankOrDefault(protocol, "http");
+        String safeTrafficType = OtelTrafficClassifier.nonBlankOrDefault(trafficType, "stubbed");
 
+        Attributes attributes = buildRequestAttributes(
+                safeProtocol,
+                safeTrafficType,
+                method,
+                statusCode,
+                matched,
+                stubName,
+                targetUpstream,
+                rpcService,
+                rpcStatus);
+
+        requestsTotal.add(1, attributes);
+        requestDuration.record(durationMs, attributes);
+
+        recordUpstreamDurationIfProxied(safeProtocol, safeTrafficType, targetUpstream, statusCode, upstreamDurationMs);
+        if (!matched) {
+            recordUnmatched(safeProtocol, method, rpcService);
+        }
+    }
+
+    private static Attributes buildRequestAttributes(
+            String safeProtocol,
+            String safeTrafficType,
+            String method,
+            int statusCode,
+            boolean matched,
+            String stubName,
+            String targetUpstream,
+            String rpcService,
+            String rpcStatus) {
         AttributesBuilder builder = Attributes.builder()
                 .put(ATTR_PROTOCOL, safeProtocol)
                 .put(ATTR_TRAFFIC_TYPE, safeTrafficType)
                 .put(ATTR_WIREMOCK_MATCHED, String.valueOf(matched))
                 .put(ATTR_WIREMOCK_STUB_NAME, stubName != null ? stubName : "none");
 
+        appendProtocolAttributes(builder, safeProtocol, method, statusCode, rpcService, rpcStatus);
+        appendUpstreamAttribute(builder, safeTrafficType, targetUpstream);
+        return builder.build();
+    }
+
+    private static void appendProtocolAttributes(
+            AttributesBuilder builder,
+            String safeProtocol,
+            String method,
+            int statusCode,
+            String rpcService,
+            String rpcStatus) {
         if ("casual".equalsIgnoreCase(safeProtocol)) {
             if (rpcService != null && !rpcService.isBlank()) {
                 builder.put(ATTR_RPC_SERVICE, rpcService);
@@ -118,43 +161,49 @@ public class OtelMetricsRegistry {
             if (rpcStatus != null && !rpcStatus.isBlank()) {
                 builder.put(ATTR_CASUAL_ERROR_STATE, rpcStatus);
             }
-        } else {
-            builder.put(ATTR_HTTP_METHOD, method != null ? method : "UNKNOWN");
-            builder.put(ATTR_HTTP_STATUS, String.valueOf(statusCode));
+            return;
         }
+        builder.put(ATTR_HTTP_METHOD, method != null ? method : "UNKNOWN");
+        builder.put(ATTR_HTTP_STATUS, String.valueOf(statusCode));
+    }
 
+    private static void appendUpstreamAttribute(
+            AttributesBuilder builder, String safeTrafficType, String targetUpstream) {
         if ("proxied".equalsIgnoreCase(safeTrafficType)
                 && targetUpstream != null
                 && !targetUpstream.isBlank()
                 && !"none".equals(targetUpstream)) {
             builder.put(ATTR_TARGET_UPSTREAM, targetUpstream);
         }
+    }
 
-        Attributes attributes = builder.build();
-
-        requestsTotal.add(1, attributes);
-        requestDuration.record(durationMs, attributes);
-
-        if ("proxied".equalsIgnoreCase(safeTrafficType) && upstreamDurationMs > 0) {
-            Attributes upstreamAttrs = Attributes.of(
-                    ATTR_PROTOCOL,
-                    safeProtocol,
-                    ATTR_TARGET_UPSTREAM,
-                    targetUpstream != null ? targetUpstream : "none",
-                    ATTR_HTTP_STATUS,
-                    String.valueOf(statusCode));
-            upstreamDuration.record(upstreamDurationMs, upstreamAttrs);
+    private void recordUpstreamDurationIfProxied(
+            String safeProtocol,
+            String safeTrafficType,
+            String targetUpstream,
+            int statusCode,
+            double upstreamDurationMs) {
+        if (!"proxied".equalsIgnoreCase(safeTrafficType) || upstreamDurationMs <= 0) {
+            return;
         }
+        Attributes upstreamAttrs = Attributes.of(
+                ATTR_PROTOCOL,
+                safeProtocol,
+                ATTR_TARGET_UPSTREAM,
+                targetUpstream != null ? targetUpstream : "none",
+                ATTR_HTTP_STATUS,
+                String.valueOf(statusCode));
+        upstreamDuration.record(upstreamDurationMs, upstreamAttrs);
+    }
 
-        if (!matched) {
-            AttributesBuilder unmatchedAttrs = Attributes.builder().put(ATTR_PROTOCOL, safeProtocol);
-            if ("casual".equalsIgnoreCase(safeProtocol) && rpcService != null) {
-                unmatchedAttrs.put(ATTR_RPC_SERVICE, rpcService);
-            } else {
-                unmatchedAttrs.put(ATTR_HTTP_METHOD, method != null ? method : "UNKNOWN");
-            }
-            unmatchedTotal.add(1, unmatchedAttrs.build());
+    private void recordUnmatched(String safeProtocol, String method, String rpcService) {
+        AttributesBuilder unmatchedAttrs = Attributes.builder().put(ATTR_PROTOCOL, safeProtocol);
+        if ("casual".equalsIgnoreCase(safeProtocol) && rpcService != null) {
+            unmatchedAttrs.put(ATTR_RPC_SERVICE, rpcService);
+        } else {
+            unmatchedAttrs.put(ATTR_HTTP_METHOD, method != null ? method : "UNKNOWN");
         }
+        unmatchedTotal.add(1, unmatchedAttrs.build());
     }
 
     public String scrapePrometheusText() {

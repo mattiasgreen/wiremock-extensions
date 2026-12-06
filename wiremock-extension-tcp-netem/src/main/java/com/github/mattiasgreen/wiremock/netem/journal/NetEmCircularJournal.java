@@ -76,34 +76,43 @@ public class NetEmCircularJournal {
         long currentSeq = sequence.get();
         long minSeq = Math.max(0, currentSeq - capacity);
 
+        String normalizedProxy = normalizeFilter(proxyName);
+        String normalizedScope = normalizeFilter(scopeFilter);
         List<NetEmJournalEntry> results = new ArrayList<>();
-        String normalizedProxy = proxyName != null && !proxyName.isBlank() ? proxyName.toLowerCase(Locale.ROOT) : null;
-        String normalizedScope =
-                scopeFilter != null && !scopeFilter.isBlank() ? scopeFilter.toLowerCase(Locale.ROOT) : null;
 
         for (long seq = currentSeq - 1; seq >= minSeq && results.size() < effectiveLimit; seq--) {
-            int slot = (int) (seq % capacity);
-            NetEmJournalEntry entry = ringBuffer.get(slot);
-            if (entry == null || entry.id() != seq) {
-                continue;
+            NetEmJournalEntry entry = ringBuffer.get((int) (seq % capacity));
+            if (matchesEntry(entry, seq, normalizedProxy, normalizedScope, impaired)) {
+                results.add(entry);
             }
-
-            if (normalizedProxy != null
-                    && !entry.proxyName().toLowerCase(Locale.ROOT).contains(normalizedProxy)) {
-                continue;
-            }
-            if (normalizedScope != null
-                    && !entry.scope().toLowerCase(Locale.ROOT).contains(normalizedScope)) {
-                continue;
-            }
-            if (impaired != null && entry.impaired() != impaired.booleanValue()) {
-                continue;
-            }
-
-            results.add(entry);
         }
-
         return results;
+    }
+
+    private static String normalizeFilter(String raw) {
+        return raw != null && !raw.isBlank() ? raw.toLowerCase(Locale.ROOT) : null;
+    }
+
+    private static boolean matchesEntry(
+            NetEmJournalEntry entry,
+            long expectedSeq,
+            String normalizedProxy,
+            String normalizedScope,
+            Boolean impaired) {
+        if (entry == null || entry.id() != expectedSeq) {
+            return false;
+        }
+        if (normalizedProxy != null && !containsIgnoreCase(entry.proxyName(), normalizedProxy)) {
+            return false;
+        }
+        if (normalizedScope != null && !containsIgnoreCase(entry.scope(), normalizedScope)) {
+            return false;
+        }
+        return impaired == null || entry.impaired() == impaired.booleanValue();
+    }
+
+    private static boolean containsIgnoreCase(String value, String lowerNeedle) {
+        return value.toLowerCase(Locale.ROOT).contains(lowerNeedle);
     }
 
     /**
