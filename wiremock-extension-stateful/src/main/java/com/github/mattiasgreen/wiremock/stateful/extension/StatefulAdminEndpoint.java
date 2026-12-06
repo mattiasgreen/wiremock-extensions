@@ -1,16 +1,18 @@
 package com.github.mattiasgreen.wiremock.stateful.extension;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.github.mattiasgreen.wiremock.stateful.ast.AstJson;
-import com.github.mattiasgreen.wiremock.stateful.ast.AstModelDefinition;
 import com.github.mattiasgreen.wiremock.stateful.engine.StateEngine;
+import com.github.mattiasgreen.wiremock.stateful.engine.StatefulAdminCore;
 import com.github.tomakehurst.wiremock.admin.Router;
 import com.github.tomakehurst.wiremock.client.ResponseDefinitionBuilder;
+import com.github.tomakehurst.wiremock.common.url.PathParams;
+import com.github.tomakehurst.wiremock.core.Admin;
 import com.github.tomakehurst.wiremock.extension.AdminApiExtension;
+import com.github.tomakehurst.wiremock.http.Request;
 import com.github.tomakehurst.wiremock.http.RequestMethod;
 import com.github.tomakehurst.wiremock.http.ResponseDefinition;
-import java.util.Locale;
+import com.github.tomakehurst.wiremock.stubbing.ServeEvent;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -32,113 +34,60 @@ public class StatefulAdminEndpoint implements AdminApiExtension {
 
     @Override
     public void contributeAdminApiRoutes(Router router) {
-        router.add(RequestMethod.POST, "/stateful/rules", (admin, serveEvent, pathParams) -> {
-            String requestBody = serveEvent.getRequest().getBodyAsString();
-            if (requestBody == null || requestBody.isBlank()) {
-                return badRequest("Request body cannot be empty");
-            }
-
-            String correlationId = null;
-            if (serveEvent.getRequest().containsHeader(CORRELATION_HEADER)) {
-                correlationId =
-                        serveEvent.getRequest().header(CORRELATION_HEADER).firstValue();
-            }
-
-            try {
-                // If the payload wraps { "correlationId": "...", "model": { ... } }
-                JsonNode rootNode = AstJson.readTree(requestBody);
-                AstModelDefinition model;
-                if (rootNode.has("model") && rootNode.get("model").isObject()) {
-                    if (correlationId == null && rootNode.has("correlationId")) {
-                        correlationId = rootNode.get("correlationId").asText();
-                    }
-                    model = AstJson.treeToValue(rootNode.get("model"), AstModelDefinition.class);
-                } else {
-                    model = AstJson.fromJson(requestBody, AstModelDefinition.class);
-                }
-
-                if (correlationId == null || correlationId.isBlank()) {
-                    correlationId = "DEFAULT";
-                }
-
-                stateEngine.registerSessionModel(correlationId, model);
-
-                String responseJson = String.format(
-                        Locale.ROOT,
-                        "{\"status\":\"REGISTERED\",\"correlationId\":\"%s\",\"entity\":\"%s\",\"rulesCount\":%d}",
-                        correlationId,
-                        model.entity(),
-                        model.rules().size());
-
-                return ResponseDefinitionBuilder.responseDefinition()
-                        .withStatus(200)
-                        .withHeader("Content-Type", "application/json")
-                        .withBody(responseJson)
-                        .build();
-            } catch (com.fasterxml.jackson.core.JsonProcessingException | IllegalArgumentException e) {
-                return badRequest("Failed to register stateful model: " + e.getMessage());
-            }
-        });
-
-        router.add(RequestMethod.GET, "/stateful/models", (admin, serveEvent, pathParams) -> {
-            String json = AstJson.toJson(stateEngine.getAllModels());
-            return ResponseDefinitionBuilder.responseDefinition()
-                    .withStatus(200)
-                    .withHeader("Content-Type", "application/json")
-                    .withBody(json)
-                    .build();
-        });
-
-        router.add(RequestMethod.DELETE, "/stateful/sessions/{correlationId}", (admin, serveEvent, pathParams) -> {
-            String correlationId = pathParams.get("correlationId");
-            stateEngine.clearSession(correlationId);
-            return ResponseDefinitionBuilder.responseDefinition()
-                    .withStatus(200)
-                    .withHeader("Content-Type", "application/json")
-                    .withBody("{\"status\":\"CLEARED\",\"correlationId\":\"" + correlationId + "\"}")
-                    .build();
-        });
-
-        router.add(RequestMethod.DELETE, "/stateful/sessions", (admin, serveEvent, pathParams) -> {
-            stateEngine.clearAll();
-            return ResponseDefinitionBuilder.responseDefinition()
-                    .withStatus(200)
-                    .withHeader("Content-Type", "application/json")
-                    .withBody("{\"status\":\"CLEARED_ALL\"}")
-                    .build();
-        });
-
+        router.add(RequestMethod.POST, "/stateful/rules", this::handleRegisterRules);
+        router.add(RequestMethod.GET, "/stateful/models", this::handleListModels);
+        router.add(RequestMethod.DELETE, "/stateful/sessions/{correlationId}", this::handleClearSession);
+        router.add(RequestMethod.DELETE, "/stateful/sessions", this::handleClearAllSessions);
         router.add(
-                RequestMethod.GET,
-                "/stateful/entities/{correlationId}/{entityType}/{entityId}",
-                (admin, serveEvent, pathParams) -> {
-                    String correlationId = pathParams.get("correlationId");
-                    String entityType = pathParams.get("entityType");
-                    String entityId = pathParams.get("entityId");
-
-                    Optional<ObjectNode> entity =
-                            stateEngine.getStateStore().getEntity(correlationId, entityType, entityId);
-                    if (entity.isEmpty()) {
-                        return ResponseDefinitionBuilder.responseDefinition()
-                                .withStatus(404)
-                                .withHeader("Content-Type", "application/json")
-                                .withBody("{\"error\":\"Entity not found\"}")
-                                .build();
-                    }
-
-                    return ResponseDefinitionBuilder.responseDefinition()
-                            .withStatus(200)
-                            .withHeader("Content-Type", "application/json")
-                            .withBody(entity.get().toString())
-                            .build();
-                });
+                RequestMethod.GET, "/stateful/entities/{correlationId}/{entityType}/{entityId}", this::handleGetEntity);
     }
 
-    private ResponseDefinition badRequest(String message) {
+    private ResponseDefinition handleRegisterRules(Admin admin, ServeEvent serveEvent, PathParams pathParams) {
+        Request request = serveEvent.getRequest();
+        String headerCorrelationId = request.containsHeader(CORRELATION_HEADER)
+                ? request.header(CORRELATION_HEADER).firstValue()
+                : null;
+        StatefulAdminCore.RegistrationOutcome outcome =
+                StatefulAdminCore.parseRegistration(request.getBodyAsString(), headerCorrelationId);
+        return switch (outcome) {
+            case StatefulAdminCore.RegistrationOutcome.Valid valid -> {
+                stateEngine.registerSessionModel(valid.correlationId(), valid.model());
+                yield jsonResponse(
+                        200, StatefulAdminCore.formatRegisteredResponse(valid.correlationId(), valid.model()));
+            }
+            case StatefulAdminCore.RegistrationOutcome.Invalid invalid -> jsonResponse(
+                    400, StatefulAdminCore.formatErrorResponse(invalid.errorMessage()));
+        };
+    }
+
+    private ResponseDefinition handleListModels(Admin admin, ServeEvent serveEvent, PathParams pathParams) {
+        return jsonResponse(200, AstJson.toJson(stateEngine.getAllModels()));
+    }
+
+    private ResponseDefinition handleClearSession(Admin admin, ServeEvent serveEvent, PathParams pathParams) {
+        String correlationId = pathParams.get("correlationId");
+        stateEngine.clearSession(correlationId);
+        return jsonResponse(200, StatefulAdminCore.formatClearedSessionResponse(correlationId));
+    }
+
+    private ResponseDefinition handleClearAllSessions(Admin admin, ServeEvent serveEvent, PathParams pathParams) {
+        stateEngine.clearAll();
+        return jsonResponse(200, "{\"status\":\"CLEARED_ALL\"}");
+    }
+
+    private ResponseDefinition handleGetEntity(Admin admin, ServeEvent serveEvent, PathParams pathParams) {
+        Optional<ObjectNode> entity = stateEngine
+                .getStateStore()
+                .getEntity(pathParams.get("correlationId"), pathParams.get("entityType"), pathParams.get("entityId"));
+        return entity.map(node -> jsonResponse(200, node.toString()))
+                .orElseGet(() -> jsonResponse(404, "{\"error\":\"Entity not found\"}"));
+    }
+
+    private static ResponseDefinition jsonResponse(int status, String body) {
         return ResponseDefinitionBuilder.responseDefinition()
-                .withStatus(400)
+                .withStatus(status)
                 .withHeader("Content-Type", "application/json")
-                .withBody("{\"error\":\"" + message.replace("\"", "\\\"") + "\"}")
+                .withBody(body)
                 .build();
     }
 }

@@ -9,6 +9,8 @@ import java.util.Objects;
 
 public final class AstEvaluator {
 
+    private AstEvaluator() {}
+
     public static boolean evaluate(AstExpression expression, JsonNode context, Map<String, String> pathParams) {
         Object val = evaluateExpression(expression, context, pathParams);
         if (val instanceof Boolean b) {
@@ -19,50 +21,59 @@ public final class AstEvaluator {
 
     public static Object evaluateExpression(
             AstExpression expression, JsonNode context, Map<String, String> pathParams) {
-        if (expression instanceof AstExpression.FieldRef fieldRef) {
-            return extractValue(context, fieldRef.path());
-        } else if (expression instanceof AstExpression.Literal literal) {
-            return literal.value();
-        } else if (expression instanceof AstExpression.CollectionSize collectionSize) {
-            JsonNode node = extractJsonNode(context, collectionSize.path());
-            if (node != null && node.isArray()) {
-                return node.size();
-            }
-            return 0;
-        } else if (expression instanceof AstExpression.BinaryOp binaryOp) {
-            Object left = evaluateExpression(binaryOp.left(), context, pathParams);
-            Object right = evaluateExpression(binaryOp.right(), context, pathParams);
-            return compare(binaryOp.operator(), left, right);
-        } else if (expression instanceof AstExpression.CollectionAllMatch allMatch) {
-            JsonNode node = extractJsonNode(context, allMatch.collectionPath());
-            if (node == null || !node.isArray() || node.isEmpty()) {
-                return true;
-            }
-            ArrayNode arrayNode = (ArrayNode) node;
-            for (Iterator<JsonNode> it = arrayNode.elements(); it.hasNext(); ) {
-                JsonNode element = it.next();
-                if (!evaluate(allMatch.predicate(), element, pathParams)) {
-                    return false;
-                }
-            }
+        return switch (expression) {
+            case AstExpression.FieldRef fieldRef -> extractValue(context, fieldRef.path());
+            case AstExpression.Literal literal -> literal.value();
+            case AstExpression.CollectionSize collectionSize -> evaluateCollectionSize(context, collectionSize.path());
+            case AstExpression.BinaryOp binaryOp -> evaluateBinaryOp(binaryOp, context, pathParams);
+            case AstExpression.CollectionAllMatch allMatch -> evaluateCollectionAllMatch(allMatch, context, pathParams);
+            case AstExpression.CollectionAnyMatch anyMatch -> evaluateCollectionAnyMatch(anyMatch, context, pathParams);
+        };
+    }
+
+    private static int evaluateCollectionSize(JsonNode context, String path) {
+        JsonNode node = extractJsonNode(context, path);
+        if (node != null && node.isArray()) {
+            return node.size();
+        }
+        return 0;
+    }
+
+    private static boolean evaluateBinaryOp(
+            AstExpression.BinaryOp binaryOp, JsonNode context, Map<String, String> pathParams) {
+        Object left = evaluateExpression(binaryOp.left(), context, pathParams);
+        Object right = evaluateExpression(binaryOp.right(), context, pathParams);
+        return compare(binaryOp.operator(), left, right);
+    }
+
+    private static boolean evaluateCollectionAllMatch(
+            AstExpression.CollectionAllMatch allMatch, JsonNode context, Map<String, String> pathParams) {
+        JsonNode node = extractJsonNode(context, allMatch.collectionPath());
+        if (node == null || !node.isArray() || node.isEmpty()) {
             return true;
-        } else if (expression instanceof AstExpression.CollectionAnyMatch anyMatch) {
-            JsonNode node = extractJsonNode(context, anyMatch.collectionPath());
-            if (node == null || !node.isArray() || node.isEmpty()) {
+        }
+        ArrayNode arrayNode = (ArrayNode) node;
+        for (Iterator<JsonNode> it = arrayNode.elements(); it.hasNext(); ) {
+            if (!evaluate(allMatch.predicate(), it.next(), pathParams)) {
                 return false;
             }
-            ArrayNode arrayNode = (ArrayNode) node;
-            for (Iterator<JsonNode> it = arrayNode.elements(); it.hasNext(); ) {
-                JsonNode element = it.next();
-                if (evaluate(anyMatch.predicate(), element, pathParams)) {
-                    return true;
-                }
-            }
+        }
+        return true;
+    }
+
+    private static boolean evaluateCollectionAnyMatch(
+            AstExpression.CollectionAnyMatch anyMatch, JsonNode context, Map<String, String> pathParams) {
+        JsonNode node = extractJsonNode(context, anyMatch.collectionPath());
+        if (node == null || !node.isArray() || node.isEmpty()) {
             return false;
         }
-
-        throw new UnsupportedOperationException(
-                "Unknown expression type: " + expression.getClass().getName());
+        ArrayNode arrayNode = (ArrayNode) node;
+        for (Iterator<JsonNode> it = arrayNode.elements(); it.hasNext(); ) {
+            if (evaluate(anyMatch.predicate(), it.next(), pathParams)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static JsonNode extractJsonNode(JsonNode context, String path) {
@@ -104,26 +115,27 @@ public final class AstEvaluator {
     }
 
     private static boolean compare(AstExpression.Operator operator, Object left, Object right) {
-        if (operator == AstExpression.Operator.EQUALS) {
-            return Objects.equals(normalize(left), normalize(right));
-        }
-        if (operator == AstExpression.Operator.NOT_EQUALS) {
-            return !Objects.equals(normalize(left), normalize(right));
-        }
+        return switch (operator) {
+            case EQUALS -> Objects.equals(normalize(left), normalize(right));
+            case NOT_EQUALS -> !Objects.equals(normalize(left), normalize(right));
+            case GREATER_THAN, GREATER_THAN_OR_EQUAL, LESS_THAN, LESS_THAN_OR_EQUAL -> compareNumbers(
+                    operator, left, right);
+        };
+    }
 
-        if (left instanceof Number numLeft && right instanceof Number numRight) {
-            double dLeft = numLeft.doubleValue();
-            double dRight = numRight.doubleValue();
-            return switch (operator) {
-                case GREATER_THAN -> dLeft > dRight;
-                case GREATER_THAN_OR_EQUAL -> dLeft >= dRight;
-                case LESS_THAN -> dLeft < dRight;
-                case LESS_THAN_OR_EQUAL -> dLeft <= dRight;
-                default -> false;
-            };
+    private static boolean compareNumbers(AstExpression.Operator operator, Object left, Object right) {
+        if (!(left instanceof Number numLeft) || !(right instanceof Number numRight)) {
+            return false;
         }
-
-        return false;
+        double dLeft = numLeft.doubleValue();
+        double dRight = numRight.doubleValue();
+        return switch (operator) {
+            case GREATER_THAN -> dLeft > dRight;
+            case GREATER_THAN_OR_EQUAL -> dLeft >= dRight;
+            case LESS_THAN -> dLeft < dRight;
+            case LESS_THAN_OR_EQUAL -> dLeft <= dRight;
+            case EQUALS, NOT_EQUALS -> false;
+        };
     }
 
     private static Object normalize(Object val) {

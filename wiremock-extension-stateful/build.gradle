@@ -13,7 +13,7 @@ pitest {
         'com.github.mattiasgreen.wiremock.stateful.engine.*'
     ]
     targetTests = ['com.github.mattiasgreen.wiremock.stateful.*']
-    mutationThreshold = 55
+    mutationThreshold = 85
     threads = 4
     outputFormats = ['XML', 'HTML']
     timestampedReports = false
