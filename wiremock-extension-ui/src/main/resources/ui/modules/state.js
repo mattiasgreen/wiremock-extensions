@@ -8,7 +8,8 @@ import {
   resolveTargetFromParams,
   resolveStrategyFromParams,
   computeWireMockUri,
-  createInitialAppState
+  createInitialAppState,
+  getTargetConfig
 } from './core/app-state.js';
 
 export { parseTargetUrl };
@@ -27,7 +28,6 @@ export function setTargetUrlInLocation(newTarget, strategy = 'proxy') {
   if (typeof window === 'undefined') return;
   const clean = (newTarget || '').trim().replace(/\/+$/, '');
   state.apiBaseUrl = clean;
-  state.targetConfig = parseTargetUrl(clean);
   state.connectionStrategy = strategy === 'direct' ? 'direct' : 'proxy';
 
   const url = new URL(window.location.href);
@@ -65,7 +65,7 @@ export function getWireMockUri() {
   const origin = hasLocation ? (window.location.origin || '') : '';
   const pathname = hasLocation ? (window.location.pathname || '') : '';
   return computeWireMockUri(
-    state ? state.targetConfig : null,
+    getTargetConfig(state),
     origin,
     pathname,
     state ? state.apiBaseUrl : ''

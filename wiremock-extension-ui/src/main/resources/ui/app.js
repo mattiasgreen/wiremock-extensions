@@ -8,6 +8,18 @@
 
 import { state, setTargetUrlInLocation, getWireMockUri } from './modules/state.js';
 import {
+  notAsked,
+  targetHostModal,
+  closedModal,
+  getTargetConfig,
+  getAllStubs as selectAllStubs,
+  findStubById,
+  findStaticStubById,
+  getSelectedStub,
+  getContextStub,
+  getCapabilities
+} from './modules/core/app-state.js';
+import {
   createDiagnosticState,
   recordEvent,
   recordError,
@@ -102,8 +114,7 @@ import {
   snapshotFilteredRecordings
 } from './modules/api.js';
 import {
-  setupDynamicStubModal,
-  normalizeStatefulModelsToStubs
+  setupDynamicStubModal
 } from './modules/dynamic-stubs.js';
 import {
   initNetEmTab,
@@ -116,7 +127,7 @@ import {
 } from './modules/capabilities.js';
 
 export function getAllStubs() {
-  return [...state.currentStubs, ...state.disabledStubs, ...normalizeStatefulModelsToStubs(state.statefulModels || [])];
+  return selectAllStubs(state);
 }
 
 // Exported public API for test suite and external scripts
@@ -180,7 +191,7 @@ registerRouteHandlers({
     renderStubList();
     const stubId = params.get('stubId');
     if (stubId) {
-      const match = getAllStubs().find(s => s.id === stubId);
+      const match = findStubById(state, stubId);
       if (match) selectStub(match, false);
     }
   },
@@ -291,22 +302,21 @@ if (elements.btnCreateStub) {
 // Stubs Detail Actions
 if (elements.btnTestStub) {
   elements.btnTestStub.addEventListener('click', () => {
-    if (!state.selectedStubId) return;
-    const stub = getAllStubs().find(s => s.id === state.selectedStubId);
+    const stub = getSelectedStub(state);
     if (stub) sendStubToTester(stub);
   });
 }
 if (elements.btnEditStub) {
   elements.btnEditStub.addEventListener('click', () => {
     if (!state.selectedStubId) return;
-    const stub = [...state.currentStubs, ...state.disabledStubs].find(s => s.id === state.selectedStubId);
+    const stub = findStaticStubById(state, state.selectedStubId);
     if (stub) openStubEditor(stub, false);
   });
 }
 if (elements.btnCloneStub) {
   elements.btnCloneStub.addEventListener('click', () => {
     if (!state.selectedStubId) return;
-    const stub = [...state.currentStubs, ...state.disabledStubs].find(s => s.id === state.selectedStubId);
+    const stub = findStaticStubById(state, state.selectedStubId);
     if (stub) openStubEditor(stub, true);
   });
 }
@@ -324,11 +334,9 @@ if (elements.btnDeleteStub) {
 }
 if (elements.btnViewStubInJournal) {
   elements.btnViewStubInJournal.addEventListener('click', () => {
-    if (!state.selectedStubId) return;
-    const stub = getAllStubs().find(s => s.id === state.selectedStubId);
+    const stub = getSelectedStub(state);
     if (!stub) return;
     const path = getStubUrl(stub.request);
-    state.journalCurrentPage = 1;
     activateTab('tab-journal', false);
     if (elements.journalSearch) {
       elements.journalSearch.value = path;
@@ -345,7 +353,6 @@ if (elements.btnViewStubInJournal) {
 }
 if (elements.btnJournalClearStubFilter) {
   elements.btnJournalClearStubFilter.addEventListener('click', () => {
-    state.journalCurrentPage = 1;
     if (elements.journalSearch) {
       elements.journalSearch.value = '';
     }
@@ -358,14 +365,15 @@ if (elements.btnJournalClearStubFilter) {
 }
 if (elements.btnTesterResetStub) {
   elements.btnTesterResetStub.addEventListener('click', () => {
-    if (state.contextStub) {
-      sendStubToTester(state.contextStub);
+    const contextStub = getContextStub(state);
+    if (contextStub) {
+      sendStubToTester(contextStub);
     }
   });
 }
 if (elements.btnTesterClearContext) {
   elements.btnTesterClearContext.addEventListener('click', () => {
-    state.contextStub = null;
+    state.contextStubId = null;
     state.selectedStubId = null;
     document.querySelectorAll('.stub-card').forEach(el => el.classList.remove('selected'));
     if (elements.testerContextBanner) {
@@ -391,8 +399,7 @@ if (elements.btnCopyJson) {
 }
 if (elements.btnCopyCurl) {
   elements.btnCopyCurl.addEventListener('click', () => {
-    if (!state.selectedStubId) return;
-    const stub = getAllStubs().find(s => s.id === state.selectedStubId);
+    const stub = getSelectedStub(state);
     if (!stub) return;
     const cmd = generateCreateStubCurl(stub);
     if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -404,8 +411,7 @@ if (elements.btnCopyCurl) {
 }
 if (elements.btnCopyJava) {
   elements.btnCopyJava.addEventListener('click', () => {
-    if (!state.selectedStubId) return;
-    const stub = getAllStubs().find(s => s.id === state.selectedStubId);
+    const stub = getSelectedStub(state);
     if (!stub) return;
     const snippet = generateJavaStubFor(stub);
     if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -664,7 +670,7 @@ if (elements.btnJournalSnapshotFiltered) {
 
     try {
       const requestIds = proxiedReqs.map(r => r.id);
-      if (state.capabilities.lifecycle) {
+      if (getCapabilities(state).lifecycle) {
         await snapshotFilteredRecordings(requestIds, targetProject, false);
       } else {
         // Vanilla WireMock fallback: create active mappings
@@ -728,7 +734,6 @@ if (elements.btnResetJournal) {
     if (await confirmAction('Are you sure you want to clear the request journal?', { title: 'Clear Journal', confirmLabel: 'Clear' })) {
       doFetch('/__admin/requests', { method: 'DELETE' })
         .then(() => {
-          state.journalCurrentPage = 1;
           loadJournal();
         })
         .catch(err => console.warn('Could not reset journal', err));
@@ -896,20 +901,21 @@ export function updateTargetHostDisplay() {
     brandEl.title = `WMC - ${wiremockUri}`;
   }
 
+  const targetConfig = getTargetConfig(state);
   if (elements.targetHostLabel) {
-    if (state.targetConfig) {
+    if (targetConfig) {
       const modeStr = state.connectionStrategy === 'direct' ? 'direct' : 'proxied';
-      elements.targetHostLabel.textContent = `Target: ${state.targetConfig.fullUrl} (${modeStr})`;
+      elements.targetHostLabel.textContent = `Target: ${targetConfig.fullUrl} (${modeStr})`;
     } else {
       elements.targetHostLabel.textContent = 'Target: (same-origin)';
     }
   }
   if (elements.targetHostDot) {
-    elements.targetHostDot.className = state.targetConfig
+    elements.targetHostDot.className = targetConfig
       ? 'target-host-dot remote'
       : 'target-host-dot';
   }
-  const upstreamUrl = state.targetConfig ? state.targetConfig.fullUrl : '';
+  const upstreamUrl = targetConfig ? targetConfig.fullUrl : '';
   if (elements.linkSwaggerUi) {
     elements.linkSwaggerUi.href = upstreamUrl
       ? `${upstreamUrl}/__admin/swagger-ui/`
@@ -925,9 +931,11 @@ export function updateTargetHostDisplay() {
 function setupTargetHostControls() {
   if (elements.btnTargetHost && elements.targetHostModal) {
     elements.btnTargetHost.addEventListener('click', () => {
+      state.modal = targetHostModal();
       elements.targetHostModal.classList.remove('hidden');
+      const targetConfig = getTargetConfig(state);
       if (elements.inputTargetHost) {
-        elements.inputTargetHost.value = (state.targetConfig && state.targetConfig.fullUrl) || state.apiBaseUrl || '';
+        elements.inputTargetHost.value = (targetConfig && targetConfig.fullUrl) || state.apiBaseUrl || '';
         elements.inputTargetHost.focus();
       }
       if (state.connectionStrategy === 'direct') {
@@ -943,6 +951,7 @@ function setupTargetHostControls() {
   }
 
   const closeTargetModal = () => {
+    state.modal = closedModal();
     if (elements.targetHostModal) {
       elements.targetHostModal.classList.add('hidden');
     }
@@ -963,7 +972,7 @@ function setupTargetHostControls() {
   }
 
   const applyTargetHost = (newTarget, strategy) => {
-    state.capabilitiesDetected = false;
+    state.capabilitiesResource = notAsked();
     setTargetUrlInLocation(newTarget, strategy);
     updateTargetHostDisplay();
     renderTargetCapabilities();

@@ -3,6 +3,14 @@
  * Probes available extension admin endpoints and adapts UI controls accordingly.
  */
 import { state } from './state.js';
+import {
+  DEFAULT_CAPABILITIES,
+  loading,
+  success,
+  failure,
+  getCapabilities,
+  areCapabilitiesDetected
+} from './core/app-state.js';
 import { elements } from './dom.js';
 import { activateTab, setRoute } from './router.js';
 
@@ -50,7 +58,9 @@ export const CAPABILITY_METADATA = [
  * @returns {Promise<Object>} The resolved capability flags.
  */
 export function detectCapabilities(fetchFn) {
-  if (elements.targetCapabilitiesStatus && !state.capabilitiesDetected) {
+  const wasDetected = areCapabilitiesDetected(state);
+  state.capabilitiesResource = loading();
+  if (elements.targetCapabilitiesStatus && !wasDetected) {
     elements.targetCapabilitiesStatus.textContent = 'Probing...';
     elements.targetCapabilitiesStatus.style.color = 'var(--text-muted)';
   }
@@ -69,20 +79,21 @@ export function detectCapabilities(fetchFn) {
 
   return Promise.all(probePromises)
     .then(results => {
+      const detected = Object.assign({}, DEFAULT_CAPABILITIES);
       results.forEach(r => {
-        state.capabilities[r.key] = r.active;
+        detected[r.key] = r.active;
       });
-      state.capabilitiesDetected = true;
+      state.capabilitiesResource = success(detected);
       applyCapabilityVisibility();
       renderTargetCapabilities();
-      return state.capabilities;
+      return getCapabilities(state);
     })
     .catch(err => {
       console.warn('Capability probing encountered error, falling back to basic defaults', err);
-      state.capabilitiesDetected = true;
+      state.capabilitiesResource = failure(err && err.message ? err.message : 'Capability probe failed');
       applyCapabilityVisibility();
       renderTargetCapabilities();
-      return state.capabilities;
+      return getCapabilities(state);
     });
 }
 
@@ -114,7 +125,7 @@ export function applyControlState(element, isAvailable, missingTooltip) {
  * Toggles UI visual degradation state and informative tooltips depending on detected capabilities.
  */
 export function applyCapabilityVisibility() {
-  const caps = state.capabilities;
+  const caps = getCapabilities(state);
 
   // 1. TCP NetEm Tab & Container Banner
   if (elements.navTabNetem) {
@@ -164,8 +175,8 @@ export function applyCapabilityVisibility() {
       caps.stateful,
       'Dynamic stateful simulation requires wiremock-extension-stateful'
     );
-    if (!caps.stateful && state.activeFilter === 'dynamic') {
-      state.activeFilter = 'all';
+    if (!caps.stateful && state.statusFilter === 'dynamic') {
+      state.statusFilter = 'all';
       if (elements.btnFilterAll) {
         document.querySelectorAll('.filter-pill').forEach(p => p.classList.remove('active'));
         elements.btnFilterAll.classList.add('active');
@@ -180,8 +191,8 @@ export function applyCapabilityVisibility() {
       caps.lifecycle,
       'Disabled stub store requires wiremock-extension-ui lifecycle endpoint (/__admin/stubs/disabled)'
     );
-    if (!caps.lifecycle && state.activeFilter === 'disabled') {
-      state.activeFilter = 'all';
+    if (!caps.lifecycle && state.statusFilter === 'disabled') {
+      state.statusFilter = 'all';
       if (elements.btnFilterAll) {
         document.querySelectorAll('.filter-pill').forEach(p => p.classList.remove('active'));
         elements.btnFilterAll.classList.add('active');
@@ -224,8 +235,8 @@ export function applyCapabilityVisibility() {
 export function renderTargetCapabilities() {
   if (!elements.targetCapabilitiesList) return;
 
-  const caps = state.capabilities;
-  const isDetected = state.capabilitiesDetected;
+  const caps = getCapabilities(state);
+  const isDetected = areCapabilitiesDetected(state);
 
   if (elements.targetCapabilitiesStatus) {
     if (!isDetected) {

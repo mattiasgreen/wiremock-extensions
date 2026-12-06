@@ -3,6 +3,7 @@
  * Endpoints: POST /__admin/stubs/bulk
  */
 import { state } from './state.js';
+import { getStaticStubs, isStubDisabled } from './core/app-state.js';
 import { elements } from './dom.js';
 import { showToast, confirmAction } from './feedback.js';
 import { bulkStubs, loadData } from './api.js';
@@ -42,10 +43,10 @@ export function updateBulkToolbar() {
 
 export function getCurrentlyVisibleStubs() {
   const filter = (elements.searchBox && elements.searchBox.value || '').toLowerCase().trim();
-  const allStubs = [...state.currentStubs, ...state.disabledStubs];
+  const allStubs = getStaticStubs(state);
 
   return allStubs.filter(s => {
-    const isDisabled = state.disabledStubs.some(d => d.id === s.id);
+    const isDisabled = isStubDisabled(state, s.id);
     if (state.statusFilter === 'active' && isDisabled) return false;
     if (state.statusFilter === 'disabled' && !isDisabled) return false;
 

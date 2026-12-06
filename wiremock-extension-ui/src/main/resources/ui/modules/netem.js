@@ -4,6 +4,7 @@
  */
 
 import { state } from './state.js';
+import { netemToxicModal, closedModal } from './core/app-state.js';
 import { NetEmProxy, NetEmJournalEntry } from './core/types.js';
 import { doFetch } from './api.js';
 import { showToast, confirmAction } from './feedback.js';
@@ -62,18 +63,21 @@ export function initNetEmTab() {
 
   if (addToxicBtn && addToxicModal) {
     addToxicBtn.addEventListener('click', () => {
+      state.modal = netemToxicModal();
       addToxicModal.classList.remove('hidden');
     });
   }
 
   if (closeToxicModalBtn && addToxicModal) {
     closeToxicModalBtn.addEventListener('click', () => {
+      state.modal = closedModal();
       addToxicModal.classList.add('hidden');
     });
   }
 
   if (cancelToxicModalBtn && addToxicModal) {
     cancelToxicModalBtn.addEventListener('click', () => {
+      state.modal = closedModal();
       addToxicModal.classList.add('hidden');
     });
   }
@@ -501,6 +505,7 @@ async function submitNewToxic() {
       body: JSON.stringify(payload)
     });
     if (res.ok) {
+      state.modal = closedModal();
       document.getElementById('netem-add-toxic-modal')?.classList.add('hidden');
       await loadNetEmStatus();
     } else {

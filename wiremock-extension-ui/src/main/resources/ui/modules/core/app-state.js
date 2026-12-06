@@ -1,8 +1,10 @@
 /**
- * Pure Functional Core: RemoteData ADT, WireMock target URL/strategy parsing,
- * initial application state factory, and derived UI selectors.
+ * Pure Functional Core: RemoteData ADT, ModalState tagged union, WireMock target URL/strategy
+ * parsing, essential application state factory, and derived UI selectors.
  * Zero DOM, zero browser globals (window/document/fetch/localStorage/Date.now).
  */
+
+import { normalizeStatefulModelsToStubs } from './stub-helpers.js';
 
 /**
  * @typedef {{
@@ -36,24 +38,51 @@ export let CapabilitiesState;
 
 /**
  * @typedef {{
+ *   active: !Array<!Object<string, *>>,
+ *   disabled: !Array<!Object<string, *>>,
+ *   statefulModels: !Array<!Object<string, *>>
+ * }}
+ */
+export let StubsPayload;
+
+/**
+ * @typedef {{
+ *   requests: !Array<!Object<string, *>>,
+ *   meta: ?Object<string, *>,
+ *   serverFiltered: boolean
+ * }}
+ */
+export let JournalPayload;
+
+/**
+ * @typedef {{
+ *   kind: string,
+ *   editingStubId: (?string|undefined),
+ *   draftStub: (?Object<string, *>|undefined),
+ *   isClone: (boolean|undefined),
+ *   activeTab: (string|undefined)
+ * }}
+ */
+export let ModalState;
+
+/**
+ * @typedef {{
  *   apiBaseUrl: string,
- *   targetConfig: ?TargetConfig,
  *   connectionStrategy: string,
- *   currentStubs: !Array<!Object<string, *>>,
- *   disabledStubs: !Array<!Object<string, *>>,
+ *   stubsResource: !RemoteData,
  *   selectedStubId: ?string,
+ *   contextStubId: ?string,
  *   selectedProject: ?string,
  *   statusFilter: string,
  *   selectedStubIds: !Set<string>,
- *   statefulModels: !Array<!Object<string, *>>,
- *   currentRequests: !Array<!Object<string, *>>,
+ *   journalResource: !RemoteData,
  *   journalVerdictFilter: string,
  *   journalTimeRange: string,
  *   journalSince: ?string,
  *   journalUntil: ?string,
  *   expandedRequestId: ?string,
  *   journalLimit: number,
- *   allScenarios: !Array<!Object<string, *>>,
+ *   scenariosResource: !RemoteData,
  *   testerHistory: !Array<!Object<string, *>>,
  *   testerHistoryCollapsed: boolean,
  *   testerViewMode: string,
@@ -61,11 +90,20 @@ export let CapabilitiesState;
  *   activeInspectorTab: string,
  *   activeTab: string,
  *   isSyncingRoute: boolean,
- *   capabilities: !CapabilitiesState,
- *   capabilitiesDetected: boolean
+ *   capabilitiesResource: !RemoteData,
+ *   modal: !ModalState
  * }}
  */
 export let AppState;
+
+/** @type {!CapabilitiesState} */
+export const DEFAULT_CAPABILITIES = Object.freeze({
+  core: true,
+  lifecycle: true,
+  stateful: true,
+  netem: true,
+  metrics: true
+});
 
 /**
  * Constructs a RemoteData value in the 'not_asked' state.
@@ -144,6 +182,96 @@ export function isFailure(rd) {
  */
 export function isSuccess(rd) {
   return Boolean(rd && rd.kind === 'success');
+}
+
+/**
+ * Constructs the closed modal state.
+ *
+ * @return {!ModalState}
+ */
+export function closedModal() {
+  return { kind: 'closed' };
+}
+
+/**
+ * Constructs the stub editor modal state.
+ *
+ * @param {?string=} editingStubId
+ * @param {boolean=} isClone
+ * @param {?Object<string, *>=} draftStub
+ * @return {!ModalState}
+ */
+export function stubEditorModal(editingStubId = null, isClone = false, draftStub = null) {
+  return {
+    kind: 'stub-editor',
+    editingStubId: editingStubId || null,
+    isClone: Boolean(isClone),
+    draftStub: draftStub || null
+  };
+}
+
+/**
+ * Constructs the unified import / OpenAPI modal state.
+ *
+ * @param {string=} activeTab
+ * @return {!ModalState}
+ */
+export function importModal(activeTab = 'openapi') {
+  return {
+    kind: 'import',
+    activeTab: activeTab === 'bundle' ? 'bundle' : 'openapi'
+  };
+}
+
+/**
+ * Constructs the dynamic stateful model modal state.
+ *
+ * @return {!ModalState}
+ */
+export function dynamicStubModal() {
+  return { kind: 'dynamic-stub' };
+}
+
+/**
+ * Constructs the target host configuration modal state.
+ *
+ * @return {!ModalState}
+ */
+export function targetHostModal() {
+  return { kind: 'target-host' };
+}
+
+/**
+ * Constructs the TCP NetEm add-toxic modal state.
+ *
+ * @return {!ModalState}
+ */
+export function netemToxicModal() {
+  return { kind: 'netem-toxic' };
+}
+
+/**
+ * Purely updates one or more slices of the stubs RemoteData payload, preserving existing slices.
+ *
+ * @param {?RemoteData} stubsResource
+ * @param {{
+ *   active: (!Array<!Object<string, *>>|undefined),
+ *   disabled: (!Array<!Object<string, *>>|undefined),
+ *   statefulModels: (!Array<!Object<string, *>>|undefined)
+ * }} patch
+ * @return {!RemoteData}
+ */
+export function withStubsSlice(stubsResource, patch) {
+  const prev = /** @type {?StubsPayload} */ (isSuccess(stubsResource) ? stubsResource.data : null);
+  /** @type {!StubsPayload} */
+  const next = {
+    active: patch.active !== undefined ? patch.active : (prev && Array.isArray(prev.active) ? prev.active : []),
+    disabled: patch.disabled !== undefined ? patch.disabled : (prev && Array.isArray(prev.disabled) ? prev.disabled : []),
+    statefulModels: patch.statefulModels !== undefined
+      ? patch.statefulModels
+      : (prev && Array.isArray(prev.statefulModels) ? prev.statefulModels : [])
+  };
+  return success(next);
 }
 
 /**
@@ -249,7 +377,7 @@ export function computeWireMockUri(targetConfig = null, origin = '', pathname = 
 }
 
 /**
- * Creates a fresh initial application state object.
+ * Creates a fresh initial application state object containing only essential state.
  *
  * @param {string=} apiBaseUrl
  * @param {string=} connectionStrategy
@@ -260,23 +388,21 @@ export function createInitialAppState(apiBaseUrl = '', connectionStrategy = 'pro
   const strategy = connectionStrategy === 'direct' ? 'direct' : 'proxy';
   return {
     apiBaseUrl: cleanTarget,
-    targetConfig: parseTargetUrl(cleanTarget),
     connectionStrategy: strategy,
-    currentStubs: [],
-    disabledStubs: [],
+    stubsResource: notAsked(),
     selectedStubId: null,
+    contextStubId: null,
     selectedProject: null,
     statusFilter: 'all',
     selectedStubIds: new Set(),
-    statefulModels: [],
-    currentRequests: [],
+    journalResource: notAsked(),
     journalVerdictFilter: 'all',
     journalTimeRange: 'all',
     journalSince: null,
     journalUntil: null,
     expandedRequestId: null,
     journalLimit: 100,
-    allScenarios: [],
+    scenariosResource: notAsked(),
     testerHistory: [],
     testerHistoryCollapsed: false,
     testerViewMode: 'highlighted',
@@ -284,15 +410,20 @@ export function createInitialAppState(apiBaseUrl = '', connectionStrategy = 'pro
     activeInspectorTab: 'response',
     activeTab: 'tab-stub-detail',
     isSyncingRoute: false,
-    capabilities: {
-      core: true,
-      lifecycle: true,
-      stateful: true,
-      netem: true,
-      metrics: true
-    },
-    capabilitiesDetected: false
+    capabilitiesResource: notAsked(),
+    modal: closedModal()
   };
+}
+
+/**
+ * Derives the parsed TargetConfig from essential apiBaseUrl state.
+ *
+ * @param {?AppState=} appState
+ * @return {?TargetConfig}
+ */
+export function getTargetConfig(appState) {
+  if (!appState || !appState.apiBaseUrl) return null;
+  return parseTargetUrl(appState.apiBaseUrl);
 }
 
 /**
@@ -302,7 +433,147 @@ export function createInitialAppState(apiBaseUrl = '', connectionStrategy = 'pro
  * @return {boolean}
  */
 export function isRemoteTarget(appState) {
-  return Boolean(appState && appState.targetConfig && appState.targetConfig.fullUrl);
+  const cfg = getTargetConfig(appState);
+  return Boolean(cfg && cfg.fullUrl);
+}
+
+/**
+ * Returns the active WireMock stub mappings from stubsResource (empty array if not loaded).
+ *
+ * @param {?AppState=} appState
+ * @return {!Array<!Object<string, *>>}
+ */
+export function getActiveStubs(appState) {
+  if (!appState || !isSuccess(appState.stubsResource)) return [];
+  const data = /** @type {?StubsPayload} */ (appState.stubsResource.data);
+  return data && Array.isArray(data.active) ? data.active : [];
+}
+
+/**
+ * Returns the disabled WireMock stub mappings from stubsResource (empty array if not loaded).
+ *
+ * @param {?AppState=} appState
+ * @return {!Array<!Object<string, *>>}
+ */
+export function getDisabledStubs(appState) {
+  if (!appState || !isSuccess(appState.stubsResource)) return [];
+  const data = /** @type {?StubsPayload} */ (appState.stubsResource.data);
+  return data && Array.isArray(data.disabled) ? data.disabled : [];
+}
+
+/**
+ * Returns the stateful simulation models from stubsResource (empty array if not loaded).
+ *
+ * @param {?AppState=} appState
+ * @return {!Array<!Object<string, *>>}
+ */
+export function getStatefulModels(appState) {
+  if (!appState || !isSuccess(appState.stubsResource)) return [];
+  const data = /** @type {?StubsPayload} */ (appState.stubsResource.data);
+  return data && Array.isArray(data.statefulModels) ? data.statefulModels : [];
+}
+
+/**
+ * Returns combined active and disabled static stubs.
+ *
+ * @param {?AppState=} appState
+ * @return {!Array<!Object<string, *>>}
+ */
+export function getStaticStubs(appState) {
+  return [...getActiveStubs(appState), ...getDisabledStubs(appState)];
+}
+
+/**
+ * Returns all stubs: active, disabled, and normalized dynamic stateful rules.
+ *
+ * @param {?AppState=} appState
+ * @return {!Array<!Object<string, *>>}
+ */
+export function getAllStubs(appState) {
+  return [
+    ...getActiveStubs(appState),
+    ...getDisabledStubs(appState),
+    ...normalizeStatefulModelsToStubs(getStatefulModels(appState))
+  ];
+}
+
+/**
+ * Returns true if the given stub ID belongs to the disabled stub list.
+ *
+ * @param {?AppState=} appState
+ * @param {?string=} stubId
+ * @return {boolean}
+ */
+export function isStubDisabled(appState, stubId) {
+  if (!stubId) return false;
+  return getDisabledStubs(appState).some(d => d.id === stubId);
+}
+
+/**
+ * Finds a stub by ID across active, disabled, and dynamic stubs.
+ *
+ * @param {?AppState=} appState
+ * @param {?string=} stubId
+ * @return {?Object<string, *>}
+ */
+export function findStubById(appState, stubId) {
+  if (!stubId) return null;
+  return getAllStubs(appState).find(s => s.id === stubId) || null;
+}
+
+/**
+ * Finds a static (active or disabled) stub by ID.
+ *
+ * @param {?AppState=} appState
+ * @param {?string=} stubId
+ * @return {?Object<string, *>}
+ */
+export function findStaticStubById(appState, stubId) {
+  if (!stubId) return null;
+  return getStaticStubs(appState).find(s => s.id === stubId) || null;
+}
+
+/**
+ * Derives the currently selected stub object from essential selectedStubId.
+ *
+ * @param {?AppState=} appState
+ * @return {?Object<string, *>}
+ */
+export function getSelectedStub(appState) {
+  if (!appState || !appState.selectedStubId) return null;
+  return findStubById(appState, appState.selectedStubId);
+}
+
+/**
+ * Derives the HTTP tester context stub object from essential contextStubId.
+ *
+ * @param {?AppState=} appState
+ * @return {?Object<string, *>}
+ */
+export function getContextStub(appState) {
+  if (!appState || !appState.contextStubId) return null;
+  return findStubById(appState, appState.contextStubId);
+}
+
+/**
+ * Returns the number of dynamic stateful rules across all loaded stateful models.
+ *
+ * @param {?AppState=} appState
+ * @return {number}
+ */
+export function getDynamicRuleCount(appState) {
+  return getStatefulModels(appState).reduce((acc, m) => acc + ((m.rules && m.rules.length) || 0), 0);
+}
+
+/**
+ * Returns the combined count of active, disabled, and dynamic stateful stubs in state.
+ *
+ * @param {?AppState=} appState
+ * @return {number}
+ */
+export function getTotalStubCount(appState) {
+  if (!appState) return 0;
+  return getActiveStubs(appState).length + getDisabledStubs(appState).length + getDynamicRuleCount(appState);
 }
 
 /**
@@ -316,14 +587,95 @@ export function hasActiveStubSelection(appState) {
 }
 
 /**
- * Returns the combined count of active and disabled stubs in state.
+ * Returns the loaded journal requests from journalResource (empty array if not loaded).
  *
  * @param {?AppState=} appState
- * @return {number}
+ * @return {!Array<!Object<string, *>>}
  */
-export function getTotalStubCount(appState) {
-  if (!appState) return 0;
-  const activeCount = Array.isArray(appState.currentStubs) ? appState.currentStubs.length : 0;
-  const disabledCount = Array.isArray(appState.disabledStubs) ? appState.disabledStubs.length : 0;
-  return activeCount + disabledCount;
+export function getJournalRequests(appState) {
+  if (!appState || !isSuccess(appState.journalResource)) return [];
+  const data = /** @type {?JournalPayload} */ (appState.journalResource.data);
+  return data && Array.isArray(data.requests) ? data.requests : [];
+}
+
+/**
+ * Returns the optional server journal metadata from journalResource.
+ *
+ * @param {?AppState=} appState
+ * @return {?Object<string, *>}
+ */
+export function getJournalMeta(appState) {
+  if (!appState || !isSuccess(appState.journalResource)) return null;
+  const data = /** @type {?JournalPayload} */ (appState.journalResource.data);
+  return (data && data.meta) || null;
+}
+
+/**
+ * Returns the loaded scenarios array from scenariosResource (empty array if not loaded).
+ *
+ * @param {?AppState=} appState
+ * @return {!Array<!Object<string, *>>}
+ */
+export function getScenarios(appState) {
+  if (!appState || !isSuccess(appState.scenariosResource)) return [];
+  return Array.isArray(appState.scenariosResource.data) ? appState.scenariosResource.data : [];
+}
+
+/**
+ * Returns the resolved WireMock capabilities, falling back to DEFAULT_CAPABILITIES before detection.
+ *
+ * @param {?AppState=} appState
+ * @return {!CapabilitiesState}
+ */
+export function getCapabilities(appState) {
+  if (appState && isSuccess(appState.capabilitiesResource) && appState.capabilitiesResource.data) {
+    return /** @type {!CapabilitiesState} */ (appState.capabilitiesResource.data);
+  }
+  return DEFAULT_CAPABILITIES;
+}
+
+/**
+ * Returns true once capability probing has settled (success or failure).
+ *
+ * @param {?AppState=} appState
+ * @return {boolean}
+ */
+export function areCapabilitiesDetected(appState) {
+  if (!appState) return false;
+  return isSuccess(appState.capabilitiesResource) || isFailure(appState.capabilitiesResource);
+}
+
+/**
+ * Returns true if the active modal matches the specified kind.
+ *
+ * @param {?AppState} appState
+ * @param {string} kind
+ * @return {boolean}
+ */
+export function isModalOpen(appState, kind) {
+  return Boolean(appState && appState.modal && appState.modal.kind === kind);
+}
+
+/**
+ * Derives the stub currently being edited/cloned in the stub-editor modal.
+ *
+ * @param {?AppState=} appState
+ * @return {?Object<string, *>}
+ */
+export function getEditingStub(appState) {
+  if (!appState || !appState.modal || appState.modal.kind !== 'stub-editor') return null;
+  if (appState.modal.editingStubId) {
+    return findStaticStubById(appState, appState.modal.editingStubId);
+  }
+  return appState.modal.draftStub || null;
+}
+
+/**
+ * Returns true when the stub-editor modal is open in clone mode.
+ *
+ * @param {?AppState=} appState
+ * @return {boolean}
+ */
+export function isStubEditorClone(appState) {
+  return Boolean(appState && appState.modal && appState.modal.kind === 'stub-editor' && appState.modal.isClone);
 }

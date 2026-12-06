@@ -3,6 +3,20 @@
  * Endpoints: /__admin/mappings, /__admin/requests, /__admin/scenarios, /__admin/stubs/*
  */
 import { state } from './state.js';
+import {
+  loading,
+  success,
+  failure,
+  isFailure,
+  withStubsSlice,
+  getTargetConfig,
+  getActiveStubs,
+  getDisabledStubs,
+  getStaticStubs,
+  getDynamicRuleCount,
+  getTotalStubCount,
+  getCapabilities
+} from './core/app-state.js';
 import { elements } from './dom.js';
 import { detectCapabilities } from './capabilities.js';
 
@@ -54,8 +68,9 @@ export function apiUrl(endpoint) {
     return endpoint;
   }
   const clean = endpoint.startsWith('/') ? endpoint : `/${endpoint}`;
-  if (state.connectionStrategy === 'direct' && state.targetConfig) {
-    return `${state.targetConfig.fullUrl}${clean}`;
+  const targetConfig = getTargetConfig(state);
+  if (state.connectionStrategy === 'direct' && targetConfig) {
+    return `${targetConfig.fullUrl}${clean}`;
   }
   return clean;
 }
@@ -63,11 +78,12 @@ export function apiUrl(endpoint) {
 export function doFetch(url, options = {}) {
   const targetUrl = apiUrl(url);
   const headers = Object.assign({}, options.headers || {});
-  if (state.connectionStrategy === 'proxy' && state.targetConfig) {
-    headers['X-Forwarded-Host'] = state.targetConfig.host;
-    headers['X-Forwarded-Proto'] = state.targetConfig.proto;
-    if (state.targetConfig.prefix) {
-      headers['X-Forwarded-Prefix'] = state.targetConfig.prefix;
+  const targetConfig = getTargetConfig(state);
+  if (state.connectionStrategy === 'proxy' && targetConfig) {
+    headers['X-Forwarded-Host'] = targetConfig.host;
+    headers['X-Forwarded-Proto'] = targetConfig.proto;
+    if (targetConfig.prefix) {
+      headers['X-Forwarded-Prefix'] = targetConfig.prefix;
     }
   }
   const fetchOptions = Object.assign({}, options, { headers });
@@ -160,11 +176,13 @@ export function apiDelete(endpoint) {
 }
 
 export function loadMappings() {
+  state.stubsResource = loading();
   return apiGet('/__admin/mappings')
     .then(data => {
-      state.currentStubs = data.mappings || [];
+      state.stubsResource = withStubsSlice(state.stubsResource, { active: data.mappings || [] });
     })
     .catch(err => {
+      state.stubsResource = failure(err && err.message ? err.message : 'Failed to load stubs');
       if (elements.stubList) {
         elements.stubList.innerHTML = `<div class="empty-state text-error">Failed to load stubs: ${err.message}</div>`;
       }
@@ -174,11 +192,15 @@ export function loadMappings() {
 export function loadDisabledStubs() {
   return apiGet('/__admin/stubs/disabled')
     .then(data => {
-      state.disabledStubs = data.mappings || [];
+      if (!isFailure(state.stubsResource)) {
+        state.stubsResource = withStubsSlice(state.stubsResource, { disabled: data.mappings || [] });
+      }
     })
-    .catch(err => {
+    .catch(() => {
       // In case endpoint is not available or empty
-      state.disabledStubs = [];
+      if (!isFailure(state.stubsResource)) {
+        state.stubsResource = withStubsSlice(state.stubsResource, { disabled: [] });
+      }
     });
 }
 
@@ -228,21 +250,22 @@ export function loadJournal() {
   if (state.journalUntil) params.set('until', state.journalUntil);
 
   const serverEndpoint = `/__admin/ui/api/requests?${params.toString()}`;
+  state.journalResource = loading();
 
   return apiGet(serverEndpoint)
     .then(data => {
-      state.currentRequests = data.requests || [];
-      state.journalMeta = data.meta || null;
-      state.journalServerFiltered = true;
+      const requests = data.requests || [];
+      const meta = data.meta || null;
+      state.journalResource = success({ requests, meta, serverFiltered: true });
       if (elements.statRequests) {
-        elements.statRequests.textContent = (data.meta && data.meta.total !== undefined)
-          ? data.meta.total
-          : state.currentRequests.length;
+        elements.statRequests.textContent = (meta && meta.total !== undefined)
+          ? meta.total
+          : requests.length;
       }
       if (elements.journalCount) {
-        elements.journalCount.textContent = (data.meta && data.meta.filtered !== undefined)
-          ? data.meta.filtered
-          : state.currentRequests.length;
+        elements.journalCount.textContent = (meta && meta.filtered !== undefined)
+          ? meta.filtered
+          : requests.length;
       }
       if (apiCallbacks.renderJournal) apiCallbacks.renderJournal();
     })
@@ -252,20 +275,21 @@ export function loadJournal() {
         ? `/__admin/requests?limit=${limit}&unmatched=true`
         : `/__admin/requests?limit=${limit}`;
       return apiGet(fallbackEndpoint).then(data => {
-        state.currentRequests = data.requests || [];
-        state.journalMeta = null;
-        state.journalServerFiltered = false;
-        if (elements.statRequests) elements.statRequests.textContent = state.currentRequests.length;
-        if (elements.journalCount) elements.journalCount.textContent = state.currentRequests.length;
+        const requests = data.requests || [];
+        state.journalResource = success({ requests, meta: null, serverFiltered: false });
+        if (elements.statRequests) elements.statRequests.textContent = requests.length;
+        if (elements.journalCount) elements.journalCount.textContent = requests.length;
         if (apiCallbacks.renderJournal) apiCallbacks.renderJournal();
       });
     })
     .catch(err => {
+      state.journalResource = failure(err && err.message ? err.message : 'Could not load journal');
       console.warn('Could not load journal', err);
     });
 }
 
 export function loadScenarios() {
+  state.scenariosResource = loading();
   return apiGet('/__admin/scenarios')
     .then(data => {
       const apiScenarios = data.scenarios || [];
@@ -280,7 +304,7 @@ export function loadScenarios() {
         });
       });
 
-      const allStubs = [...state.currentStubs, ...state.disabledStubs];
+      const allStubs = getStaticStubs(state);
       allStubs.forEach(stub => {
         if (stub.scenarioName) {
           if (!scenarioMap.has(stub.scenarioName)) {
@@ -302,11 +326,12 @@ export function loadScenarios() {
         possibleStates: Array.from(sc.possibleStates)
       }));
 
-      state.allScenarios = allScenarios;
+      state.scenariosResource = success(allScenarios);
       if (elements.statScenarios) elements.statScenarios.textContent = allScenarios.length;
       if (apiCallbacks.renderScenarios) apiCallbacks.renderScenarios(allScenarios);
     })
     .catch(err => {
+      state.scenariosResource = failure(err && err.message ? err.message : 'Could not load scenarios');
       console.warn('Could not load scenarios', err);
     });
 }
@@ -314,10 +339,16 @@ export function loadScenarios() {
 export function loadStatefulModels() {
   return apiGet('/__admin/stateful/models')
     .then(data => {
-      state.statefulModels = Array.isArray(data) ? data : [];
+      if (!isFailure(state.stubsResource)) {
+        state.stubsResource = withStubsSlice(state.stubsResource, {
+          statefulModels: Array.isArray(data) ? data : []
+        });
+      }
     })
     .catch(() => {
-      state.statefulModels = [];
+      if (!isFailure(state.stubsResource)) {
+        state.stubsResource = withStubsSlice(state.stubsResource, { statefulModels: [] });
+      }
     });
 }
 
@@ -336,13 +367,9 @@ export function loadData() {
       const promises = [loadMappings(), loadJournal()];
       if (caps.lifecycle) {
         promises.push(loadDisabledStubs());
-      } else {
-        state.disabledStubs = [];
       }
       if (caps.stateful) {
         promises.push(loadStatefulModels());
-      } else {
-        state.statefulModels = [];
       }
       return Promise.all(promises);
     })
@@ -351,20 +378,23 @@ export function loadData() {
       if (apiCallbacks.renderProjectSelector) apiCallbacks.renderProjectSelector();
       if (apiCallbacks.updateFilterCounts) apiCallbacks.updateFilterCounts();
       if (apiCallbacks.updateBulkToolbar) apiCallbacks.updateBulkToolbar();
-      const dynamicCount = (state.statefulModels || []).reduce((acc, m) => acc + ((m.rules && m.rules.length) || 0), 0);
-      const totalStubs = state.currentStubs.length + state.disabledStubs.length + dynamicCount;
+      const activeCount = getActiveStubs(state).length;
+      const disabledCount = getDisabledStubs(state).length;
+      const dynamicCount = getDynamicRuleCount(state);
+      const totalStubs = getTotalStubCount(state);
+      const caps = getCapabilities(state);
       if (elements.statStubs) elements.statStubs.textContent = totalStubs;
       if (elements.stubsCountLabel) {
-        if (!state.capabilities.lifecycle && !state.capabilities.stateful) {
-          elements.stubsCountLabel.textContent = `${state.currentStubs.length} active`;
-        } else if (!state.capabilities.lifecycle) {
+        if (!caps.lifecycle && !caps.stateful) {
+          elements.stubsCountLabel.textContent = `${activeCount} active`;
+        } else if (!caps.lifecycle) {
           elements.stubsCountLabel.textContent = dynamicCount > 0
-            ? `${state.currentStubs.length} active · ${dynamicCount} dynamic`
-            : `${state.currentStubs.length} active`;
+            ? `${activeCount} active · ${dynamicCount} dynamic`
+            : `${activeCount} active`;
         } else {
           elements.stubsCountLabel.textContent = dynamicCount > 0
-            ? `${state.currentStubs.length} active · ${state.disabledStubs.length} disabled · ${dynamicCount} dynamic`
-            : `${state.currentStubs.length} active · ${state.disabledStubs.length} disabled`;
+            ? `${activeCount} active · ${disabledCount} disabled · ${dynamicCount} dynamic`
+            : `${activeCount} active · ${disabledCount} disabled`;
         }
       }
       return loadScenarios();

@@ -3,14 +3,20 @@
  * Handles search filtering, detail card rendering, and transfer to HTTP tester.
  */
 import { state } from './state.js';
+import {
+  getTargetConfig,
+  getAllStubs,
+  isStubDisabled,
+  getSelectedStub,
+  getCapabilities
+} from './core/app-state.js';
 import { elements, escapeHtml } from './dom.js';
 import { highlightJson } from './highlighter.js';
 import { setRoute, toBase64, activateTab } from './router.js';
 import { matchesStub } from './filter.js';
 import {
   getStubUrl,
-  getStubProject,
-  normalizeStatefulModelsToStubs
+  getStubProject
 } from './core/stub-helpers.js';
 
 export { getStubUrl };
@@ -30,7 +36,8 @@ export function registerStubCallbacks(handlers) {
 }
 
 export function generateCurl(method, path, headers = {}, body = '') {
-  const origin = (state.targetConfig && state.targetConfig.fullUrl) ||
+  const targetConfig = getTargetConfig(state);
+  const origin = (targetConfig && targetConfig.fullUrl) ||
     state.apiBaseUrl ||
     (typeof window !== 'undefined' ? window.location.origin : '') ||
     'http://localhost:8080';
@@ -49,7 +56,8 @@ export function generateCurl(method, path, headers = {}, body = '') {
 
 export function generateCreateStubCurl(stub) {
   if (!stub) return '';
-  const origin = (state.targetConfig && state.targetConfig.fullUrl) ||
+  const targetConfig = getTargetConfig(state);
+  const origin = (targetConfig && targetConfig.fullUrl) ||
     state.apiBaseUrl ||
     (typeof window !== 'undefined' ? window.location.origin : '') ||
     'http://localhost:8080';
@@ -141,12 +149,11 @@ export function generateJavaStubFor(stub) {
 
 export function renderStubList() {
   const filter = (elements.searchBox && elements.searchBox.value || '').trim();
-  const dynamicStubs = normalizeStatefulModelsToStubs(state.statefulModels || []);
-  const allStubs = [...state.currentStubs, ...state.disabledStubs, ...dynamicStubs];
+  const allStubs = getAllStubs(state);
 
   const filtered = allStubs.filter(s => {
     const isDynamic = !!s.isDynamic;
-    const isDisabled = state.disabledStubs.some(d => d.id === s.id);
+    const isDisabled = isStubDisabled(state, s.id);
 
     if (state.statusFilter === 'active' && (isDisabled || isDynamic)) return false;
     if (state.statusFilter === 'disabled' && (!isDisabled || isDynamic)) return false;
@@ -211,7 +218,7 @@ export function renderStubList() {
   elements.stubList.innerHTML = '';
   filtered.forEach(stub => {
     const isDynamic = !!stub.isDynamic;
-    const isDisabled = state.disabledStubs.some(d => d.id === stub.id);
+    const isDisabled = isStubDisabled(state, stub.id);
     const isSelected = stub.id === state.selectedStubId;
     const isChecked = state.selectedStubIds.has(stub.id);
 
@@ -280,7 +287,7 @@ export function renderStubList() {
   elements.stubList.setAttribute('data-state', 'ready');
 
   if (state.selectedStubId) {
-    const selected = allStubs.find(s => s.id === state.selectedStubId);
+    const selected = getSelectedStub(state);
     if (selected) {
       selectStub(selected, false);
     } else {
@@ -309,7 +316,8 @@ export function selectStub(stub, updateRoute = true) {
   }
 
   const isDynamic = !!stub.isDynamic;
-  const isDisabled = state.disabledStubs.some(d => d.id === stub.id);
+  const isDisabled = isStubDisabled(state, stub.id);
+  const caps = getCapabilities(state);
   elements.stubDetailEmpty.classList.add('hidden');
   elements.stubDetailView.classList.remove('hidden');
 
@@ -353,7 +361,7 @@ export function selectStub(stub, updateRoute = true) {
     if (isDynamic) {
       detailState.textContent = 'STATEFUL SIMULATION';
       detailState.className = 'card-value text-dynamic';
-    } else if (!state.capabilities.lifecycle) {
+    } else if (!caps.lifecycle) {
       detailState.textContent = 'ACTIVE';
       detailState.className = 'card-value text-success';
     } else {
@@ -367,7 +375,7 @@ export function selectStub(stub, updateRoute = true) {
   if (btnToggle) {
     if (isDynamic) {
       btnToggle.classList.add('hidden');
-    } else if (!state.capabilities.lifecycle) {
+    } else if (!caps.lifecycle) {
       btnToggle.classList.remove('hidden');
       btnToggle.setAttribute('disabled', 'true');
       btnToggle.classList.add('cap-disabled');
@@ -524,7 +532,7 @@ export function sendStubToTester(stub, switchTab = true) {
   if (elements.testerHeaders) elements.testerHeaders.value = headerLines.join('\n');
   if (elements.testerBody) elements.testerBody.value = body;
 
-  state.contextStub = stub;
+  state.contextStubId = stub.id;
   if (elements.testerContextBanner) {
     elements.testerContextBanner.classList.remove('hidden');
     if (elements.testerContextTitle) {

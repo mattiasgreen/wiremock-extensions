@@ -3,6 +3,8 @@
  * Pure Vanilla JS, zero NPM dependencies.
  */
 
+import { state } from './state.js';
+import { importModal, closedModal } from './core/app-state.js';
 import { elements } from './dom.js';
 import { OpenApiImportResponse } from './core/types.js';
 import { doFetch, loadData, inspectOpenApi } from './api.js';
@@ -11,6 +13,7 @@ export function setupOpenApiModal() {
   if (!elements.btnOpenOpenApiModal || !elements.openapiModal) return;
 
   function openModal() {
+    state.modal = importModal('openapi');
     elements.openapiModal.classList.remove('hidden');
     clearFeedback();
     if (elements.openapiSpecContent) {
@@ -19,6 +22,7 @@ export function setupOpenApiModal() {
   }
 
   function closeModal() {
+    state.modal = closedModal();
     elements.openapiModal.classList.add('hidden');
     clearFeedback();
   }

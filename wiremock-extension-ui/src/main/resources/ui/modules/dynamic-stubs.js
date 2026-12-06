@@ -4,6 +4,7 @@
  * and handles stateful inspection.
  */
 import { state } from './state.js';
+import { dynamicStubModal, closedModal } from './core/app-state.js';
 import { elements, escapeHtml } from './dom.js';
 import { showToast } from './feedback.js';
 import { createStatefulModel, loadData } from './api.js';
@@ -212,16 +213,23 @@ export function setupDynamicStubModal() {
   if (btnOpen) {
     btnOpen.addEventListener('click', () => {
       applyTemplate(selectTemplate ? selectTemplate.value : 'case-management');
+      state.modal = dynamicStubModal();
       modal.classList.remove('hidden');
     });
   }
 
   if (btnClose) {
-    btnClose.addEventListener('click', () => modal.classList.add('hidden'));
+    btnClose.addEventListener('click', () => {
+      state.modal = closedModal();
+      modal.classList.add('hidden');
+    });
   }
 
   if (btnCancel) {
-    btnCancel.addEventListener('click', () => modal.classList.add('hidden'));
+    btnCancel.addEventListener('click', () => {
+      state.modal = closedModal();
+      modal.classList.add('hidden');
+    });
   }
 
   if (selectTemplate) {
@@ -250,6 +258,7 @@ export function setupDynamicStubModal() {
 
       createStatefulModel(modelData)
         .then(() => {
+          state.modal = closedModal();
           modal.classList.add('hidden');
           return loadData();
         })

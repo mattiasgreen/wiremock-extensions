@@ -3,6 +3,11 @@
  * Contract: Bound to #journal-table, #journal-search, #journal-auto-refresh.
  */
 import { state } from './state.js';
+import {
+  getJournalRequests,
+  findStaticStubById,
+  getCapabilities
+} from './core/app-state.js';
 import { ServeEvent } from './core/types.js';
 import { elements, escapeHtml } from './dom.js';
 import { showToast } from './feedback.js';
@@ -217,7 +222,7 @@ function buildRowHtml(req) {
                   <span>${isCasual ? `Casual Response: ${escapeHtml(String(displayStatus))} (${escapeHtml(stubName)})` : `Response: Status ${status} (${escapeHtml(stubName)})`}</span>
                   <div style="display: flex; gap: 6px; flex-wrap: wrap;">
                     ${verdict.key !== 'unmatched' && !isStateful ? `
-                      <button class="btn btn-small btn-freeze-req ${!state.capabilities.lifecycle ? 'cap-disabled' : ''}" data-id="${req.id}" ${!state.capabilities.lifecycle ? 'disabled title="Freezing into offline stubs requires wiremock-extension-ui lifecycle endpoint"' : `title="${verdict.key === 'proxied' ? 'Snapshot this live proxied response into a disabled static stub for offline simulation' : 'Save a disabled snapshot copy of this response'}"`}>📸 Freeze Stub</button>
+                      <button class="btn btn-small btn-freeze-req ${!getCapabilities(state).lifecycle ? 'cap-disabled' : ''}" data-id="${req.id}" ${!getCapabilities(state).lifecycle ? 'disabled title="Freezing into offline stubs requires wiremock-extension-ui lifecycle endpoint"' : `title="${verdict.key === 'proxied' ? 'Snapshot this live proxied response into a disabled static stub for offline simulation' : 'Save a disabled snapshot copy of this response'}"`}>📸 Freeze Stub</button>
                     ` : ''}
                     ${verdict.key !== 'unmatched' ? `
                       <button class="btn btn-small btn-journal-copy-java" data-id="${req.id}" data-testid="btn-journal-copy-java" title="Copy WireMock Java stubFor() snippet for this request/response pair">☕ Copy Java</button>
@@ -244,16 +249,17 @@ function buildRowHtml(req) {
 
 function updateCountDisplay() {
   if (!elements.journalFilteredCount) return;
+  const allRequestsCount = getJournalRequests(state).length;
   const total = lastFilteredRequests.length;
   const shown = Math.min(visibleCount, total);
-  if (total === state.currentRequests.length) {
+  if (total === allRequestsCount) {
     elements.journalFilteredCount.textContent = total > shown
       ? `Showing ${shown} of ${total}`
       : `Showing ${total} of ${total}`;
   } else {
     elements.journalFilteredCount.textContent = total > shown
-      ? `Showing ${shown} of ${total} matching (${state.currentRequests.length} total)`
-      : `Showing ${total} of ${total} matching (${state.currentRequests.length} total)`;
+      ? `Showing ${shown} of ${total} matching (${allRequestsCount} total)`
+      : `Showing ${total} of ${total} matching (${allRequestsCount} total)`;
   }
 }
 
@@ -312,7 +318,7 @@ function setupEventDelegation() {
     if (toTesterBtn) {
       e.stopPropagation();
       const targetId = toTesterBtn.getAttribute('data-id') || (toTesterBtn.dataset && toTesterBtn.dataset.id);
-      const req = state.currentRequests.find(r => r.id === targetId);
+      const req = getJournalRequests(state).find(r => r.id === targetId);
       if (req && req.request) {
         if (elements.testerMethod) elements.testerMethod.value = req.request.method || 'GET';
         if (elements.testerUrl) elements.testerUrl.value = req.request.url || '/';
@@ -337,7 +343,7 @@ function setupEventDelegation() {
     if (copyCurlBtn) {
       e.stopPropagation();
       const targetId = copyCurlBtn.getAttribute('data-id') || (copyCurlBtn.dataset && copyCurlBtn.dataset.id);
-      const req = state.currentRequests.find(r => r.id === targetId);
+      const req = getJournalRequests(state).find(r => r.id === targetId);
       if (req && req.request) {
         const cmd = generateCurl(req.request.method || 'GET', req.request.url || '/', req.request.headers || {}, req.request.body || '');
         if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -353,7 +359,7 @@ function setupEventDelegation() {
     if (copyJavaBtn) {
       e.stopPropagation();
       const targetId = copyJavaBtn.getAttribute('data-id') || (copyJavaBtn.dataset && copyJavaBtn.dataset.id);
-      const req = state.currentRequests.find(r => r.id === targetId);
+      const req = getJournalRequests(state).find(r => r.id === targetId);
       if (req && req.request) {
         const status = (req.response && req.response.status) || (req.responseDefinition && req.responseDefinition.status) || 200;
         const resBody = (req.response && req.response.body) || (req.responseDefinition && req.responseDefinition.body) || '';
@@ -385,7 +391,7 @@ function setupEventDelegation() {
       e.stopPropagation();
       const stubId = inspectStubBtn.getAttribute('data-stub-id');
       if (stubId) {
-        const found = [...state.currentStubs, ...state.disabledStubs].find(s => s.id === stubId);
+        const found = findStaticStubById(state, stubId);
         activateTab('tab-stubs', false);
         if (found) {
           selectStub(found, true);
@@ -398,7 +404,7 @@ function setupEventDelegation() {
     if (createStubBtn) {
       e.stopPropagation();
       const targetId = createStubBtn.getAttribute('data-id') || (createStubBtn.dataset && createStubBtn.dataset.id);
-      const req = state.currentRequests.find(r => r.id === targetId);
+      const req = getJournalRequests(state).find(r => r.id === targetId);
       if (req && req.request) {
         openStubEditorFromRequest(req.request);
       }
@@ -409,7 +415,7 @@ function setupEventDelegation() {
     if (copyReqBtn) {
       e.stopPropagation();
       const targetId = copyReqBtn.getAttribute('data-id') || (copyReqBtn.dataset && copyReqBtn.dataset.id);
-      const req = state.currentRequests.find(r => r.id === targetId);
+      const req = getJournalRequests(state).find(r => r.id === targetId);
       if (req) {
         if (navigator.clipboard && navigator.clipboard.writeText) {
           navigator.clipboard.writeText(JSON.stringify(req.request, null, 2)).catch(() => {});
@@ -424,7 +430,7 @@ function setupEventDelegation() {
     if (copyRespBtn) {
       e.stopPropagation();
       const targetId = copyRespBtn.getAttribute('data-id') || (copyRespBtn.dataset && copyRespBtn.dataset.id);
-      const req = state.currentRequests.find(r => r.id === targetId);
+      const req = getJournalRequests(state).find(r => r.id === targetId);
       if (req) {
         if (navigator.clipboard && navigator.clipboard.writeText) {
           navigator.clipboard.writeText(JSON.stringify(req.response || req.responseDefinition, null, 2)).catch(() => {});
@@ -439,7 +445,7 @@ function setupEventDelegation() {
     if (freezeBtn) {
       e.stopPropagation();
       const targetId = freezeBtn.getAttribute('data-id') || (freezeBtn.dataset && freezeBtn.dataset.id);
-      const req = state.currentRequests.find(r => r.id === targetId);
+      const req = getJournalRequests(state).find(r => r.id === targetId);
       if (!req) return;
 
       const project = (req.stubMapping && req.stubMapping.metadata && req.stubMapping.metadata.project) || 'Recorded Traffic';
@@ -505,7 +511,7 @@ export function renderJournal(resetLimit = true) {
   const sinceMs = state.journalSince ? new Date(state.journalSince).getTime() : null;
   const untilMs = state.journalUntil ? new Date(state.journalUntil).getTime() : null;
 
-  lastFilteredRequests = state.currentRequests.filter(r => {
+  lastFilteredRequests = getJournalRequests(state).filter(r => {
     const verdict = getRequestVerdict(r);
     if (unmatchedOnly && verdict.key !== 'unmatched') return false;
     if (verdictFilter !== 'all' && verdict.key !== verdictFilter) return false;

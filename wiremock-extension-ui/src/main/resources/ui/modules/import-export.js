@@ -3,6 +3,11 @@
  * Endpoint: POST /__admin/mappings/import
  */
 import { state } from './state.js';
+import {
+  getStaticStubs,
+  importModal,
+  closedModal
+} from './core/app-state.js';
 import { elements } from './dom.js';
 import { showToast } from './feedback.js';
 import { importMappings, loadData } from './api.js';
@@ -12,7 +17,7 @@ export function exportStubs(scope = 'all') {
   let list = [];
   let filename = 'wiremock-stubs.json';
 
-  const allStubs = [...state.currentStubs, ...state.disabledStubs];
+  const allStubs = getStaticStubs(state);
 
   if (scope === 'selected') {
     list = allStubs.filter(s => state.selectedStubIds.has(s.id));
@@ -149,6 +154,7 @@ export function handleBundleImport() {
 export function openImportModal(initialTab = 'openapi') {
   const modal = document.getElementById('openapi-modal');
   if (modal) {
+    state.modal = importModal(initialTab);
     modal.classList.remove('hidden');
     switchImportTab(initialTab);
   }
@@ -157,6 +163,7 @@ export function openImportModal(initialTab = 'openapi') {
 export function closeImportModal() {
   const modal = document.getElementById('openapi-modal');
   if (modal) modal.classList.add('hidden');
+  state.modal = closedModal();
   const bundleContent = document.getElementById('bundle-content');
   if (bundleContent) bundleContent.value = '';
   const bundleFeedback = document.getElementById('bundle-import-feedback');
@@ -167,6 +174,9 @@ export function closeImportModal() {
 }
 
 export function switchImportTab(tabName) {
+  if (state.modal && state.modal.kind === 'import') {
+    state.modal = importModal(tabName);
+  }
   const tabOpenApi = document.getElementById('import-tab-openapi');
   const tabBundle = document.getElementById('import-tab-bundle');
   const viewOpenApi = document.getElementById('import-view-openapi');

@@ -459,6 +459,8 @@ public class UiModuleUnitTest {
                     resolveStrategyFromParams,
                     computeWireMockUri,
                     createInitialAppState,
+                    withStubsSlice,
+                    getTargetConfig,
                     isRemoteTarget,
                     hasActiveStubSelection,
                     getTotalStubCount
@@ -483,8 +485,10 @@ public class UiModuleUnitTest {
 
                 const localState = createInitialAppState('', 'proxy');
                 const remoteState = createInitialAppState('https://remote.example:8443/', 'direct');
-                remoteState.currentStubs = [{ id: 'a' }, { id: 'b' }];
-                remoteState.disabledStubs = [{ id: 'c' }];
+                remoteState.stubsResource = withStubsSlice(remoteState.stubsResource, {
+                    active: [{ id: 'a' }, { id: 'b' }],
+                    disabled: [{ id: 'c' }]
+                });
                 remoteState.selectedStubIds.add('a');
 
                 return {
@@ -506,6 +510,7 @@ public class UiModuleUnitTest {
                     uriFallback,
                     localIsRemote: isRemoteTarget(localState),
                     remoteIsRemote: isRemoteTarget(remoteState),
+                    remoteDerivedHost: getTargetConfig(remoteState).host,
                     remoteStrategy: remoteState.connectionStrategy,
                     remoteApiBaseUrl: remoteState.apiBaseUrl,
                     localHasSelection: hasActiveStubSelection(localState),
@@ -537,11 +542,234 @@ public class UiModuleUnitTest {
         assertThat(result.get("uriFallback")).isEqualTo("http://localhost:8080");
         assertThat(result.get("localIsRemote")).isEqualTo(false);
         assertThat(result.get("remoteIsRemote")).isEqualTo(true);
+        assertThat(result.get("remoteDerivedHost")).isEqualTo("remote.example:8443");
         assertThat(result.get("remoteStrategy")).isEqualTo("direct");
         assertThat(result.get("remoteApiBaseUrl")).isEqualTo("https://remote.example:8443");
         assertThat(result.get("localHasSelection")).isEqualTo(false);
         assertThat(result.get("remoteHasSelection")).isEqualTo(true);
         assertThat(result.get("localTotalStubs")).isEqualTo(0);
         assertThat(result.get("remoteTotalStubs")).isEqualTo(3);
+    }
+
+    @Test
+    @DisplayName("app-state.js: State-space invariants, RemoteData resources, ModalState ADT, and derived selectors")
+    void testStateSpaceReductionAndSelectors() {
+        String script =
+                """
+            async () => {
+                const {
+                    createInitialAppState,
+                    notAsked,
+                    loading,
+                    failure,
+                    success,
+                    isNotAsked,
+                    isLoading,
+                    isSuccess,
+                    withStubsSlice,
+                    getActiveStubs,
+                    getDisabledStubs,
+                    getStatefulModels,
+                    getStaticStubs,
+                    getAllStubs,
+                    isStubDisabled,
+                    findStubById,
+                    findStaticStubById,
+                    getSelectedStub,
+                    getContextStub,
+                    getDynamicRuleCount,
+                    getTotalStubCount,
+                    getJournalRequests,
+                    getJournalMeta,
+                    getScenarios,
+                    getCapabilities,
+                    areCapabilitiesDetected,
+                    closedModal,
+                    stubEditorModal,
+                    importModal,
+                    dynamicStubModal,
+                    targetHostModal,
+                    netemToxicModal,
+                    isModalOpen,
+                    getEditingStub,
+                    isStubEditorClone
+                } = await import('./modules/core/app-state.js');
+
+                const st = createInitialAppState('', 'proxy');
+
+                // Verify eliminated redundant/derived fields do not exist on initial state
+                const forbiddenFields = [
+                    'targetConfig',
+                    'currentStubs',
+                    'disabledStubs',
+                    'statefulModels',
+                    'currentRequests',
+                    'journalMeta',
+                    'journalServerFiltered',
+                    'allScenarios',
+                    'capabilities',
+                    'capabilitiesDetected',
+                    'contextStub',
+                    'journalCurrentPage'
+                ];
+                const presentForbidden = forbiddenFields.filter(f => Object.prototype.hasOwnProperty.call(st, f));
+
+                // Verify all 4 async resources start as notAsked
+                const initialResourcesNotAsked =
+                    isNotAsked(st.stubsResource)
+                    && isNotAsked(st.journalResource)
+                    && isNotAsked(st.scenariosResource)
+                    && isNotAsked(st.capabilitiesResource);
+
+                // Transition stubsResource incrementally with withStubsSlice
+                st.stubsResource = loading();
+                const stubsWasLoading = isLoading(st.stubsResource);
+                st.stubsResource = withStubsSlice(st.stubsResource, {
+                    active: [{ id: 's-1', name: 'Active One', request: { method: 'GET', url: '/a' } }]
+                });
+                st.stubsResource = withStubsSlice(st.stubsResource, {
+                    disabled: [{ id: 's-2', name: 'Disabled One', request: { method: 'POST', url: '/b' } }]
+                });
+                st.stubsResource = withStubsSlice(st.stubsResource, {
+                    statefulModels: [{ entity: 'cases', rules: [{ route: { method: 'GET', pathPattern: '/cases/{id}' } }] }]
+                });
+
+                st.selectedStubId = 's-2';
+                st.contextStubId = 's-1';
+
+                // Journal & scenarios RemoteData transitions
+                st.journalResource = success({
+                    requests: [{ id: 'req-1' }, { id: 'req-2' }],
+                    meta: { total: 42, filtered: 2 },
+                    serverFiltered: true
+                });
+                st.scenariosResource = success([{ name: 'OrderFlow', state: 'Started' }]);
+
+                // Capabilities RemoteData lifecycle
+                const defaultCapsLifecycle = getCapabilities(st).lifecycle;
+                const detectedBefore = areCapabilitiesDetected(st);
+                st.capabilitiesResource = loading();
+                const detectedWhileLoading = areCapabilitiesDetected(st);
+                st.capabilitiesResource = success({
+                    core: true,
+                    lifecycle: false,
+                    stateful: false,
+                    netem: false,
+                    metrics: false
+                });
+                const detectedAfterSuccess = areCapabilitiesDetected(st);
+                const degradedCapsLifecycle = getCapabilities(st).lifecycle;
+                st.capabilitiesResource = failure('timeout');
+                const detectedAfterFailure = areCapabilitiesDetected(st);
+                const fallbackCapsOnFailure = getCapabilities(st).lifecycle;
+                st.capabilitiesResource = notAsked();
+                const detectedAfterReset = areCapabilitiesDetected(st);
+
+                // ModalState tagged union transitions
+                const initiallyClosed = isModalOpen(st, 'closed');
+                st.modal = stubEditorModal('s-2', true, null);
+                const editorOpen = isModalOpen(st, 'stub-editor');
+                const editingStubId = getEditingStub(st) ? getEditingStub(st).id : null;
+                const cloneFlag = isStubEditorClone(st);
+
+                const draft = { name: 'Draft from req', request: { method: 'POST', url: '/unmatched' } };
+                st.modal = stubEditorModal(null, false, draft);
+                const draftName = getEditingStub(st) ? getEditingStub(st).name : null;
+
+                st.modal = importModal('bundle');
+                const importOpen = isModalOpen(st, 'import') && st.modal.activeTab === 'bundle';
+                st.modal = dynamicStubModal();
+                const dynamicOpen = isModalOpen(st, 'dynamic-stub');
+                st.modal = targetHostModal();
+                const targetOpen = isModalOpen(st, 'target-host');
+                st.modal = netemToxicModal();
+                const netemOpen = isModalOpen(st, 'netem-toxic');
+                st.modal = closedModal();
+                const closedAgain = isModalOpen(st, 'closed') && getEditingStub(st) === null;
+
+                return {
+                    presentForbiddenCount: presentForbidden.length,
+                    initialResourcesNotAsked,
+                    stubsWasLoading,
+                    stubsIsSuccess: isSuccess(st.stubsResource),
+                    activeLen: getActiveStubs(st).length,
+                    disabledLen: getDisabledStubs(st).length,
+                    modelsLen: getStatefulModels(st).length,
+                    staticLen: getStaticStubs(st).length,
+                    allLen: getAllStubs(st).length,
+                    dynamicRuleCount: getDynamicRuleCount(st),
+                    totalStubCount: getTotalStubCount(st),
+                    s2Disabled: isStubDisabled(st, 's-2'),
+                    s1Disabled: isStubDisabled(st, 's-1'),
+                    selectedName: getSelectedStub(st) ? getSelectedStub(st).name : null,
+                    contextName: getContextStub(st) ? getContextStub(st).name : null,
+                    foundDynamic: findStubById(st, 'dynamic-cases-0') !== null,
+                    staticExcludesDynamic: findStaticStubById(st, 'dynamic-cases-0') === null,
+                    journalLen: getJournalRequests(st).length,
+                    journalMetaTotal: getJournalMeta(st) ? getJournalMeta(st).total : -1,
+                    scenariosLen: getScenarios(st).length,
+                    defaultCapsLifecycle,
+                    detectedBefore,
+                    detectedWhileLoading,
+                    detectedAfterSuccess,
+                    degradedCapsLifecycle,
+                    detectedAfterFailure,
+                    fallbackCapsOnFailure,
+                    detectedAfterReset,
+                    initiallyClosed,
+                    editorOpen,
+                    editingStubId,
+                    cloneFlag,
+                    draftName,
+                    importOpen,
+                    dynamicOpen,
+                    targetOpen,
+                    netemOpen,
+                    closedAgain
+                };
+            }
+        """;
+
+        @SuppressWarnings("unchecked")
+        java.util.Map<String, Object> result = (java.util.Map<String, Object>) evalJs(script);
+
+        assertThat(result.get("presentForbiddenCount")).isEqualTo(0);
+        assertThat(result.get("initialResourcesNotAsked")).isEqualTo(true);
+        assertThat(result.get("stubsWasLoading")).isEqualTo(true);
+        assertThat(result.get("stubsIsSuccess")).isEqualTo(true);
+        assertThat(result.get("activeLen")).isEqualTo(1);
+        assertThat(result.get("disabledLen")).isEqualTo(1);
+        assertThat(result.get("modelsLen")).isEqualTo(1);
+        assertThat(result.get("staticLen")).isEqualTo(2);
+        assertThat(result.get("allLen")).isEqualTo(3);
+        assertThat(result.get("dynamicRuleCount")).isEqualTo(1);
+        assertThat(result.get("totalStubCount")).isEqualTo(3);
+        assertThat(result.get("s2Disabled")).isEqualTo(true);
+        assertThat(result.get("s1Disabled")).isEqualTo(false);
+        assertThat(result.get("selectedName")).isEqualTo("Disabled One");
+        assertThat(result.get("contextName")).isEqualTo("Active One");
+        assertThat(result.get("foundDynamic")).isEqualTo(true);
+        assertThat(result.get("staticExcludesDynamic")).isEqualTo(true);
+        assertThat(result.get("journalLen")).isEqualTo(2);
+        assertThat(result.get("journalMetaTotal")).isEqualTo(42);
+        assertThat(result.get("scenariosLen")).isEqualTo(1);
+        assertThat(result.get("defaultCapsLifecycle")).isEqualTo(true);
+        assertThat(result.get("detectedBefore")).isEqualTo(false);
+        assertThat(result.get("detectedWhileLoading")).isEqualTo(false);
+        assertThat(result.get("detectedAfterSuccess")).isEqualTo(true);
+        assertThat(result.get("degradedCapsLifecycle")).isEqualTo(false);
+        assertThat(result.get("detectedAfterFailure")).isEqualTo(true);
+        assertThat(result.get("fallbackCapsOnFailure")).isEqualTo(true);
+        assertThat(result.get("detectedAfterReset")).isEqualTo(false);
+        assertThat(result.get("initiallyClosed")).isEqualTo(true);
+        assertThat(result.get("editorOpen")).isEqualTo(true);
+        assertThat(result.get("editingStubId")).isEqualTo("s-2");
+        assertThat(result.get("cloneFlag")).isEqualTo(true);
+        assertThat(result.get("draftName")).isEqualTo("Draft from req");
+        assertThat(result.get("importOpen")).isEqualTo(true);
+        assertThat(result.get("dynamicOpen")).isEqualTo(true);
+        assertThat(result.get("targetOpen")).isEqualTo(true);
+        assertThat(result.get("netemOpen")).isEqualTo(true);
+        assertThat(result.get("closedAgain")).isEqualTo(true);
     }
 }

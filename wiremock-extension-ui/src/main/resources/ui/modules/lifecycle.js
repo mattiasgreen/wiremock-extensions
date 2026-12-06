@@ -3,6 +3,13 @@
  * Interacts with /__admin/stubs/* and /__admin/mappings/*.
  */
 import { state } from './state.js';
+import {
+  findStaticStubById,
+  closedModal,
+  stubEditorModal,
+  getEditingStub,
+  isStubEditorClone
+} from './core/app-state.js';
 import { elements, escapeHtml } from './dom.js';
 import { showToast, confirmAction } from './feedback.js';
 import {
@@ -15,9 +22,6 @@ import {
 import { selectStub, renderStubList } from './stubs.js';
 import { renderProjectSelector } from './projects.js';
 
-let activeEditingStub = null;
-let isCloneMode = false;
-
 export function handleToggleStub(stubId) {
   if (!stubId) return;
   return toggleStubState(stubId)
@@ -25,7 +29,7 @@ export function handleToggleStub(stubId) {
     .then(() => {
       // Re-select if it was currently selected
       if (state.selectedStubId === stubId) {
-        const found = [...state.currentStubs, ...state.disabledStubs].find(s => s.id === stubId);
+        const found = findStaticStubById(state, stubId);
         if (found) selectStub(found, false);
       }
     })
@@ -36,7 +40,7 @@ export function handleToggleStub(stubId) {
 
 export async function handleDeleteStub(stubId) {
   if (!stubId) return;
-  const found = [...state.currentStubs, ...state.disabledStubs].find(s => s.id === stubId);
+  const found = findStaticStubById(state, stubId);
   const name = found ? (found.name || stubId) : stubId;
   const confirmed = await confirmAction(
     `Are you sure you want to permanently delete stub "${name}"?`,
@@ -266,8 +270,9 @@ export function openStubEditor(stub, clone = false) {
   const modal = document.getElementById('stub-editor-modal');
   if (!modal) return;
 
-  activeEditingStub = stub;
-  isCloneMode = clone;
+  const editingStubId = stub && stub.id ? String(stub.id) : null;
+  const draftStub = stub && !editingStubId ? stub : null;
+  state.modal = stubEditorModal(editingStubId, clone, draftStub);
 
   const titleEl = document.getElementById('editor-modal-title');
   if (titleEl) {
@@ -295,8 +300,8 @@ export function openStubEditor(stub, clone = false) {
   const req = stub ? stub.request : {};
   const res = stub ? stub.response : {};
   const meta = stub ? (stub.metadata || {}) : {};
-  const activeProj = (state.activeProjectFilter && state.activeProjectFilter !== '*' && state.activeProjectFilter !== '_all')
-    ? state.activeProjectFilter
+  const activeProj = (state.selectedProject && state.selectedProject !== '*' && state.selectedProject !== '_all')
+    ? state.selectedProject
     : '';
 
   if (!stub) {
@@ -379,11 +384,12 @@ export function openStubEditor(stub, clone = false) {
 export function closeStubEditor() {
   const modal = document.getElementById('stub-editor-modal');
   if (modal) modal.classList.add('hidden');
-  activeEditingStub = null;
-  isCloneMode = false;
+  state.modal = closedModal();
 }
 
 export function saveStubEditor() {
+  const activeEditingStub = getEditingStub(state);
+  const isCloneMode = isStubEditorClone(state);
   const nameInput = document.getElementById('editor-name');
   const methodSelect = document.getElementById('editor-method');
   const urlInput = document.getElementById('editor-url');
@@ -510,7 +516,7 @@ export function saveStubEditor() {
       closeStubEditor();
       return loadData().then(() => {
         if (saved && saved.id) {
-          const found = [...state.currentStubs, ...state.disabledStubs].find(s => s.id === saved.id);
+          const found = findStaticStubById(state, saved.id);
           if (found) selectStub(found, true);
         }
       });

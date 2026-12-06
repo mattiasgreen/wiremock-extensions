@@ -3,6 +3,13 @@
  * Invariant: Stubs without metadata are grouped via URL base segment heuristic or 'Ungrouped'.
  */
 import { state } from './state.js';
+import {
+  getActiveStubs,
+  getDisabledStubs,
+  getStaticStubs,
+  isStubDisabled,
+  getDynamicRuleCount
+} from './core/app-state.js';
 import { elements } from './dom.js';
 import { showToast } from './feedback.js';
 import { setProjectMode, snapshotProjectRecordings } from './api.js';
@@ -15,12 +22,12 @@ import {
 export { extractBaseSegment, getStubProject, getStubApi };
 
 export function computeProjects() {
-  const all = [...state.currentStubs, ...state.disabledStubs];
+  const all = getStaticStubs(state);
   const projectsMap = new Map();
 
   all.forEach(stub => {
     const proj = getStubProject(stub);
-    const isDisabled = state.disabledStubs.some(d => d.id === stub.id);
+    const isDisabled = isStubDisabled(state, stub.id);
     if (!projectsMap.has(proj)) {
       projectsMap.set(proj, { name: proj, total: 0, active: 0, disabled: 0 });
     }
@@ -40,7 +47,7 @@ export function renderProjectSelector() {
   const projects = computeProjects();
   const currentVal = state.selectedProject || '';
 
-  select.innerHTML = '<option value="">📁 All Projects (' + (state.currentStubs.length + state.disabledStubs.length) + ')</option>';
+  select.innerHTML = '<option value="">📁 All Projects (' + getStaticStubs(state).length + ')</option>';
   projects.forEach(p => {
     const opt = document.createElement('option');
     opt.value = p.name;
@@ -58,9 +65,9 @@ export function updateFilterCounts() {
   const countDisabled = document.getElementById('count-filter-disabled');
   const countDynamic = document.getElementById('count-filter-dynamic');
 
-  let activeList = state.currentStubs;
-  let disabledList = state.disabledStubs;
-  const dynamicRulesCount = (state.statefulModels || []).reduce((acc, m) => acc + ((m.rules && m.rules.length) || 0), 0);
+  let activeList = getActiveStubs(state);
+  let disabledList = getDisabledStubs(state);
+  const dynamicRulesCount = getDynamicRuleCount(state);
 
   if (state.selectedProject) {
     activeList = activeList.filter(s => getStubProject(s) === state.selectedProject);
@@ -79,7 +86,8 @@ export function updateProjectLifecycleBar() {
   const bar = elements.projectLifecycleBar;
   if (!bar) return;
 
-  const allStubs = [...state.currentStubs, ...state.disabledStubs];
+  const allStubs = getStaticStubs(state);
+  const activeStubs = getActiveStubs(state);
   const projStubs = state.selectedProject
     ? allStubs.filter(s => getStubProject(s) === state.selectedProject)
     : allStubs;
@@ -96,7 +104,7 @@ export function updateProjectLifecycleBar() {
     elements.projectActiveName.textContent = state.selectedProject || 'All Projects';
   }
 
-  const activeProxy = proxyStubs.some(s => state.currentStubs.some(c => c.id === s.id));
+  const activeProxy = proxyStubs.some(s => activeStubs.some(c => c.id === s.id));
 
   if (elements.projectModeBadge) {
     if (activeProxy) {
@@ -120,12 +128,13 @@ export function setupProjectLifecycleBar(loadDataFn) {
   if (elements.btnProjectModeToggle) {
     elements.btnProjectModeToggle.addEventListener('click', async () => {
       const targetProject = state.selectedProject || '_all';
-      const allStubs = [...state.currentStubs, ...state.disabledStubs];
+      const allStubs = getStaticStubs(state);
+      const activeStubs = getActiveStubs(state);
       const projStubs = state.selectedProject
         ? allStubs.filter(s => getStubProject(s) === state.selectedProject)
         : allStubs;
       const proxyStubs = projStubs.filter(s => (s.response && !!s.response.proxyBaseUrl) || (s.metadata && s.metadata.mode === 'proxy'));
-      const activeProxy = proxyStubs.some(s => state.currentStubs.some(c => c.id === s.id));
+      const activeProxy = proxyStubs.some(s => activeStubs.some(c => c.id === s.id));
       const targetMode = activeProxy ? 'stubs' : 'proxy';
 
       try {

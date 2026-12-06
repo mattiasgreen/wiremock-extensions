@@ -3,6 +3,7 @@
  * Visualizes FSM pipeline flow, nodes, in-state invariants, and transitions.
  */
 import { state } from './state.js';
+import { getActiveStubs } from './core/app-state.js';
 import { elements, escapeHtml } from './dom.js';
 import { showToast } from './feedback.js';
 import { getStubUrl } from './core/stub-helpers.js';
@@ -22,8 +23,9 @@ export function renderScenarios(scenarios) {
     return;
   }
 
+  const activeStubs = getActiveStubs(state);
   elements.scenariosContainer.innerHTML = scenarios.map(sc => {
-    const scenarioStubs = state.currentStubs.filter(s => s.scenarioName === sc.name);
+    const scenarioStubs = activeStubs.filter(s => s.scenarioName === sc.name);
 
     const stateSet = new Set(['Started', ...(sc.possibleStates || [])]);
     scenarioStubs.forEach(s => {
@@ -230,7 +232,7 @@ export function attachScenarioEventListeners() {
   document.querySelectorAll('.btn-test-fsm-stub').forEach(btn => {
     btn.addEventListener('click', () => {
       const stubId = btn.getAttribute('data-stub-id');
-      const stub = state.currentStubs.find(s => s.id === stubId);
+      const stub = getActiveStubs(state).find(s => s.id === stubId);
       if (stub) {
         sendStubToTester(stub);
       }
