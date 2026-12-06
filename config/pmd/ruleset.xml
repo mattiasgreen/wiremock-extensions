@@ -17,18 +17,18 @@
     <!--
         Outward Humble Shell Complexity Ratchet:
         All NEW and currently-compliant classes are strictly enforced at CognitiveComplexity <= 15
-        and CyclomaticComplexity <= 12. Remaining 9 legacy classes frozen until burned down via TODO.md.
+        and CyclomaticComplexity <= 12. Remaining 4 legacy classes (Casual + Examples) frozen until burned down via TODO.md.
     -->
     <rule ref="category/java/design.xml/CognitiveComplexity">
         <properties>
             <property name="reportLevel" value="15"/>
-            <property name="violationSuppressXPath" value="//ClassDeclaration[@SimpleName=('CasualServer','CasualWireMockGateway','JournalFilterService','JournalQueryMatcher','ProductPortalServer','StubLifecycleAdminEndpoint','UiAdminApiEndpoint','UpstreamBackendServer','WireMockConsoleProxy')]"/>
+            <property name="violationSuppressXPath" value="//ClassDeclaration[@SimpleName=('CasualServer','CasualWireMockGateway','ProductPortalServer','UpstreamBackendServer')]"/>
         </properties>
     </rule>
     <rule ref="category/java/design.xml/CyclomaticComplexity">
         <properties>
             <property name="methodReportLevel" value="12"/>
-            <property name="violationSuppressXPath" value="//ClassDeclaration[@SimpleName=('CasualServer','CasualWireMockGateway','JournalFilterService','JournalQueryMatcher','ProductPortalServer','StubLifecycleAdminEndpoint','UiAdminApiEndpoint','UpstreamBackendServer','WireMockConsoleProxy')]"/>
+            <property name="violationSuppressXPath" value="//ClassDeclaration[@SimpleName=('CasualServer','CasualWireMockGateway','ProductPortalServer','UpstreamBackendServer')]"/>
         </properties>
     </rule>
     <rule ref="category/java/design.xml/ExcessiveParameterList">

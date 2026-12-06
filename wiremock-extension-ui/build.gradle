@@ -104,7 +104,7 @@ pitest {
     junit5PluginVersion = '1.2.3'
     targetClasses = ['com.github.mattiasgreen.wiremock.ui.core.*']
     targetTests = ['com.github.mattiasgreen.wiremock.ui.core.*']
-    mutationThreshold = 60
+    mutationThreshold = 85
     threads = 4
     outputFormats = ['XML', 'HTML']
     timestampedReports = false
