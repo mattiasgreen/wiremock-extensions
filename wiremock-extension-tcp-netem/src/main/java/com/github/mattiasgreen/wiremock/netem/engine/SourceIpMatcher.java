@@ -1,11 +1,13 @@
-package com.github.mattiasgreen.wiremock.netem.matcher;
+package com.github.mattiasgreen.wiremock.netem.engine;
 
+import com.github.mattiasgreen.wiremock.netem.matcher.CidrMatcher;
 import java.net.InetAddress;
 import java.net.Socket;
 import java.net.UnknownHostException;
 
 /**
  * Socket-level client IP and CIDR subnet matcher for TCP connections.
+ * Thin {@code java.net} adapter delegating pure IP/CIDR matching to {@link CidrMatcher}.
  */
 public final class SourceIpMatcher {
 
@@ -31,7 +33,7 @@ public final class SourceIpMatcher {
     /**
      * Checks if the given InetAddress matches the configured client IP or CIDR block.
      *
-     * @param address the client's InetAddress
+     * @param address    the client's InetAddress
      * @param configured the target IP or CIDR
      * @return true if matches
      */
@@ -44,10 +46,12 @@ public final class SourceIpMatcher {
         }
 
         String target = configured.trim();
-        if (target.contains("/")) {
-            return matchesCidr(address, target);
+        if (CidrMatcher.matches(address.getAddress(), target)) {
+            return true;
         }
-
+        if (target.indexOf('/') >= 0 || CidrMatcher.parseIp(target).isPresent()) {
+            return false;
+        }
         if (address.getHostAddress().equalsIgnoreCase(target)) {
             return true;
         }
@@ -56,49 +60,6 @@ public final class SourceIpMatcher {
             InetAddress targetAddr = InetAddress.getByName(target);
             return address.equals(targetAddr);
         } catch (UnknownHostException ignored) {
-            return false;
-        }
-    }
-
-    private static boolean matchesCidr(InetAddress address, String cidr) {
-        String[] parts = cidr.split("/");
-        if (parts.length != 2) {
-            return false;
-        }
-        try {
-            InetAddress subnetAddr = InetAddress.getByName(parts[0].trim());
-            int prefixLen = Integer.parseInt(parts[1].trim());
-
-            byte[] addrBytes = address.getAddress();
-            byte[] subnetBytes = subnetAddr.getAddress();
-
-            if (addrBytes.length != subnetBytes.length) {
-                return false;
-            }
-
-            int maxBits = addrBytes.length * 8;
-            if (prefixLen < 0 || prefixLen > maxBits) {
-                return false;
-            }
-
-            int bytesToCheck = prefixLen / 8;
-            int bitsToCheck = prefixLen % 8;
-
-            for (int i = 0; i < bytesToCheck; i++) {
-                if (addrBytes[i] != subnetBytes[i]) {
-                    return false;
-                }
-            }
-
-            if (bitsToCheck > 0) {
-                int mask = (0xFF << (8 - bitsToCheck)) & 0xFF;
-                if ((addrBytes[bytesToCheck] & mask) != (subnetBytes[bytesToCheck] & mask)) {
-                    return false;
-                }
-            }
-
-            return true;
-        } catch (UnknownHostException | NumberFormatException ignored) {
             return false;
         }
     }

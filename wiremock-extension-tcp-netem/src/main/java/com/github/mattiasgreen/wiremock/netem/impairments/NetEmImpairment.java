@@ -1,6 +1,6 @@
 package com.github.mattiasgreen.wiremock.netem.impairments;
 
-import com.github.mattiasgreen.wiremock.netem.matcher.SourceIpMatcher;
+import com.github.mattiasgreen.wiremock.netem.engine.SourceIpMatcher;
 import com.github.mattiasgreen.wiremock.netem.model.NetEmStreamDirection;
 import com.github.mattiasgreen.wiremock.netem.model.NetEmToxicConfig;
 import java.io.IOException;
