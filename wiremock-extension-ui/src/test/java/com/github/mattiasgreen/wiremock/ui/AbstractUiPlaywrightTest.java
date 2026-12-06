@@ -96,8 +96,9 @@ public abstract class AbstractUiPlaywrightTest {
         httpErrors.clear();
         expectedErrorPatterns.clear();
 
-        context = browser.newContext(
-                new Browser.NewContextOptions().setPermissions(List.of("clipboard-read", "clipboard-write")));
+        context = browser.newContext(new Browser.NewContextOptions()
+                .setBypassCSP(true)
+                .setPermissions(List.of("clipboard-read", "clipboard-write")));
         page = context.newPage();
 
         String profileTestId = testInfo.getTestClass().map(Class::getSimpleName).orElse("UnknownSuite")
