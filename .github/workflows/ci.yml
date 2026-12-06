@@ -51,4 +51,7 @@ jobs:
         run: chmod +x gradlew
 
       - name: Build, Static Analysis, Tests & Formatting (Ring 3)
-        run: ./gradlew outerLoop --console=plain
+        run: ./gradlew check :wiremock-extension-casual:quarkusIntegrationTest --console=plain
+
+      - name: Core-Scoped Mutation Testing (PITest)
+        run: ./gradlew pitestCore --console=plain
