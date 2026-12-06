@@ -16,6 +16,15 @@ resilience4j = "2.2.0"
 spotbugs-plugin = "6.1.7"
 spotbugs-annotations = "4.8.6"
 findsecbugs = "1.14.0"
+closure-compiler = "v20250407"
+nu-validator = "20.7.2"
+archunit = "1.4.1"
+axe-core = "4.10.2"
+errorprone-plugin = "5.1.1"
+errorprone-core = "2.36.0"
+nullaway = "0.12.7"
+jspecify = "1.0.0"
+pitest-plugin = "1.19.0-rc.1"
 casual = "3.7.3"
 netty = "4.1.121.Final"
 kafka = "3.9.0"
@@ -67,6 +76,15 @@ testcontainers-junit-jupiter = { module = "org.testcontainers:junit-jupiter", ve
 testcontainers-kafka = { module = "org.testcontainers:kafka", version.ref = "testcontainers" }
 findsecbugs-plugin = { module = "com.h3xstream.findsecbugs:findsecbugs-plugin", version.ref = "findsecbugs" }
 spotbugs-annotations = { module = "com.github.spotbugs:spotbugs-annotations", version.ref = "spotbugs-annotations" }
+closure-compiler = { module = "com.google.javascript:closure-compiler", version.ref = "closure-compiler" }
+nu-validator = { module = "nu.validator:validator", version.ref = "nu-validator" }
+archunit-junit5 = { module = "com.tngtech.archunit:archunit-junit5", version.ref = "archunit" }
+axe-core-playwright = { module = "com.deque.html.axe-core:playwright", version.ref = "axe-core" }
+errorprone-core = { module = "com.google.errorprone:error_prone_core", version.ref = "errorprone-core" }
+nullaway = { module = "com.uber.nullaway:nullaway", version.ref = "nullaway" }
+jspecify = { module = "org.jspecify:jspecify", version.ref = "jspecify" }
 
 [plugins]
 spotbugs = { id = "com.github.spotbugs", version.ref = "spotbugs-plugin" }
+errorprone = { id = "net.ltgt.errorprone", version.ref = "errorprone-plugin" }
+pitest = { id = "info.solidsoft.pitest", version.ref = "pitest-plugin" }

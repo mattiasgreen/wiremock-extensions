@@ -178,8 +178,35 @@ subprojects {
         }
     }
 
+    tasks.register('fastTest', Test) {
+        group = 'verification'
+        description = 'Ring 1 fast Level 1-2 unit and contract tests (excludes Playwright E2E and slow tags)'
+        testClassesDirs = sourceSets.test.output.classesDirs
+        classpath = sourceSets.test.runtimeClasspath
+        exclude '**/*PlaywrightTest.class'
+        useJUnitPlatform {
+            excludeTags 'recording', 'pitch-deck', 'ui-snapshot', 'benchmark', 'e2e'
+        }
+    }
+
+    tasks.register('lint') {
+        group = 'verification'
+        description = 'Static defect and security gates (runs before formatting)'
+        dependsOn tasks.named('spotbugsMain')
+    }
+
+    tasks.named('spotlessCheck') {
+        mustRunAfter tasks.named('lint'), tasks.named('fastTest')
+    }
+
+    tasks.register('fastCheck') {
+        group = 'verification'
+        description = 'Ring 1 fast local gate: incremental lint, fastTest, and spotlessCheck (zero browsers/containers)'
+        dependsOn tasks.named('lint'), tasks.named('fastTest'), tasks.named('spotlessCheck')
+    }
+
     tasks.named('check') {
-        dependsOn tasks.named('javadoc')
+        dependsOn tasks.named('javadoc'), tasks.named('lint')
     }
 
     if (project.name != 'wiremock-examples' && project.name != 'wiremock-cli') {
@@ -286,6 +313,39 @@ tasks.register('launchServer', JavaExec) {
     args = project.hasProperty('args') ?
         project.property('args').toString().split('\\s+') as List :
         ['--port', '8080', '--verbose']
+}
+
+tasks.register('lint') {
+    group = 'verification'
+    description = 'Runs static defect and security gates across all subprojects'
+    dependsOn subprojects.collect { it.tasks.named('lint') }
+}
+
+tasks.register('fastTest') {
+    group = 'verification'
+    description = 'Runs Ring 1 fast Level 1-2 unit and contract tests across all subprojects'
+    dependsOn subprojects.collect { it.tasks.named('fastTest') }
+}
+
+tasks.named('spotlessCheck') {
+    mustRunAfter tasks.named('lint'), tasks.named('fastTest')
+}
+
+tasks.register('fastCheck') {
+    group = 'verification'
+    description = 'Ring 1 fast local gate across all subprojects (zero browsers/containers)'
+    dependsOn tasks.named('lint'),
+            tasks.named('fastTest'),
+            tasks.named('spotlessCheck'),
+            subprojects.collect { it.tasks.named('fastCheck') }
+}
+
+tasks.register('outerLoop') {
+    group = 'verification'
+    description = 'Ring 3 pre-merge gate: full check (Playwright E2E + javadoc + spotless) and Casual Quarkus integration tests'
+    dependsOn subprojects.collect { it.tasks.named('check') },
+            tasks.named('spotlessCheck'),
+            project(':wiremock-extension-casual').tasks.named('quarkusIntegrationTest')
 }
 
 tasks.register('fatJar') {

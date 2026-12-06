@@ -7,6 +7,22 @@ on:
     branches: [ main, master ]
 
 jobs:
+  hygiene:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Secret Scan (Gitleaks)
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Lint GitHub Actions Workflows (actionlint)
+        uses: raven-actions/actionlint@v2
+
   build:
     runs-on: ubuntu-latest
 
@@ -34,8 +50,5 @@ jobs:
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
-      - name: Check Code Style & Formatting
-        run: ./gradlew spotlessCheck --console=plain
-
-      - name: Build, Test & Static Analysis
-        run: ./gradlew check :wiremock-extension-casual:quarkusIntegrationTest --console=plain
+      - name: Build, Static Analysis, Tests & Formatting (Ring 3)
+        run: ./gradlew outerLoop --console=plain

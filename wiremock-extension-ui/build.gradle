@@ -1,12 +1,74 @@
+configurations {
+    jsLint {
+        canBeConsumed = false
+        canBeResolved = true
+    }
+    htmlLint {
+        canBeConsumed = false
+        canBeResolved = true
+    }
+}
+
 dependencies {
+    jsLint libs.closure.compiler
+    htmlLint libs.nu.validator
     implementation project(':wiremock-extension-common')
     testImplementation project(':wiremock-extension-openapi')
     testImplementation project(':wiremock-extension-tcp-netem')
     testImplementation project(':wiremock-extension-casual')
     testImplementation project(':wiremock-extension-async')
     testImplementation libs.playwright
+    testImplementation libs.axe.core.playwright
     testImplementation libs.jackson.databind
     testImplementation libs.animated.gif.lib
+}
+
+tasks.register('lintWebJs', JavaExec) {
+    group = 'verification'
+    description = 'Ring 0a/1: Static & Closure JSDoc type checking of vanilla ES6 modules (zero npm).'
+    classpath = configurations.jsLint
+    mainClass = 'com.google.javascript.jscomp.CommandLineRunner'
+    def uiDir = file('src/main/resources/ui')
+    def jsInputs = fileTree(uiDir) {
+        include '**/*.js'
+        exclude 'modules/demo-snapshot.js'
+    }
+    inputs.files(jsInputs).withPathSensitivity(PathSensitivity.RELATIVE)
+    outputs.upToDateWhen { true }
+    workingDir = projectDir
+    argumentProviders.add({
+        def relPaths = jsInputs.files
+                .sort { it.absolutePath }
+                .collect { projectDir.toPath().relativize(it.toPath()).toString().replace('\\', '/') }
+        def baseArgs = [
+                '--checks_only',
+                '--language_in=ECMASCRIPT_NEXT',
+                '--module_resolution=BROWSER',
+                '--warning_level=VERBOSE',
+                '--jscomp_error=checkVars',
+                '--jscomp_error=checkTypes',
+                '--jscomp_error=moduleLoad',
+                '--jscomp_error=duplicate',
+                '--jscomp_error=const',
+        ]
+        baseArgs + relPaths.collectMany { ['--js', it] }
+    } as CommandLineArgumentProvider)
+}
+
+tasks.register('lintHtml', JavaExec) {
+    group = 'verification'
+    description = 'Ring 1: Validates UI HTML5 markup with W3C Nu HTML Validator in an isolated classpath.'
+    classpath = configurations.htmlLint
+    mainClass = 'nu.validator.client.SimpleCommandLineValidator'
+    def indexHtml = file('src/main/resources/ui/index.html')
+    inputs.file(indexHtml).withPathSensitivity(PathSensitivity.RELATIVE)
+    outputs.upToDateWhen { true }
+    workingDir = projectDir
+    args = ['--errors-only', 'src/main/resources/ui/index.html']
+}
+
+tasks.named('lint') {
+    dependsOn tasks.named('lintWebJs'), tasks.named('lintHtml')
 }
 
 tasks.register('recordDemoGifs', Test) {
