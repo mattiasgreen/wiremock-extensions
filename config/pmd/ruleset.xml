@@ -1,0 +1,158 @@
+<?xml version="1.0"?>
+<ruleset name="wiremock-extensions PMD Complexity &amp; Defect Ratchet"
+         xmlns="http://pmd.sourceforge.net/ruleset/2.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://pmd.sourceforge.net/ruleset/2.0.0 https://pmd.sourceforge.io/ruleset_2_0_0.xsd">
+    <description>
+        PMD 7.13.0 complexity and defect ratchet for wiremock-extensions.
+        Enforces strict thresholds on all new and compliant code while freezing
+        pre-existing legacy classes via violationSuppressXPath until refactored.
+    </description>
+
+    <rule ref="category/java/bestpractices.xml/UnusedLocalVariable"/>
+    <rule ref="category/java/bestpractices.xml/UnusedPrivateField"/>
+    <rule ref="category/java/bestpractices.xml/UnusedPrivateMethod"/>
+
+    <rule ref="category/java/errorprone.xml/EmptyCatchBlock">
+        <properties>
+            <property name="allowCommentedBlocks" value="true"/>
+        </properties>
+    </rule>
+
+    <rule ref="category/java/design.xml/ExcessiveParameterList">
+        <properties>
+            <property name="minimum" value="12"/>
+            <!-- Frozen legacy classes (ratchet: remove entries as refactored, never add new ones) -->
+            <property name="violationSuppressXPath" value="ancestor-or-self::*[self::ClassDeclaration or self::RecordDeclaration or self::EnumDeclaration][@SimpleName = ('AsyncServeEventMediation')]"/>
+        </properties>
+    </rule>
+
+    <rule ref="category/java/design.xml/CognitiveComplexity">
+        <properties>
+            <property name="reportLevel" value="15"/>
+            <!-- Frozen legacy classes (ratchet: remove entries as refactored, never add new ones) -->
+            <property name="violationSuppressXPath" value="ancestor-or-self::*[self::ClassDeclaration or self::RecordDeclaration or self::EnumDeclaration][@SimpleName = (
+                'AdaptiveJournalCompactor',
+                'AmqpMessageBroker',
+                'AmqpServer',
+                'AsyncAdminEndpoint',
+                'AsyncBrokerRegistry',
+                'AsyncEngine',
+                'AsyncMessagePublishingListener',
+                'AsyncServeEventMediation',
+                'BooleanQueryEvaluator',
+                'CasualAdminEndpoint',
+                'CasualBufferUtils',
+                'CasualCli',
+                'CasualClient',
+                'CasualDestinationProvider',
+                'CasualHttpMediation',
+                'CasualRemoteQueueInspector',
+                'CasualServer',
+                'CasualTransactionCoordinator',
+                'CasualWireMockGateway',
+                'ClientSourceResolver',
+                'ClusterSignature',
+                'CompressedRequestJournalStore',
+                'CompressedServeEvent',
+                'DictionaryPool',
+                'IbmMqMessageBroker',
+                'IbmMqMessageMapper',
+                'JournalAdminEndpoint',
+                'JournalFilterService',
+                'JournalQueryMatcher',
+                'JournalSearchIndex',
+                'JsonLoggingListener',
+                'KafkaMessageBroker',
+                'KafkaWireCodec',
+                'MdcRequestFilter',
+                'NetEmCircularJournal',
+                'NetEmImpairment',
+                'NetEmPipe',
+                'NetEmStubListener',
+                'NetEmToxicConfig',
+                'OpenApiAdminEndpoint',
+                'OpenApiSpecInspector',
+                'OpenApiStubGenerator',
+                'ProductPortalServer',
+                'RecordedStubConverter',
+                'SchemaDataSynthesizer',
+                'ServeEventTrafficSupport',
+                'StandaloneDevServer',
+                'StubLifecycleAdminEndpoint',
+                'StubLifecycleService',
+                'TrafficClassification',
+                'UiAdminApiEndpoint',
+                'UiAssetLoader',
+                'UpstreamBackendServer',
+                'WireMockCli',
+                'WireMockConsoleProxy',
+                'WireMockStoreAdapter',
+                'WireMockTelemetryEngine'
+            )]"/>
+        </properties>
+    </rule>
+
+    <rule ref="category/java/design.xml/CyclomaticComplexity">
+        <properties>
+            <property name="methodReportLevel" value="12"/>
+            <!-- Frozen legacy classes (ratchet: remove entries as refactored, never add new ones) -->
+            <property name="violationSuppressXPath" value="ancestor-or-self::*[self::ClassDeclaration or self::RecordDeclaration or self::EnumDeclaration][@SimpleName = (
+                'AdaptiveJournalCompactor',
+                'AmqpMessageBroker',
+                'AmqpServer',
+                'AsyncAdminEndpoint',
+                'AsyncBrokerRegistry',
+                'AsyncEngine',
+                'AsyncServeEventMediation',
+                'BooleanQueryEvaluator',
+                'CasualAdminEndpoint',
+                'CasualBufferUtils',
+                'CasualCli',
+                'CasualClient',
+                'CasualDestinationProvider',
+                'CasualHttpMediation',
+                'CasualRemoteQueueInspector',
+                'CasualServer',
+                'CasualTransactionCoordinator',
+                'CasualWireMockGateway',
+                'ClientSourceResolver',
+                'ClusterSignature',
+                'CompressedRequestJournalStore',
+                'CompressedServeEvent',
+                'IbmMqMessageBroker',
+                'JournalFilterService',
+                'JournalQueryMatcher',
+                'JournalSearchIndex',
+                'JsonLoggingListener',
+                'KafkaMessageBroker',
+                'KafkaWireCodec',
+                'KafkaWireSinkDestinationAdapter',
+                'LogbackLevelManager',
+                'NetEmCircularJournal',
+                'NetEmImpairment',
+                'NetEmPipe',
+                'NetEmPreset',
+                'NetEmStubListener',
+                'NetEmToxicConfig',
+                'OpenApiSpecInspector',
+                'OpenApiStubGenerator',
+                'ProductPortalServer',
+                'RecordedStubConverter',
+                'SchemaDataSynthesizer',
+                'ServeEventTrafficSupport',
+                'StandaloneDevServer',
+                'StubLifecycleService',
+                'TcpNetEmAdminEndpoint',
+                'TrafficClassification',
+                'UiAdminApiEndpoint',
+                'UiAssetLoader',
+                'UpstreamBackendServer',
+                'WireMockCli',
+                'WireMockConsoleProxy',
+                'WireMockStoreAdapter',
+                'WireMockTelemetryEngine'
+            )]"/>
+        </properties>
+    </rule>
+</ruleset>

@@ -8,18 +8,8 @@ import { doFetch } from './api.js';
 /**
  * Dispatches an interactive request across the requested transport protocol.
  *
- * @param {Object} options
- * @param {string} [options.protocol='http'] - 'http' | 'kafka' | 'amqp' | 'casual'
- * @param {string} options.destination - URL, topic, queue, or service name
- * @param {string} [options.method='POST'] - Protocol action or HTTP method
- * @param {Object<string, string>} [options.headers={}] - Key-value headers map
- * @param {string} [options.body=''] - Payload text
- * @param {string} [options.key] - Kafka message key
- * @param {number} [options.partition] - Kafka partition
- * @param {string} [options.correlationId] - AMQP correlation ID
- * @param {string} [options.replyTo] - AMQP reply queue
- * @param {string} [options.bufferType='JSON'] - Casual buffer type
- * @returns {Promise<Object>} normalized SettlementResult
+ * @param {!Object} options - Dispatch options (protocol, destination, method, headers, body, key, partition, correlationId, replyTo, bufferType)
+ * @returns {!Promise<!Object>} normalized SettlementResult
  */
 export async function dispatchRequest(options) {
   const protocol = (options.protocol || 'http').toLowerCase();

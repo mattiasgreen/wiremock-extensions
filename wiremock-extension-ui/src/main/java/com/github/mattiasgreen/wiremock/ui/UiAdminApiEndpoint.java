@@ -77,6 +77,10 @@ public class UiAdminApiEndpoint implements AdminApiExtension {
                 RequestMethod.GET,
                 "/ui/modules/{module}",
                 (admin, serveEvent, pathParams) -> serveResource("/ui/modules/" + pathParams.get("module")));
+        router.add(
+                RequestMethod.GET,
+                "/ui/modules/core/{module}",
+                (admin, serveEvent, pathParams) -> serveResource("/ui/modules/core/" + pathParams.get("module")));
     }
 
     private ResponseDefinition serveJournalRequests(Admin admin, ServeEvent serveEvent) {
@@ -384,12 +388,19 @@ public class UiAdminApiEndpoint implements AdminApiExtension {
                     .withBody("Asset not found")
                     .build();
         }
-        return ResponseDefinitionBuilder.responseDefinition()
+        ResponseDefinitionBuilder builder = ResponseDefinitionBuilder.responseDefinition()
                 .withStatus(200)
                 .withHeader("Content-Type", asset.mimeType())
                 .withHeader("Cache-Control", "no-cache, no-store, must-revalidate")
-                .withBody(asset.content())
-                .build();
+                .withHeader("X-Content-Type-Options", "nosniff")
+                .withHeader("Referrer-Policy", "no-referrer")
+                .withBody(asset.content());
+        if (asset.mimeType().startsWith("text/html")) {
+            builder.withHeader(
+                    "Content-Security-Policy",
+                    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' http: https:");
+        }
+        return builder.build();
     }
 
     static final class EnrichedServeEventView {

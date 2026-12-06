@@ -263,7 +263,8 @@ function renderTesterRequestViewer() {
 
 export function getTesterBody() { return currentRequestBody; }
 
-export function setTesterBody(text, { render = true } = {}) {
+export function setTesterBody(text, opts = {}) {
+  const render = opts && opts['render'] !== undefined ? opts['render'] : true;
   currentRequestBody = text == null ? '' : String(text);
   updateTesterRequestPill();
   if (render) renderTesterRequestViewer();
@@ -322,7 +323,9 @@ function downloadCasualBinaryResponse() {
     ext = 'txt';
   }
   const url = URL.createObjectURL(blob);
-  const a = Object.assign(document.createElement('a'), { href: url, download: `${svc}.${ext}` });
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `${svc}.${ext}`;
   document.body.appendChild(a); a.click(); document.body.removeChild(a); URL.revokeObjectURL(url);
 }
 
@@ -492,32 +495,32 @@ export function applyTesterRouteParams(params, forcedProto = null) {
 }
 
 export function initTesterHistoryCollapse() {
-  try { if (localStorage.getItem(TESTER_COLLAPSED_KEY) === 'true') setTesterHistoryCollapsed(true); } catch { /* ignore */ }
+  try { if (window.localStorage.getItem(TESTER_COLLAPSED_KEY) === 'true') setTesterHistoryCollapsed(true); } catch { /* ignore */ }
 }
 
 export function setTesterHistoryCollapsed(collapsed) {
   state.testerHistoryCollapsed = Boolean(collapsed);
   elements.testerHistoryPanel?.classList.toggle('collapsed', state.testerHistoryCollapsed);
-  try { localStorage.setItem(TESTER_COLLAPSED_KEY, state.testerHistoryCollapsed ? 'true' : 'false'); } catch { /* ignore */ }
+  try { window.localStorage.setItem(TESTER_COLLAPSED_KEY, state.testerHistoryCollapsed ? 'true' : 'false'); } catch { /* ignore */ }
 }
 
 export function toggleTesterHistory() { setTesterHistoryCollapsed(!state.testerHistoryCollapsed); }
 
 export function loadTesterHistoryFromStorage() {
-  try { const saved = localStorage.getItem(TESTER_HISTORY_KEY); if (saved) state.testerHistory = JSON.parse(saved); } catch { state.testerHistory = []; }
+  try { const saved = window.localStorage.getItem(TESTER_HISTORY_KEY); if (saved) state.testerHistory = JSON.parse(saved); } catch { state.testerHistory = []; }
   renderTesterHistory();
 }
 
 export function saveTesterHistoryItem(item) {
   state.testerHistory.unshift(item);
   if (state.testerHistory.length > 50) state.testerHistory.pop();
-  try { localStorage.setItem(TESTER_HISTORY_KEY, JSON.stringify(state.testerHistory)); } catch { /* ignore */ }
+  try { window.localStorage.setItem(TESTER_HISTORY_KEY, JSON.stringify(state.testerHistory)); } catch { /* ignore */ }
   renderTesterHistory();
 }
 
 export function clearTesterHistory() {
   state.testerHistory = [];
-  try { localStorage.removeItem(TESTER_HISTORY_KEY); } catch { /* ignore */ }
+  try { window.localStorage.removeItem(TESTER_HISTORY_KEY); } catch { /* ignore */ }
   renderTesterHistory();
 }
 

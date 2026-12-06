@@ -23,12 +23,12 @@ export function renderScenarios(scenarios) {
   }
 
   elements.scenariosContainer.innerHTML = scenarios.map(sc => {
-    const scenarioStubs = state.currentStubs.filter(s => s.scenarioName === sc.name);
+    const scenarioStubs = state.currentStubs.filter(s => s['scenarioName'] === sc.name);
 
     const stateSet = new Set(['Started', ...(sc.possibleStates || [])]);
     scenarioStubs.forEach(s => {
-      if (s.requiredScenarioState) stateSet.add(s.requiredScenarioState);
-      if (s.newScenarioState) stateSet.add(s.newScenarioState);
+      if (s['requiredScenarioState']) stateSet.add(s['requiredScenarioState']);
+      if (s['newScenarioState']) stateSet.add(s['newScenarioState']);
     });
     const states = Array.from(stateSet);
     const startedIdx = states.indexOf('Started');
@@ -42,9 +42,9 @@ export function renderScenarios(scenarios) {
       stateData[st] = {
         name: st,
         isActive: (sc.state === st),
-        outboundTransitions: scenarioStubs.filter(s => (s.requiredScenarioState || 'Started') === st && s.newScenarioState && s.newScenarioState !== st),
-        inStateOperations: scenarioStubs.filter(s => (s.requiredScenarioState || 'Started') === st && (!s.newScenarioState || s.newScenarioState === st)),
-        inboundTransitions: scenarioStubs.filter(s => s.newScenarioState === st && (s.requiredScenarioState || 'Started') !== st)
+        outboundTransitions: scenarioStubs.filter(s => (s['requiredScenarioState'] || 'Started') === st && s['newScenarioState'] && s['newScenarioState'] !== st),
+        inStateOperations: scenarioStubs.filter(s => (s['requiredScenarioState'] || 'Started') === st && (!s['newScenarioState'] || s['newScenarioState'] === st)),
+        inboundTransitions: scenarioStubs.filter(s => s['newScenarioState'] === st && (s['requiredScenarioState'] || 'Started') !== st)
       };
     });
 
@@ -93,7 +93,7 @@ export function renderScenarios(scenarios) {
                     <span class="http-badge badge-${method.toLowerCase()}">${escapeHtml(method)}</span>
                     <span class="fsm-transition-url" title="${escapeHtml(url)}">${escapeHtml(url)}</span>
                     <span class="fsm-transition-arrow-symbol">➔</span>
-                    <span class="fsm-target-state-pill">${escapeHtml(s.newScenarioState)}</span>
+                    <span class="fsm-target-state-pill">${escapeHtml(s['newScenarioState'])}</span>
                     <span class="card-value ${statusCls}" style="font-size: 0.75rem; margin-left: auto;">${status}</span>
                   </div>
                   <button class="btn btn-tiny btn-secondary btn-test-fsm-stub" data-stub-id="${s.id}" title="Send request to HTTP Tester to trigger this transition">⚡ Test</button>

@@ -15,8 +15,8 @@ export { decodeBase64ToUtf8, tryDecodeBase64Json };
  * Recursively inspects an object or array and decodes any string values
  * that contain Base64-encoded JSON.
  *
- * @param {any} input
- * @returns {{ modified: boolean, decoded: any }}
+ * @param {*} input
+ * @returns {{ modified: boolean, decoded: * }}
  */
 export function deepDecodeBase64InObject(input) {
   let modified = false;
@@ -39,7 +39,7 @@ export function deepDecodeBase64InObject(input) {
       });
     }
     const result = {};
-    for (const [key, value] of Object.entries(node)) {
+    for (const [key, value] of Object.entries(/** @type {!Object} */ (node))) {
       if (typeof value === 'string') {
         const decoded = tryDecodeBase64Json(value);
         if (decoded !== null) {
@@ -68,8 +68,8 @@ export function deepDecodeBase64InObject(input) {
  * - Direct Base64-encoded JSON strings
  * - Already-parsed JSON objects
  *
- * @param {any} rawInput
- * @returns {{ hasBase64: boolean, raw: any, decoded: any, decodedFormatted: string }}
+ * @param {*} rawInput
+ * @returns {{ hasBase64: boolean, raw: *, decoded: *, decodedFormatted: string }}
  */
 export function decodeBase64Payload(rawInput) {
   if (rawInput === null || rawInput === undefined) {
@@ -126,8 +126,8 @@ export function decodeBase64Payload(rawInput) {
  * Normalizes a payload into a parsed JSON object/array (with all nested Base64-encoded JSON strings
  * such as FML_ARCHIVE_JSON decoded into nested JSON structures), or returns null if not JSON.
  *
- * @param {any} input
- * @returns {any|null} Decoded JSON object or array, or null if input is not valid JSON
+ * @param {*} input
+ * @returns {*} Decoded JSON object or array, or null if input is not valid JSON
  */
 export function normalizeJsonPayload(input) {
   if (input === null || input === undefined) return null;
@@ -173,7 +173,7 @@ export const DEFAULT_IGNORED_JSON_PROPERTIES = DEFAULT_EXCLUDED_JSON_PATHS;
  * Checks if a property key matches any ignored transient property name.
  *
  * @param {string} key
- * @param {string[]} [excludedPaths]
+ * @param {?Array<string>=} excludedPaths
  * @returns {boolean}
  */
 export function isIgnoredJsonProperty(key, excludedPaths = null) {
@@ -186,9 +186,9 @@ export function isIgnoredJsonProperty(key, excludedPaths = null) {
  * Recursively strips ignored transient properties (e.g. CORRELATION_ID, REQUEST_TIMESTAMP)
  * from an object or array.
  *
- * @param {any} input
- * @param {string[]} [excludedPaths]
- * @returns {any}
+ * @param {*} input
+ * @param {?Array<string>=} excludedPaths
+ * @returns {*}
  */
 export function stripIgnoredProperties(input, excludedPaths = null) {
   if (input === null || typeof input !== 'object') {
@@ -199,7 +199,7 @@ export function stripIgnoredProperties(input, excludedPaths = null) {
     return input.map(item => stripIgnoredProperties(item, list));
   }
   const result = {};
-  for (const [key, value] of Object.entries(input)) {
+  for (const [key, value] of Object.entries(/** @type {!Object} */ (input))) {
     if (isIgnoredJsonProperty(key, list)) {
       continue;
     }
@@ -212,10 +212,10 @@ export function stripIgnoredProperties(input, excludedPaths = null) {
  * Flattens a JSON object into a list of leaf property paths and their values in a single pass,
  * automatically pruning any paths or keys that match the exclusion rules.
  *
- * @param {any} obj
- * @param {string[]} [excludedPaths]
- * @param {string} [prefix]
- * @returns {Array<{ path: string, value: any }>}
+ * @param {*} obj
+ * @param {!Array<string>=} excludedPaths
+ * @param {string=} prefix
+ * @returns {!Array<{ path: string, value: * }>}
  */
 export function extractJsonPaths(obj, excludedPaths = [], prefix = '$') {
   if (obj === null || typeof obj !== 'object') return [];
@@ -243,7 +243,7 @@ export function extractJsonPaths(obj, excludedPaths = [], prefix = '$') {
       }
       return;
     }
-    const entries = Object.entries(current);
+    const entries = Object.entries(/** @type {!Object} */ (current));
     if (entries.length === 0) {
       paths.push({ path, value: {} });
     } else {
@@ -262,9 +262,9 @@ export function extractJsonPaths(obj, excludedPaths = [], prefix = '$') {
  * Builds a list of WireMock matchesJsonPath bodyPattern objects from a normalized JSON object,
  * pruning transient properties and configured JSON exclusion paths in a single pass.
  *
- * @param {any} normalizedJson
- * @param {string[]} [excludedPaths]
- * @returns {Array<{ matchesJsonPath: string, equalTo: string }>}
+ * @param {*} normalizedJson
+ * @param {?Array<string>=} excludedPaths
+ * @returns {!Array<{ matchesJsonPath: string, equalTo: string }>}
  */
 export function buildJsonPathBodyPatterns(normalizedJson, excludedPaths = null) {
   const list = excludedPaths !== null ? excludedPaths : loadExcludedJsonPaths();

@@ -9,7 +9,7 @@
  * Returns null on empty, unbalanced, or invalid input.
  *
  * @param {string} input
- * @returns {object|array|null}
+ * @returns {(Object|Array|null)}
  */
 export function parsePseudoJson(input) {
   if (typeof input !== 'string') return null;
@@ -263,8 +263,8 @@ function formatPseudoValue(val, indentUnit, depth) {
  * Formats a Java Map.toString() / KV pseudo-JSON structure for readable multi-line {key = value} display
  * without converting it into JSON.
  *
- * @param {string|object|array} input
- * @param {number|string} [indent=2]
+ * @param {(string|Object|Array)} input
+ * @param {(number|string)=} indent
  * @returns {string}
  */
 export function formatPseudoJson(input, indent = 2) {

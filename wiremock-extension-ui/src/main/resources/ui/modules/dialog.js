@@ -57,8 +57,8 @@ function ensureConfirmModal() {
 /**
  * Displays a non-blocking toast notification.
  * @param {string} message - Plain text notification message (HTML-escaped).
- * @param {{ type?: string, durationMs?: number }} [options]
- * @returns {HTMLElement} The created toast element.
+ * @param {{ type: (string|undefined), durationMs: (number|undefined) }=} options
+ * @returns {!Element} The created toast element.
  */
 export function showToast(message, options = {}) {
   const { type = 'info', durationMs = 3500 } = options || {};
@@ -206,14 +206,14 @@ function openConfirmSession(options, resolve) {
 /**
  * Displays an async confirmation dialog resolving to 'confirm', 'secondary', or 'cancel'.
  * @param {{
- *   title?: string,
- *   message?: string,
- *   confirmLabel?: string,
- *   cancelLabel?: string,
- *   secondaryLabel?: string | null,
- *   danger?: boolean
- * }} [options]
- * @returns {Promise<'confirm' | 'secondary' | 'cancel'>}
+ *   title: (string|undefined),
+ *   message: (string|undefined),
+ *   confirmLabel: (string|undefined),
+ *   cancelLabel: (string|undefined),
+ *   secondaryLabel: (string|null|undefined),
+ *   danger: (boolean|undefined)
+ * }=} options
+ * @returns {!Promise<string>}
  */
 export function confirmDialog(options = {}) {
   return new Promise(resolve => {

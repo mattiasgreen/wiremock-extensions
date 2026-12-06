@@ -1,0 +1,2 @@
+com.github.mattiasgreen.wiremock.otel.OtelMetricsRegistry uses GLOSSARY.md banned synonym 'metrics registry'
+com.github.mattiasgreen.wiremock.otel.tracing.OtelTracingRegistry uses GLOSSARY.md banned synonym 'tracing registry'

@@ -33,6 +33,7 @@ dependencies {
 
     testImplementation libs.artemis.server
     testImplementation libs.artemis.amqp.protocol
+    testImplementation libs.archunit.junit5
 }
 
 application {

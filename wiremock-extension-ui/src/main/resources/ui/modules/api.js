@@ -158,7 +158,7 @@ export function apiDelete(endpoint) {
 
 export function buildToggledStubPayload(stub, forceParked = null) {
   const payload = JSON.parse(JSON.stringify(stub || {}));
-  delete payload._disabled;
+  delete payload['_disabled'];
 
   const targetParked = forceParked !== null ? Boolean(forceParked) : !isStubParked(stub);
   const meta = payload.metadata && typeof payload.metadata === 'object' ? { ...payload.metadata } : {};

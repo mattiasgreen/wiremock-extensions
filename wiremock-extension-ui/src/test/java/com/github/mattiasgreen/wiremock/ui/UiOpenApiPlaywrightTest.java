@@ -124,6 +124,7 @@ public class UiOpenApiPlaywrightTest extends AbstractUiPlaywrightTest {
     @DisplayName(
             "Should execute complete E2E scenario: clear stubs -> import OpenAPI GET & POST -> test both endpoints -> intentionally miss GET stub -> verify unmatched in journal")
     void testOpenApiPostE2EWorkflow() {
+        expectErrorMatching("/api/v1/catalog/products/missing-sku");
         try {
             wireMockServer.resetRequests();
             page.navigate(wireMockServer.baseUrl() + "/__admin/ui/#stubs");

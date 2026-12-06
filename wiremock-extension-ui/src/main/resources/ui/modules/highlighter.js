@@ -88,8 +88,8 @@ function findXmlTagClose(str, startIdx) {
 /**
  * Detects whether an input string is JSON, XML, KV pseudo-JSON, or plain text.
  *
- * @param {any} input
- * @returns {'json' | 'xml' | 'kv' | 'text'}
+ * @param {*} input
+ * @returns {string}
  */
 export function detectFormat(input) {
   if (input === null || input === undefined) return 'text';
@@ -141,8 +141,8 @@ export function detectFormat(input) {
  * Validates payload syntax for JSON, XML, or KV.
  *
  * @param {string} text
- * @param {'json' | 'xml' | 'kv' | string} format
- * @returns {{ valid: boolean, errorMessage?: string }}
+ * @param {string} format
+ * @returns {{ valid: boolean, errorMessage: (string|undefined) }}
  */
 export function validatePayload(text, format) {
   if (typeof text !== 'string') {
@@ -202,8 +202,8 @@ export function validatePayload(text, format) {
  * Returns empty array if text is empty, exceeds MAX_HIGHLIGHT_PAYLOAD_CHARS, or format is unsupported.
  *
  * @param {string} text
- * @param {'json' | 'xml'} format
- * @returns {Array<{ type: 'key'|'string'|'number'|'bool'|'null'|'punct'|'xml-tag'|'xml-attr'|'xml-val'|'comment', start: number, end: number }>}
+ * @param {string} format
+ * @returns {!Array<{ type: string, start: number, end: number }>}
  */
 export function tokenizeOffsets(text, format) {
   if (!text || typeof text !== 'string' || text.length > MAX_HIGHLIGHT_PAYLOAD_CHARS) {
@@ -468,8 +468,8 @@ const JSON_CLASS_MAP = {
  * High-speed JSON syntax highlighter producing semantic HTML spans.
  * Payloads larger than MAX_HIGHLIGHT_PAYLOAD_CHARS are safely escaped without span bloat.
  *
- * @param {any} input
- * @param {boolean} [forceJson=false] Treat string fragments as JSON without full-document heuristics
+ * @param {*} input
+ * @param {boolean=} forceJson Treat string fragments as JSON without full-document heuristics
  * @returns {string}
  */
 export function highlightJson(input, forceJson = false) {
@@ -536,7 +536,7 @@ export function highlightJson(input, forceJson = false) {
  * Correctly preserves prologs, CDATA sections, comments, and inline text elements.
  *
  * @param {string} xmlStr
- * @param {string} [indent='  ']
+ * @param {string=} indent
  * @returns {string}
  */
 export function formatXml(xmlStr, indent = '  ') {
@@ -845,8 +845,8 @@ function highlightKv(kvStr) {
 /**
  * Unified payload highlighter: dispatches to JSON, KV, XML, or plain text escaping.
  *
- * @param {any} input
- * @param {'json'|'xml'|'kv'|'text'|null} [format=null] Optional explicit grammar override
+ * @param {*} input
+ * @param {?string=} format Optional explicit grammar override
  * @returns {string}
  */
 export function highlightPayload(input, format = null) {
@@ -855,7 +855,7 @@ export function highlightPayload(input, format = null) {
     return highlightJson(input, format === 'json');
   }
   if (fmt === 'kv') {
-    const str = typeof input === 'string' ? input : formatPseudoJson(input);
+    const str = typeof input === 'string' ? input : formatPseudoJson(/** @type {(string|Object|Array)} */ (input));
     return highlightKv(str);
   }
   if (fmt === 'xml') {
@@ -868,7 +868,7 @@ export function highlightPayload(input, format = null) {
  * Unified payload pretty-printer: formats JSON, KV, or XML based on detected grammar.
  * Preserves KV {k = v} notation without converting to JSON.
  *
- * @param {any} input
+ * @param {*} input
  * @returns {string}
  */
 export function formatPayload(input) {
@@ -876,7 +876,7 @@ export function formatPayload(input) {
   if (format === 'json') {
     if (typeof input === 'object' && input !== null) return JSON.stringify(input, null, 2);
     try {
-      return JSON.stringify(JSON.parse(input), null, 2);
+      return JSON.stringify(JSON.parse(String(input)), null, 2);
     } catch (_) {
       return String(input);
     }

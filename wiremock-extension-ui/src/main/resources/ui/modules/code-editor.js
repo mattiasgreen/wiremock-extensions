@@ -38,7 +38,7 @@ const highlightRegistry = new Map();
  */
 export function isHighlightApiSupported() {
   return typeof CSS !== 'undefined'
-    && Boolean(CSS.highlights)
+    && Boolean(CSS['highlights'])
     && typeof Highlight !== 'undefined'
     && typeof StaticRange !== 'undefined';
 }
@@ -46,7 +46,7 @@ export function isHighlightApiSupported() {
 /**
  * Returns the current in-memory default code editor engine.
  *
- * @returns {'highlight-api' | 'legacy-duallayer'}
+ * @returns {string}
  */
 export function getEditorEngine() {
   return defaultEngine;
@@ -55,8 +55,8 @@ export function getEditorEngine() {
 /**
  * Sets the in-memory default code editor engine.
  *
- * @param {'highlight-api' | 'legacy-duallayer'} engine
- * @returns {'highlight-api' | 'legacy-duallayer'}
+ * @param {string} engine
+ * @returns {string}
  */
 export function setEditorEngine(engine) {
   if (engine !== 'highlight-api' && engine !== 'legacy-duallayer') {
@@ -144,9 +144,9 @@ function syncGlobalCssHighlights() {
     }
     const key = `wm-hl-${type}`;
     if (merged.length > 0) {
-      CSS.highlights.set(key, new Highlight(...merged));
+      CSS['highlights'].set(key, new Highlight(...merged));
     } else {
-      CSS.highlights.delete(key);
+      CSS['highlights'].delete(key);
     }
   }
 }
@@ -256,7 +256,8 @@ function createHighlightApiAdapter(containerEl, initialValue, initialFormat, rea
             list = [];
             rangesByType.set(tok.type, list);
           }
-          list.push(new StaticRange({
+          const StaticRangeCtor = /** @type {function(new:StaticRange, !Object)} */ (StaticRange);
+          list.push(new StaticRangeCtor({
             startContainer: textNode,
             startOffset: tok.start,
             endContainer: textNode,
@@ -567,15 +568,9 @@ function createLegacyDualLayerAdapter(containerEl, initialValue, initialFormat, 
  * Mounts a unified syntax-highlighted code editor inside `containerEl`.
  * Supports hot-swapping between `'highlight-api'` and `'legacy-duallayer'` adapters while preserving buffer state.
  *
- * @param {HTMLElement} containerEl
- * @param {object} [options]
- * @param {string} [options.value='']
- * @param {string} [options.format='json']
- * @param {boolean} [options.readOnly=false]
- * @param {'highlight-api'|'legacy-duallayer'|null} [options.engine=null]
- * @param {Function|null} [options.onChange=null]
- * @param {Function|null} [options.onSaveShortcut=null]
- * @returns {object|null}
+ * @param {!HTMLElement} containerEl
+ * @param {!Object=} options - Editor options (value, format, readOnly, engine, onChange, onSaveShortcut)
+ * @returns {?Object}
  */
 export function mountCodeEditor(containerEl, {
   value = '',

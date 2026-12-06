@@ -282,7 +282,7 @@ export function setupOpenApiModal() {
 
         const data = await response.json();
         if (response.ok) {
-          const msg = `Successfully created ${data.totalStubsCreated} stubs from OpenAPI spec!`;
+          const msg = `Successfully created ${data['totalStubsCreated']} stubs from OpenAPI spec!`;
           showFeedback(msg, false);
           showToast(msg, { type: 'success' });
           await loadData();

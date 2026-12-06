@@ -105,16 +105,20 @@ function indexNodeChains(nodes, parentChain, nodeMap) {
  * Builds polyglot AST segments and indexes every node ID at all nesting depths to its full ancestor chain.
  *
  * @param {string} text
- * @param {number} [maxDepth=5]
- * @param {object|string|string[]|null} [headers=null]
- * @returns {{ formattedText: string, format: string, charset: string, nodes: Array<object>, segments: Array<object>, nodeMap: Map<string, Array<object>> }}
+ * @param {number=} maxDepth
+ * @param {(Object|string|!Array<string>|null)=} headers
+ * @returns {{ formattedText: string, format: string, charset: string, nodes: !Array<!Object>, segments: !Array<!Object>, nodeMap: !Map<string, !Array<!Object>> }}
  */
 export function collectSegmentsAndNodes(text, maxDepth = 5, headers = null) {
   const built = buildPolyglotSegments(text || '', maxDepth, headers);
   const nodeMap = new Map();
   indexNodeChains(built.nodes, [], nodeMap);
   return {
-    ...built,
+    formattedText: built.formattedText,
+    format: built.format,
+    charset: built.charset,
+    nodes: built.nodes,
+    segments: built.segments,
     nodeMap
   };
 }
@@ -216,15 +220,16 @@ function renderCollectedHtml(collected, editable, showOpenWorkspace = true) {
  * Read-only views never emit disabled Edit buttons.
  *
  * @param {string} text
- * @param {object} [options]
- * @param {'rich'|'raw'} [options.mode='rich']
- * @param {boolean} [options.editable=false]
- * @param {boolean} [options.showOpenWorkspace=true]
- * @param {number} [options.maxDepth=5]
- * @param {object|string|string[]|null} [options.headers=null]
+ * @param {*=} options - Render options (mode, editable, showOpenWorkspace, maxDepth, headers)
  * @returns {string}
  */
-export function renderPolyglotTreeHtml(text, { mode = 'rich', editable = false, showOpenWorkspace = true, maxDepth = 5, headers = null } = {}) {
+export function renderPolyglotTreeHtml(text, options = {}) {
+  const opts = options || {};
+  const mode = opts.mode !== undefined ? opts.mode : 'rich';
+  const editable = opts.editable !== undefined ? opts.editable : false;
+  const showOpenWorkspace = opts.showOpenWorkspace !== undefined ? opts.showOpenWorkspace : true;
+  const maxDepth = opts['maxDepth'] !== undefined ? opts['maxDepth'] : 5;
+  const headers = opts.headers !== undefined ? opts.headers : null;
   if (typeof text !== 'string' || !text.trim()) {
     return '<div class="muted-text text-sm">No payload</div>';
   }
@@ -242,28 +247,20 @@ export function renderPolyglotTreeHtml(text, { mode = 'rich', editable = false, 
 /**
  * Mounts an interactive foldable Polyglot Tree Viewer into `containerEl` with a single delegated click handler.
  *
- * @param {HTMLElement} containerEl
- * @param {object} [options]
- * @param {string} [options.text='']
- * @param {'rich'|'raw'} [options.mode='rich']
- * @param {boolean} [options.editable=false]
- * @param {boolean} [options.showOpenWorkspace=true]
- * @param {number} [options.maxDepth=5]
- * @param {object|string|string[]|null} [options.headers=null]
- * @param {Function|null} [options.onOpenWorkspace=null]
- * @param {Function|null} [options.onEditSection=null]
- * @returns {object|null}
+ * @param {?Element} containerEl
+ * @param {*=} options - Viewer options (text, mode, editable, showOpenWorkspace, maxDepth, headers, onOpenWorkspace, onEditSection)
+ * @returns {?Object}
  */
-export function mountPolyglotViewer(containerEl, {
-  text = '',
-  mode = 'rich',
-  editable = false,
-  showOpenWorkspace = true,
-  maxDepth = 5,
-  headers = null,
-  onOpenWorkspace = null,
-  onEditSection = null
-} = {}) {
+export function mountPolyglotViewer(containerEl, options = {}) {
+  const opts = options || {};
+  const text = opts.text !== undefined ? opts.text : '';
+  const mode = opts.mode !== undefined ? opts.mode : 'rich';
+  const editable = opts.editable !== undefined ? opts.editable : false;
+  const showOpenWorkspace = opts.showOpenWorkspace !== undefined ? opts.showOpenWorkspace : true;
+  const maxDepth = opts['maxDepth'] !== undefined ? opts['maxDepth'] : 5;
+  const headers = opts.headers !== undefined ? opts.headers : null;
+  const onOpenWorkspace = opts.onOpenWorkspace !== undefined ? opts.onOpenWorkspace : null;
+  const onEditSection = opts.onEditSection !== undefined ? opts.onEditSection : null;
   if (!containerEl) return null;
 
   ensureViewerStylesInjected();

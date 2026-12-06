@@ -1,6 +1,7 @@
 /**
- * In-Browser Mock Backend & Static Showcase Engine (loaded lazily in Demo Mode).
+ * @fileoverview In-Browser Mock Backend & Static Showcase Engine (loaded lazily in Demo Mode).
  * Clones live-captured DEMO_SNAPSHOT data and delegates matching & filtering to StubCatalog and filter.js.
+ * @suppress {moduleLoad}
  */
 import { DEMO_SNAPSHOT } from './demo-snapshot.js';
 import {
@@ -55,6 +56,14 @@ class InMemoryDemoBackend {
   constructor() {
     this.catalog = new StubCatalog();
     this.enabled = false;
+    this.requests = [];
+    this.scenarios = [];
+    this.netemProxies = [];
+    this.casualConfig = { enabled: true, port: 7772, running: true };
+    this.asyncConnections = [];
+    this.asyncDestinations = [];
+    this.asyncMessages = {};
+    this.netemJournal = [];
     this.reset();
   }
 
@@ -94,9 +103,9 @@ class InMemoryDemoBackend {
         || (req.urlPathPattern && new RegExp(req.urlPathPattern).test(cleanPath))
         || (!req.url && !req.urlPath && !req.urlPathTemplate && !req.urlPattern && !req.urlPathPattern);
       if (!matched) continue;
-      if (stub.scenarioName && stub.requiredScenarioState) {
-        const sc = this.scenarios.find(s => s.name === stub.scenarioName);
-        if ((sc ? sc.state : 'Started') !== stub.requiredScenarioState) continue;
+      if (stub['scenarioName'] && stub['requiredScenarioState']) {
+        const sc = this.scenarios.find(s => s.name === stub['scenarioName']);
+        if ((sc ? sc.state : 'Started') !== stub['requiredScenarioState']) continue;
       }
       return stub;
     }
@@ -371,9 +380,9 @@ class InMemoryDemoBackend {
     const headers = matched ? (matched.response?.headers || { 'Content-Type': 'application/json' }) : { 'Content-Type': 'text/plain' };
     let body = matched ? (matched.response?.body || '') : 'Request was not matched by any stub mapping.';
     if (matched && !body && matched.response?.jsonBody) body = JSON.stringify(matched.response.jsonBody, null, 2);
-    if (matched?.scenarioName && matched?.newScenarioState) {
-      const sc = this.scenarios.find(s => s.name === matched.scenarioName);
-      if (sc) sc.state = matched.newScenarioState;
+    if (matched && matched['scenarioName'] && matched['newScenarioState']) {
+      const sc = this.scenarios.find(s => s.name === matched['scenarioName']);
+      if (sc) sc.state = matched['newScenarioState'];
     }
     this.requests.unshift({
       id: uuid(), sourceIp: '127.0.0.1', sourceHost: 'localhost',

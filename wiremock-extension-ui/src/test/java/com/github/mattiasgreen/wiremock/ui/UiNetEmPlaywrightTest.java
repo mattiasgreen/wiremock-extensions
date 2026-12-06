@@ -81,7 +81,7 @@ public class UiNetEmPlaywrightTest {
     void setUp() {
         pageErrors.clear();
         Browser browser = AbstractUiPlaywrightTest.getSharedBrowser();
-        context = browser.newContext();
+        context = browser.newContext(new Browser.NewContextOptions().setBypassCSP(true));
         page = context.newPage();
         page.onDialog(dialog -> dialog.accept());
         page.onPageError(error -> {

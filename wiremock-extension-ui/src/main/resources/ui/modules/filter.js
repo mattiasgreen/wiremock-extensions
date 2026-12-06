@@ -42,7 +42,7 @@ export function evaluateQuery(query, matcherFn) {
  * Extracts all searchable text values from an arbitrary object/value.
  * Converts strings, numbers, booleans, nested objects, and arrays into a lowercase string.
  *
- * @param {any} obj
+ * @param {*} obj
  * @returns {string} Lowercase concatenated searchable string
  */
 export function extractSearchableText(obj) {
@@ -62,7 +62,7 @@ export function extractSearchableText(obj) {
  * Searches standard fields (method, URL, name, tags, project, entity) as well as
  * deep attributes (request matchers, headers, queryParameters, bodyPatterns, response body, metadata).
  *
- * @param {object} stub The stub mapping object
+ * @param {!Object} stub The stub mapping object
  * @param {string} query The raw filter string
  * @param {string} [stubUrl] Optional pre-extracted URL
  * @param {string} [stubProject] Optional project name
@@ -168,7 +168,7 @@ export function isLoopbackIp(ip) {
  * Extracts caller source IP, resolved hostname, and display labels from a journal entry.
  * Supports both enriched `/__admin/ui/api/requests` payloads and vanilla `/__admin/requests` fallback.
  *
- * @param {object} req
+ * @param {!Object} req
  * @returns {{ ip: string, host: string, shortHost: string, displayPrimary: string, displaySecondary: string, tooltip: string }}
  */
 export function extractRequestSource(req) {
@@ -228,7 +228,7 @@ function matchPrefixedToken(token, prefixes) {
  * Searches standard fields (source IP/host, method, URL, status, stubName, resolution) as well as
  * deep attributes (request headers, query params, request body, response body, response headers).
  *
- * @param {object} req The journal request serve event
+ * @param {!Object} req The journal request serve event
  * @param {string} query The raw filter string
  * @param {string} [resolution] Optional resolution verdict string
  * @returns {boolean}

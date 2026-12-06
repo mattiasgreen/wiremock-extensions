@@ -93,8 +93,8 @@ function normalizeTemplateList(templates) {
           : () => (typeof t.text === 'string' ? t.text : JSON.stringify(t.payload || t, null, 2))
       }));
   }
-  if (typeof templates === 'object') {
-    return Object.entries(templates).map(([key, tpl]) => ({
+  if (templates && typeof templates === 'object') {
+    return Object.entries(/** @type {!Object} */ (templates)).map(([key, tpl]) => ({
       key,
       label: (tpl && (tpl.label || tpl.name)) || key,
       buildText: tpl && typeof tpl.buildText === 'function'
@@ -667,21 +667,7 @@ export function initDocumentWorkspace() {
 /**
  * Opens the unified Document Workspace modal.
  *
- * @param {object} [opts]
- * @param {string} [opts.title='Document Workspace']
- * @param {string} [opts.text='']
- * @param {string|null} [opts.format=null]
- * @param {boolean} [opts.editable=false]
- * @param {string} [opts.saveLabel='💾 Save']
- * @param {object|string|string[]|null} [opts.headers=null]
- * @param {string|null} [opts.bufferType=null]
- * @param {Array|object|null} [opts.templates=null]
- * @param {string|null} [opts.defaultTemplateKey=null]
- * @param {string|null} [opts.initialSectionPath=null]
- * @param {boolean} [opts.startInEditor=false]
- * @param {'rich'|'raw'} [opts.mode='rich']
- * @param {Function|null} [opts.onCommit=null]
- * @param {Function|null} [opts.onOpenOpenApi=null]
+ * @param {!Object=} opts - Workspace options (title, text, format, editable, saveLabel, headers, bufferType, templates, defaultTemplateKey, initialSectionPath, startInEditor, mode, onCommit, onOpenOpenApi)
  */
 export function openDocumentWorkspace(opts = {}) {
   initDocumentWorkspace();
