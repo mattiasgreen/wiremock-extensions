@@ -382,4 +382,166 @@ public class UiModuleUnitTest {
         assertThat(dynamicCurl).contains("\"pathPattern\": \"/api/cases\"");
         assertThat(dynamicCurl).endsWith("\nEOF");
     }
+
+    @Test
+    @DisplayName("app-state.js: RemoteData constructors and predicates")
+    void testRemoteDataAdt() {
+        String script =
+                """
+            async () => {
+                const {
+                    notAsked,
+                    loading,
+                    failure,
+                    success,
+                    isNotAsked,
+                    isLoading,
+                    isFailure,
+                    isSuccess
+                } = await import('./modules/core/app-state.js');
+
+                const rdNotAsked = notAsked();
+                const rdLoading = loading();
+                const rdFailure = failure('Network error');
+                const rdSuccess = success([1, 2, 3]);
+
+                return {
+                    notAskedKind: rdNotAsked.kind,
+                    loadingKind: rdLoading.kind,
+                    failureKind: rdFailure.kind,
+                    failureError: rdFailure.error,
+                    successKind: rdSuccess.kind,
+                    successLen: rdSuccess.data.length,
+                    isNotAskedTrue: isNotAsked(rdNotAsked),
+                    isNotAskedFalse: isNotAsked(rdLoading),
+                    isLoadingTrue: isLoading(rdLoading),
+                    isLoadingFalse: isLoading(rdSuccess),
+                    isFailureTrue: isFailure(rdFailure),
+                    isFailureFalse: isFailure(rdSuccess),
+                    isSuccessTrue: isSuccess(rdSuccess),
+                    isSuccessFalse: isSuccess(rdFailure),
+                    nullSafeLoading: isLoading(null),
+                    nullSafeSuccess: isSuccess(undefined)
+                };
+            }
+        """;
+
+        @SuppressWarnings("unchecked")
+        java.util.Map<String, Object> result = (java.util.Map<String, Object>) evalJs(script);
+
+        assertThat(result.get("notAskedKind")).isEqualTo("not_asked");
+        assertThat(result.get("loadingKind")).isEqualTo("loading");
+        assertThat(result.get("failureKind")).isEqualTo("failure");
+        assertThat(result.get("failureError")).isEqualTo("Network error");
+        assertThat(result.get("successKind")).isEqualTo("success");
+        assertThat(result.get("successLen")).isEqualTo(3);
+        assertThat(result.get("isNotAskedTrue")).isEqualTo(true);
+        assertThat(result.get("isNotAskedFalse")).isEqualTo(false);
+        assertThat(result.get("isLoadingTrue")).isEqualTo(true);
+        assertThat(result.get("isLoadingFalse")).isEqualTo(false);
+        assertThat(result.get("isFailureTrue")).isEqualTo(true);
+        assertThat(result.get("isFailureFalse")).isEqualTo(false);
+        assertThat(result.get("isSuccessTrue")).isEqualTo(true);
+        assertThat(result.get("isSuccessFalse")).isEqualTo(false);
+        assertThat(result.get("nullSafeLoading")).isEqualTo(false);
+        assertThat(result.get("nullSafeSuccess")).isEqualTo(false);
+    }
+
+    @Test
+    @DisplayName("app-state.js: Pure target URL, strategy, URI computation, initial state, and selectors")
+    void testAppStateCoreHelpersAndSelectors() {
+        String script =
+                """
+            async () => {
+                const {
+                    parseTargetUrl,
+                    resolveTargetFromParams,
+                    resolveStrategyFromParams,
+                    computeWireMockUri,
+                    createInitialAppState,
+                    isRemoteTarget,
+                    hasActiveStubSelection,
+                    getTotalStubCount
+                } = await import('./modules/core/app-state.js');
+
+                const parsedSimple = parseTargetUrl('localhost:9090/');
+                const parsedPrefix = parseTargetUrl('https://mock.internal:8443/wiremock/v1///');
+                const parsedEmpty = parseTargetUrl('   ');
+
+                const targetFromSearch = resolveTargetFromParams('?wiremock=http://remote:8081/', '');
+                const targetFromAlias = resolveTargetFromParams('?target=http://alias:8082/', '');
+                const targetFromHash = resolveTargetFromParams('', '#/stubs?wiremock=http://hash:8083/');
+                const targetNone = resolveTargetFromParams('', '#/stubs');
+
+                const stratDirect = resolveStrategyFromParams('?strategy=direct', '');
+                const stratHashDirect = resolveStrategyFromParams('', '#/stubs?strategy=direct');
+                const stratFallback = resolveStrategyFromParams('?strategy=unknown', '');
+
+                const uriFromTarget = computeWireMockUri(parsedPrefix, 'http://localhost:8080', '/__admin/ui/');
+                const uriFromOriginPrefix = computeWireMockUri(null, 'https://gw.example.com', '/proxy/svc/__admin/ui/');
+                const uriFallback = computeWireMockUri(null, 'null', '');
+
+                const localState = createInitialAppState('', 'proxy');
+                const remoteState = createInitialAppState('https://remote.example:8443/', 'direct');
+                remoteState.currentStubs = [{ id: 'a' }, { id: 'b' }];
+                remoteState.disabledStubs = [{ id: 'c' }];
+                remoteState.selectedStubIds.add('a');
+
+                return {
+                    simpleProto: parsedSimple.proto,
+                    simpleHost: parsedSimple.host,
+                    simpleFull: parsedSimple.fullUrl,
+                    prefixPath: parsedPrefix.prefix,
+                    prefixFull: parsedPrefix.fullUrl,
+                    emptyIsNull: parsedEmpty === null,
+                    targetFromSearch,
+                    targetFromAlias,
+                    targetFromHash,
+                    targetNone,
+                    stratDirect,
+                    stratHashDirect,
+                    stratFallback,
+                    uriFromTarget,
+                    uriFromOriginPrefix,
+                    uriFallback,
+                    localIsRemote: isRemoteTarget(localState),
+                    remoteIsRemote: isRemoteTarget(remoteState),
+                    remoteStrategy: remoteState.connectionStrategy,
+                    remoteApiBaseUrl: remoteState.apiBaseUrl,
+                    localHasSelection: hasActiveStubSelection(localState),
+                    remoteHasSelection: hasActiveStubSelection(remoteState),
+                    localTotalStubs: getTotalStubCount(localState),
+                    remoteTotalStubs: getTotalStubCount(remoteState)
+                };
+            }
+        """;
+
+        @SuppressWarnings("unchecked")
+        java.util.Map<String, Object> result = (java.util.Map<String, Object>) evalJs(script);
+
+        assertThat(result.get("simpleProto")).isEqualTo("http");
+        assertThat(result.get("simpleHost")).isEqualTo("localhost:9090");
+        assertThat(result.get("simpleFull")).isEqualTo("http://localhost:9090");
+        assertThat(result.get("prefixPath")).isEqualTo("/wiremock/v1");
+        assertThat(result.get("prefixFull")).isEqualTo("https://mock.internal:8443/wiremock/v1");
+        assertThat(result.get("emptyIsNull")).isEqualTo(true);
+        assertThat(result.get("targetFromSearch")).isEqualTo("http://remote:8081");
+        assertThat(result.get("targetFromAlias")).isEqualTo("http://alias:8082");
+        assertThat(result.get("targetFromHash")).isEqualTo("http://hash:8083");
+        assertThat(result.get("targetNone")).isEqualTo("");
+        assertThat(result.get("stratDirect")).isEqualTo("direct");
+        assertThat(result.get("stratHashDirect")).isEqualTo("direct");
+        assertThat(result.get("stratFallback")).isEqualTo("proxy");
+        assertThat(result.get("uriFromTarget")).isEqualTo("https://mock.internal:8443/wiremock/v1");
+        assertThat(result.get("uriFromOriginPrefix")).isEqualTo("https://gw.example.com/proxy/svc");
+        assertThat(result.get("uriFallback")).isEqualTo("http://localhost:8080");
+        assertThat(result.get("localIsRemote")).isEqualTo(false);
+        assertThat(result.get("remoteIsRemote")).isEqualTo(true);
+        assertThat(result.get("remoteStrategy")).isEqualTo("direct");
+        assertThat(result.get("remoteApiBaseUrl")).isEqualTo("https://remote.example:8443");
+        assertThat(result.get("localHasSelection")).isEqualTo(false);
+        assertThat(result.get("remoteHasSelection")).isEqualTo(true);
+        assertThat(result.get("localTotalStubs")).isEqualTo(0);
+        assertThat(result.get("remoteTotalStubs")).isEqualTo(3);
+    }
 }

@@ -80,7 +80,10 @@ export function loadTesterHistoryFromStorage() {
   try {
     const saved = window.localStorage.getItem(TESTER_HISTORY_KEY);
     if (saved) {
-      state.testerHistory = JSON.parse(saved);
+      const parsed = JSON.parse(saved);
+      state.testerHistory = Array.isArray(parsed)
+        ? /** @type {!Array<!Object<string, *>>} */ (parsed)
+        : [];
     }
   } catch (_) {
     state.testerHistory = [];
