@@ -7,6 +7,12 @@
  */
 
 import { state, setTargetUrlInLocation, getWireMockUri } from './modules/state.js';
+import {
+  createDiagnosticState,
+  recordEvent,
+  recordError,
+  buildAnonymizedReport
+} from './modules/core/diagnostics.js';
 import { elements } from './modules/dom.js';
 import { highlightJson } from './modules/highlighter.js';
 import {
@@ -969,6 +975,58 @@ function setupTargetHostControls() {
   }
 }
 
+let diagnosticState = createDiagnosticState(50, 20);
+/** @type {!Object<string, string>} */
+let buildProvenance = { 'version': 'unknown', 'commit': 'unknown', 'branch': 'unknown' };
+
+function showGlobalErrorBanner(message) {
+  const banner = document.getElementById('global-error-banner');
+  const msgEl = document.getElementById('global-error-message');
+  if (banner && msgEl) {
+    msgEl.textContent = `Unhandled UI error: ${message}`;
+    banner.classList.remove('hidden');
+  }
+}
+
+function setupGlobalDiagnostics() {
+  window.addEventListener('error', (event) => {
+    const msg = event && event.message ? String(event.message) : 'Unknown error';
+    diagnosticState = recordError(diagnosticState, 'window.error', msg, new Date().toISOString());
+    showGlobalErrorBanner(msg);
+  });
+
+  window.addEventListener('unhandledrejection', (event) => {
+    const reason = event && event.reason ? String(event.reason) : 'Unhandled promise rejection';
+    diagnosticState = recordError(diagnosticState, 'unhandledrejection', reason, new Date().toISOString());
+    showGlobalErrorBanner(reason);
+  });
+
+  const dismissBtn = document.getElementById('btn-dismiss-global-error');
+  if (dismissBtn) {
+    dismissBtn.addEventListener('click', () => {
+      const banner = document.getElementById('global-error-banner');
+      if (banner) banner.classList.add('hidden');
+    });
+  }
+
+  const copyBtn = document.getElementById('btn-copy-diagnostics');
+  if (copyBtn) {
+    copyBtn.addEventListener('click', () => {
+      const routeSummary = window.location.hash || '#stubs';
+      const report = buildAnonymizedReport(diagnosticState, buildProvenance, routeSummary, new Date().toISOString());
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(report).then(() => {
+          const orig = copyBtn.textContent;
+          copyBtn.textContent = '✅ Copied';
+          setTimeout(() => {
+            copyBtn.textContent = orig;
+          }, 1500);
+        }).catch(() => {});
+      }
+    });
+  }
+}
+
 // Version Badge Loader
 function loadVersionInfo() {
   const badge = document.getElementById('app-version-badge');
@@ -977,20 +1035,31 @@ function loadVersionInfo() {
     .then(res => res.json())
     .then(data => {
       if (data && data.version) {
+        buildProvenance = {
+          'version': String(data.version || 'unknown'),
+          'commit': String(data.commit || 'unknown'),
+          'branch': String(data.branch || 'unknown'),
+          'buildTimestamp': String(data['buildTimestamp'] || 'unknown'),
+          'javaVersion': String(data['javaVersion'] || 'unknown'),
+          'osName': String(data['osName'] || 'unknown')
+        };
         badge.textContent = `v${data.version} (${data.branch}@${data.commit})`;
-        badge.title = `WireMock Extensions v${data.version} | Branch: ${data.branch} | Commit: ${data.commit}`;
+        badge.title = `WireMock Extensions v${data.version} | Branch: ${data.branch} | Commit: ${data.commit} | Built: ${data['buildTimestamp'] || 'unknown'} | JDK: ${data['javaVersion'] || 'unknown'}`;
+        diagnosticState = recordEvent(diagnosticState, 'provenance.loaded', `v${data.version}@${data.commit}`, new Date().toISOString());
       }
     })
     .catch(() => {});
 }
 
 function boot() {
+  setupGlobalDiagnostics();
   updateTargetHostDisplay();
   setupTargetHostControls();
   loadData();
   loadVersionInfo();
   initNetEmTab();
   const { route } = parseHash();
+  diagnosticState = recordEvent(diagnosticState, 'ui.boot', route, new Date().toISOString());
   if (route === 'netem') {
     activateNetEm();
   }

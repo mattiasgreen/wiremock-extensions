@@ -59,7 +59,11 @@ public final class WireMockCli {
                 case "toxics", "chaos", "netem" -> executeToxics(client, serverUrl, args, fmt, out, err);
                 case "proxy", "ui" -> executeProxy(stripFirstArg(args), out, err);
                 case "--version", "-v" -> {
-                    out.println("wiremock-cli v0.1.0 (JDK 21)");
+                    String ver = WireMockCli.class.getPackage().getImplementationVersion();
+                    String resolvedVer = (ver != null && !ver.isBlank()) ? ver : "1.5.1-dev";
+                    String javaVer = System.getProperty("java.version", "21");
+                    String osName = System.getProperty("os.name", "unknown");
+                    out.println("wiremock-cli v" + resolvedVer + " (JDK " + javaVer + ", " + osName + ")");
                     yield 0;
                 }
                 default -> {

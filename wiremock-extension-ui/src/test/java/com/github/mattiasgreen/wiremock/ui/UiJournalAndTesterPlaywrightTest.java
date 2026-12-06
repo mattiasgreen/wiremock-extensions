@@ -389,6 +389,7 @@ public class UiJournalAndTesterPlaywrightTest extends AbstractUiPlaywrightTest {
     @DisplayName(
             "Scenario 30: Journal 4-verdict taxonomy (PROXIED, STUB, UNMATCHED), Copy Java stubFor(), and Create Stub from Unmatched Request")
     void testJournalVerdictTaxonomyAndTriageWorkflow() {
+        expectErrorMatching("/api/v1/missing-endpoint");
         // Spin up a simulated upstream ERP server so proxyBaseUrl requests succeed
         WireMockServer upstreamErp =
                 new WireMockServer(WireMockConfiguration.options().dynamicPort());

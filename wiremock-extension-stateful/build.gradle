@@ -1,4 +1,20 @@
+apply plugin: 'info.solidsoft.pitest'
+
 dependencies {
     implementation libs.jackson.databind
     implementation libs.jackson.datatype.jsr310
+}
+
+pitest {
+    pitestVersion = '1.19.5'
+    junit5PluginVersion = '1.2.3'
+    targetClasses = [
+        'com.github.mattiasgreen.wiremock.stateful.ast.*',
+        'com.github.mattiasgreen.wiremock.stateful.engine.*'
+    ]
+    targetTests = ['com.github.mattiasgreen.wiremock.stateful.*']
+    mutationThreshold = 55
+    threads = 4
+    outputFormats = ['XML', 'HTML']
+    timestampedReports = false
 }

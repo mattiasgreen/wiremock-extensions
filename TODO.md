@@ -4,6 +4,20 @@ Comprehensive review of project structure, code style, architecture, and enginee
 
 ---
 
+## Factory Stack Ratchet Burn-Down Backlog
+
+Mechanical baselines frozen during the `mattiasgreen/base` brownfield adoption (`docs/adr/0001`). Burn these down incrementally as small, independent tickets — remove each item from its freeze list once clean:
+
+- [ ] **UI-1 — Migrate `state.js` + `router.js` into pure MVU `modules/core/`:** Replace mutable global flags/derived counts in `modules/state.js` with immutable `Model`, `RemoteData`, and pure selectors; eliminate the 12 frozen circular ES6 edges in `ContractRulesTest.LEGACY_CYCLE_EDGES`.
+- [ ] **UI-2 — Eliminate 19 blocking `alert()`/`confirm()` dialogs:** Replace all `alert()`/`confirm()` calls across `bulk-actions.js`, `dynamic-stubs.js`, `import-export.js`, `journal.js`, `lifecycle.js`, `netem.js`, `projects.js`, and `scenarios.js` with non-blocking toasts and `<dialog>`, then enable the `alert`/`confirm` ban in `ContractRulesTest`.
+- [ ] **UI-3 — Replace Closure bracket-access escape hatches with `@typedef` wire contracts:** Define `@typedef`s for ServeEvent, NetEmProxy, NetEmJournalEntry, and OpenApiImportResponse in `modules/core/` so `journal.js`, `netem.js`, and `openapi.js` drop `obj['prop']` workarounds.
+- [ ] **SHELL-1 — Shrink Admin API & CLI Humble Shells (PMD Complexity Burn-Down):** Extract pure `..core..` parsers/planners out of the 30 legacy classes frozen in `config/pmd/ruleset.xml` (`CognitiveComplexity <= 15`, `CyclomaticComplexity <= 12`), starting with `UiAdminApiEndpoint`, `StubLifecycleAdminEndpoint`, `WireMockCli`, `WireMockConsoleProxy`, `OpenApiAdminEndpoint`, `StatefulAdminEndpoint`, and `TcpNetEmAdminEndpoint`.
+- [ ] **CORE-1 — Burn down ArchUnit `archunit_store` pure-core baseline:** Remove the remaining frozen I/O/framework dependencies in `wiremock-extension-bundle/src/test/resources/archunit_store/` (`stateful.ast/engine`, `netem.model/matcher`).
+- [ ] **TEST-1 — Raise `stateful` PITest mutation score from 55% to 80%+ & wire `pitestCore` into CI:** Add targeted Level 1 unit tests for uncovered branches in `AstEvaluator`, `AstMutator`, and `StateEngine`.
+- [ ] **BUILD-1 — Upgrade Spotless + `palantirJavaFormat` for JDK 25 daemon compatibility:** Upgrade Spotless (`7.0.2` → `8.x`) and `palantirJavaFormat` (`2.50.0` → JDK 25-compatible release) so local JDK 25 daemons run `fastCheck` without switching `JAVA_HOME` to JDK 21.
+
+---
+
 ## Executive Scorecard
 
 | Area | Current State | Target State | Priority | Status |

@@ -51,7 +51,7 @@ export function updateTesterRoute(replace = true) {
 
 export function initTesterHistoryCollapse() {
   try {
-    const saved = localStorage.getItem(TESTER_COLLAPSED_KEY);
+    const saved = window.localStorage.getItem(TESTER_COLLAPSED_KEY);
     if (saved === 'true') {
       setTesterHistoryCollapsed(true);
     }
@@ -68,7 +68,7 @@ export function setTesterHistoryCollapsed(collapsed) {
     }
   }
   try {
-    localStorage.setItem(TESTER_COLLAPSED_KEY, state.testerHistoryCollapsed ? 'true' : 'false');
+    window.localStorage.setItem(TESTER_COLLAPSED_KEY, state.testerHistoryCollapsed ? 'true' : 'false');
   } catch (_) {}
 }
 
@@ -78,7 +78,7 @@ export function toggleTesterHistory() {
 
 export function loadTesterHistoryFromStorage() {
   try {
-    const saved = localStorage.getItem(TESTER_HISTORY_KEY);
+    const saved = window.localStorage.getItem(TESTER_HISTORY_KEY);
     if (saved) {
       state.testerHistory = JSON.parse(saved);
     }
@@ -92,7 +92,7 @@ export function saveTesterHistoryItem(item) {
   state.testerHistory.unshift(item);
   if (state.testerHistory.length > 50) state.testerHistory.pop();
   try {
-    localStorage.setItem(TESTER_HISTORY_KEY, JSON.stringify(state.testerHistory));
+    window.localStorage.setItem(TESTER_HISTORY_KEY, JSON.stringify(state.testerHistory));
   } catch (_) {}
   renderTesterHistory();
 }
@@ -100,7 +100,7 @@ export function saveTesterHistoryItem(item) {
 export function clearTesterHistory() {
   state.testerHistory = [];
   try {
-    localStorage.removeItem(TESTER_HISTORY_KEY);
+    window.localStorage.removeItem(TESTER_HISTORY_KEY);
   } catch (_) {}
   renderTesterHistory();
 }

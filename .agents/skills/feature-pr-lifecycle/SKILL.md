@@ -15,22 +15,17 @@ Enforces the inner-to-outer loop pre-commit quality gate, conventional commit hy
 
 Never format code that still has failing tests or static defects:
 
-1. **Verify Static Defects & Unit Tests**:
+1. **Ring 1 — Fast Local Gate (Static Defects + Unit/Contract Tests)**:
    ```bash
-   ./gradlew spotbugsMain test -q --console=plain
+   ./gradlew lint fastTest -q --console=plain
    ```
-2. **Module-Specific Integration Gate (if applicable)**:
-   - If `wiremock-extension-casual` was touched:
-     ```bash
-     ./gradlew :wiremock-extension-casual:quarkusIntegrationTest -q --console=plain
-     ```
-   - If `wiremock-extension-ui` was touched:
-     ```bash
-     ./gradlew :wiremock-extension-ui:test --tests "UiAssetAndContractTest" --tests "UiModuleUnitTest" -q --console=plain
-     ```
-3. **Format & Final Outer Gate**:
+2. **Format & Ring 2 Gate**:
    ```bash
    ./gradlew spotlessApply check -q --console=plain
+   ```
+3. **Ring 3 — Full Outer Loop (when `wiremock-extension-casual` or cross-module integration is touched)**:
+   ```bash
+   ./gradlew outerLoop -q --console=plain
    ```
 
 ---

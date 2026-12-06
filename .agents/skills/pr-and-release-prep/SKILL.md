@@ -10,17 +10,17 @@ description: >-
 
 ## 1. Pre-Commit Quality Gate
 Always prioritize defects and security before formatting polish:
-1. **Verify Static Defects & Unit Tests First**:
+1. **Ring 1 — Verify Static Defects & Fast Tests First**:
    ```bash
-   ./gradlew spotbugsMain test -q --console=plain
+   ./gradlew lint fastTest -q --console=plain
    ```
-2. **Apply Formatting & Run Final Gate**:
+2. **Apply Formatting & Run Ring 2 Gate**:
    ```bash
    ./gradlew spotlessApply check -q --console=plain
    ```
-- **If `wiremock-extension-casual` was modified**: Also run the 3-node 2PC/MitM integration suite:
+- **If `wiremock-extension-casual` was modified (Ring 3)**: Run the full outer loop including the 3-node 2PC/MitM integration suite:
   ```bash
-  ./gradlew :wiremock-extension-casual:quarkusIntegrationTest -q --console=plain
+  ./gradlew outerLoop -q --console=plain
   ```
 - **If `wiremock-extension-ui` static assets were modified**: Verify `syncDemoSite` keeps the static demo in sync without committing duplicate files if excluded by `.gitignore`.
 

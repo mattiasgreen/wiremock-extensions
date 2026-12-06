@@ -60,7 +60,7 @@ export function getRequestVerdict(req) {
       tooltip: 'Simulated by in-memory AST stateful engine (wiremock-extension-stateful)'
     };
   }
-  if (!req.wasMatched) {
+  if (!req['wasMatched']) {
     return {
       key: 'unmatched',
       type: 'unmatched',

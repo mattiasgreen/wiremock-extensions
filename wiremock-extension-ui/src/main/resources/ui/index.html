@@ -4,31 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>WireMock Console</title>
-  <script>
-    if (window.location.pathname.endsWith('/ui')) {
-      window.location.replace(window.location.pathname + '/' + window.location.search + window.location.hash);
-    }
-    (function() {
-      try {
-        var params = new URLSearchParams(window.location.search || '');
-        var target = params.get('wiremock') || params.get('target');
-        if (!target && window.location.hash && window.location.hash.includes('?')) {
-          var hashParams = new URLSearchParams(window.location.hash.split('?')[1]);
-          target = hashParams.get('wiremock') || hashParams.get('target');
-        }
-        var uri = target ? target.trim().replace(/\/+$/, '') : '';
-        if (!uri && window.location && window.location.origin && window.location.origin !== 'null') {
-          var prefix = window.location.pathname.includes('/__admin/ui')
-            ? window.location.pathname.substring(0, window.location.pathname.indexOf('/__admin/ui'))
-            : '';
-          uri = (window.location.origin + prefix).replace(/\/+$/, '');
-        }
-        if (uri) {
-          document.title = 'WMC - ' + uri;
-        }
-      } catch (e) {}
-    })();
-  </script>
+  <script src="boot-title.js"></script>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -39,7 +15,7 @@
         <h1>WireMock <span class="brand-title">Console</span></h1>
         <span id="app-version-badge" class="brand-version-badge" title="WireMock Extensions Version and Git Branch">v1.2.0</span>
       </div>
-      <nav class="nav-tabs" role="tablist">
+      <div class="nav-tabs" role="tablist">
         <button class="tab nav-tab active" data-tab="tab-stub-detail" role="tab" id="nav-tab-stubs" data-testid="nav-tab-stubs">
           <span class="tab-icon">📋</span> Stubs <span id="stat-stubs" class="nav-badge">0</span>
         </button>
@@ -56,8 +32,9 @@
         <button class="tab nav-tab" data-tab="tab-netem" role="tab" id="nav-tab-netem" data-testid="nav-tab-netem">
           <span class="tab-icon">📶</span> TCP NetEm <span id="stat-netem-toxics" class="nav-badge">0</span>
         </button>
-      </nav>
+      </div>
       <div class="nav-actions">
+        <button id="btn-copy-diagnostics" class="btn btn-secondary btn-sm" data-testid="btn-copy-diagnostics" title="Copy anonymized diagnostic report to clipboard">🩺 Diagnostics</button>
         <button id="btn-target-host" class="btn btn-secondary btn-target-host" data-testid="btn-target-host" title="Configure WireMock Target Server">
           <span class="target-host-dot" id="target-host-dot"></span>
           <span id="target-host-label">Target: (same-origin)</span>
@@ -68,6 +45,10 @@
         <a href="../metrics/prometheus" target="_blank" class="btn btn-link" id="link-metrics" title="Open Prometheus Metrics">📊 Metrics</a>
       </div>
     </header>
+    <div id="global-error-banner" class="hidden" role="alert" style="background: rgba(239, 68, 68, 0.15); border-bottom: 1px solid var(--status-5xx); color: var(--text-main); padding: 6px 16px; font-size: 0.82rem; display: flex; justify-content: space-between; align-items: center; gap: 12px;">
+      <span id="global-error-message"></span>
+      <button id="btn-dismiss-global-error" class="btn btn-secondary btn-sm" type="button">Dismiss</button>
+    </div>
 
     <main class="main-container" data-active-tab="tab-stub-detail">
       <!-- Sidebar / Stub List (Persistent for Stubs Explorer & HTTP Tester) -->
@@ -849,21 +830,21 @@
           <div style="display: flex; flex-direction: column; gap: 6px;">
             <label class="checkbox-label" style="align-items: flex-start; gap: 8px; cursor: pointer;">
               <input type="radio" name="target-strategy" id="radio-strategy-proxy" value="proxy" checked style="margin-top: 2px;" data-testid="radio-strategy-proxy">
-              <div>
-                <div style="font-weight: 500; font-size: 0.82rem;">Proxy via Gateway Headers (CORS-free, Recommended)</div>
-                <div style="font-size: 0.74rem; color: var(--text-muted);">
+              <span>
+                <span style="display: block; font-weight: 500; font-size: 0.82rem;">Proxy via Gateway Headers (CORS-free, Recommended)</span>
+                <span style="display: block; font-size: 0.74rem; color: var(--text-muted);">
                   Browser requests stay relative to console; forwarded upstream using <code>X-Forwarded-*</code> headers.
-                </div>
-              </div>
+                </span>
+              </span>
             </label>
             <label class="checkbox-label" style="align-items: flex-start; gap: 8px; cursor: pointer;">
               <input type="radio" name="target-strategy" id="radio-strategy-direct" value="direct" style="margin-top: 2px;" data-testid="radio-strategy-direct">
-              <div>
-                <div style="font-weight: 500; font-size: 0.82rem;">Direct Browser Request (CORS Required)</div>
-                <div style="font-size: 0.74rem; color: var(--text-muted);">
+              <span>
+                <span style="display: block; font-weight: 500; font-size: 0.82rem;">Direct Browser Request (CORS Required)</span>
+                <span style="display: block; font-size: 0.74rem; color: var(--text-muted);">
                   Browser sends cross-origin requests directly to target URL. Remote instance must have CORS enabled.
-                </div>
-              </div>
+                </span>
+              </span>
             </label>
           </div>
         </div>
@@ -1007,6 +988,7 @@
         <button id="btn-netem-submit-toxic" class="btn btn-primary">➕ Inject Impairment</button>
       </div>
     </div>
+  </div>
   </div>
 
   <script type="module" src="app.js"></script>

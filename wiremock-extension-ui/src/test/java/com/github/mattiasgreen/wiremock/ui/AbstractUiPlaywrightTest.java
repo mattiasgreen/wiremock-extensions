@@ -39,6 +39,19 @@ public abstract class AbstractUiPlaywrightTest {
     protected static final List<String> pageErrors = Collections.synchronizedList(new ArrayList<>());
     protected static final List<String> httpErrors = Collections.synchronizedList(new ArrayList<>());
 
+    protected boolean failOnConsoleErrors = true;
+    protected boolean failOnPageErrors = true;
+    protected boolean failOnHttpErrors = true;
+    protected final List<String> expectedErrorSubstrings = Collections.synchronizedList(new ArrayList<>());
+
+    protected void expectErrorMatching(String substring) {
+        expectedErrorSubstrings.add(substring);
+    }
+
+    private boolean isExpectedError(String text) {
+        return expectedErrorSubstrings.stream().anyMatch(text::contains);
+    }
+
     private static boolean initialized = false;
 
     static synchronized Browser getSharedBrowser() {
@@ -96,6 +109,10 @@ public abstract class AbstractUiPlaywrightTest {
         consoleErrors.clear();
         pageErrors.clear();
         httpErrors.clear();
+        failOnConsoleErrors = true;
+        failOnPageErrors = true;
+        failOnHttpErrors = true;
+        expectedErrorSubstrings.clear();
 
         context = browser.newContext(
                 new Browser.NewContextOptions().setPermissions(List.of("clipboard-read", "clipboard-write")));
@@ -131,11 +148,26 @@ public abstract class AbstractUiPlaywrightTest {
 
     @AfterEach
     void tearDownEach() {
+        List<String> capturedPageErrors =
+                pageErrors.stream().filter(e -> !isExpectedError(e)).toList();
+        List<String> capturedConsoleErrors =
+                consoleErrors.stream().filter(e -> !isExpectedError(e)).toList();
+        List<String> capturedHttpErrors =
+                httpErrors.stream().filter(e -> !isExpectedError(e)).toList();
         if (context != null) {
             context.close();
             context = null;
         }
         resetDefaultStubs();
+        if (failOnPageErrors && !capturedPageErrors.isEmpty()) {
+            throw new AssertionError("Uncaught browser page errors: " + capturedPageErrors);
+        }
+        if (failOnConsoleErrors && !capturedConsoleErrors.isEmpty()) {
+            throw new AssertionError("Browser console errors: " + capturedConsoleErrors);
+        }
+        if (failOnHttpErrors && !capturedHttpErrors.isEmpty()) {
+            throw new AssertionError("Unexpected browser HTTP >= 400 responses: " + capturedHttpErrors);
+        }
     }
 
     protected static void resetDefaultStubs() {

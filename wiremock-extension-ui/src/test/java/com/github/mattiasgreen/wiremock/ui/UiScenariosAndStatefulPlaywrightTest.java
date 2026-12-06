@@ -169,6 +169,7 @@ public class UiScenariosAndStatefulPlaywrightTest extends AbstractUiPlaywrightTe
     @Test
     @DisplayName("Scenario 25: Stateful invariant violation returns 409 and traces in Request Journal")
     void testDynamicStubInvariantViolationInJournal() {
+        expectErrorMatching("409");
         stateEngine.registerGlobalModel(createCasesModel());
 
         page.navigate(wireMockServer.baseUrl() + "/__admin/ui/#tester");
@@ -341,6 +342,7 @@ public class UiScenariosAndStatefulPlaywrightTest extends AbstractUiPlaywrightTe
     @Test
     @DisplayName("Scenario 27: Graceful degradation on remote WireMock lacking custom extensions")
     void testGracefulDegradationOnVanillaWireMock() {
+        expectErrorMatching("/__admin/ui/api/requests");
         WireMockServer vanillaServer =
                 new WireMockServer(WireMockConfiguration.options().dynamicPort());
         vanillaServer.start();

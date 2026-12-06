@@ -230,8 +230,10 @@ public class UiNetEmPlaywrightTest {
 
         // Submit toxic
         page.locator("#btn-netem-submit-toxic").click();
-        page.waitForFunction(
-                "() => document.getElementById('netem-add-toxic-modal') && document.getElementById('netem-add-toxic-modal').classList.contains('hidden')");
+        page.waitForSelector(
+                "#netem-add-toxic-modal.hidden",
+                new Page.WaitForSelectorOptions()
+                        .setState(com.microsoft.playwright.options.WaitForSelectorState.ATTACHED));
 
         // Card should be present with Scoped and IP badges
         page.waitForSelector(".netem-toxic-card[data-toxic-name='custom-pattern-test']");

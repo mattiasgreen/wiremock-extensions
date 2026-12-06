@@ -192,7 +192,7 @@ export function loadJournal() {
   const verdict = state.journalVerdictFilter || 'all';
 
   const params = new URLSearchParams();
-  params.set('limit', limit);
+  params.set('limit', String(limit));
   if (q) params.set('q', q);
   if (verdict && verdict !== 'all') params.set('verdict', verdict);
   if (unmatchedOnly) params.set('unmatched', 'true');

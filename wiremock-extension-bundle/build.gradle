@@ -21,6 +21,7 @@ dependencies {
 
     standaloneRuntime libs.wiremock
     standaloneRuntime libs.logback.classic
+    testImplementation libs.archunit.junit5
 }
 
 application {

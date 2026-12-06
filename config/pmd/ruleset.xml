@@ -1,0 +1,40 @@
+<?xml version="1.0"?>
+<ruleset name="WireMock Extensions PMD Ratchet Rules"
+         xmlns="http://pmd.sourceforge.net/ruleset/2.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://pmd.sourceforge.net/ruleset/2.0.0 https://pmd.sourceforge.io/ruleset_2_0_0.xsd">
+    <description>High-signal dead-code, empty-catch, and outward Humble Shell complexity ratchet (zero formatting noise).</description>
+
+    <rule ref="category/java/bestpractices.xml/UnusedLocalVariable"/>
+    <rule ref="category/java/bestpractices.xml/UnusedPrivateField"/>
+    <rule ref="category/java/bestpractices.xml/UnusedPrivateMethod"/>
+    <rule ref="category/java/errorprone.xml/EmptyCatchBlock">
+        <properties>
+            <property name="allowCommentedBlocks" value="true"/>
+        </properties>
+    </rule>
+
+    <!--
+        Outward Humble Shell Complexity Ratchet:
+        All NEW and currently-compliant classes are strictly enforced at CognitiveComplexity <= 15
+        and CyclomaticComplexity <= 12. The 30 pre-existing legacy classes below are frozen until
+        burned down via TODO.md (Factory Stack Ratchet Burn-Down Backlog).
+    -->
+    <rule ref="category/java/design.xml/CognitiveComplexity">
+        <properties>
+            <property name="reportLevel" value="15"/>
+            <property name="violationSuppressXPath" value="//ClassDeclaration[@SimpleName=('AstEvaluator','AstMutator','CasualServer','CasualWireMockGateway','JournalFilterService','JournalQueryMatcher','JsonLoggingListener','MdcRequestFilter','MiniJson','NetEmCircularJournal','NetEmImpairment','NetEmPipe','NetEmPreset','NetEmStubListener','NetEmToxicConfig','OpenApiAdminEndpoint','OpenApiSpecInspector','OpenApiStubGenerator','OtelMetricsListener','OtelMetricsRegistry','OtelTracingListener','ProductPortalServer','SchemaDataSynthesizer','StateEngine','StatefulAdminEndpoint','StubLifecycleAdminEndpoint','TcpNetEmAdminEndpoint','UiAdminApiEndpoint','UpstreamBackendServer','WireMockCli','WireMockConsoleProxy')]"/>
+        </properties>
+    </rule>
+    <rule ref="category/java/design.xml/CyclomaticComplexity">
+        <properties>
+            <property name="methodReportLevel" value="12"/>
+            <property name="violationSuppressXPath" value="//ClassDeclaration[@SimpleName=('AstEvaluator','AstMutator','CasualServer','CasualWireMockGateway','JournalFilterService','JournalQueryMatcher','JsonLoggingListener','MdcRequestFilter','MiniJson','NetEmCircularJournal','NetEmImpairment','NetEmPipe','NetEmPreset','NetEmStubListener','NetEmToxicConfig','OpenApiAdminEndpoint','OpenApiSpecInspector','OpenApiStubGenerator','OtelMetricsListener','OtelMetricsRegistry','OtelTracingListener','ProductPortalServer','SchemaDataSynthesizer','StateEngine','StatefulAdminEndpoint','StubLifecycleAdminEndpoint','TcpNetEmAdminEndpoint','UiAdminApiEndpoint','UpstreamBackendServer','WireMockCli','WireMockConsoleProxy')]"/>
+        </properties>
+    </rule>
+    <rule ref="category/java/design.xml/ExcessiveParameterList">
+        <properties>
+            <property name="minimum" value="12"/>
+        </properties>
+    </rule>
+</ruleset>

@@ -220,3 +220,18 @@ These stories define the **inviolable acceptance criteria** for any client front
 - **Then** the gateway forwards the request transparently over TCP to the upstream domain, captures recordable responses as WireMock stubs (`recordStubs: true`), and fails fast with actionable diagnostic hints if the upstream call exceeds the timeout (default 4s).
 - **When** an unsupported frame or connection drop occurs.
 - **Then** the gateway fails fast and closes the TCP channel immediately (`ctx.close()`) to avoid client-side hangs.
+
+
+---
+
+## 9. Golden Path Provenance & Anonymized Diagnostic Export
+
+### 9.1 Build & Runtime Provenance
+- **Backend (`GET /__admin/ui/version`):** Returns JSON `{ version, commit, branch, buildTimestamp, javaVersion, osName }` resolved from build-time generated `build-provenance.properties` (zero runtime `git` subprocesses).
+- **Web Console (`#app-version-badge`):** Fetches `/__admin/ui/version` on startup and displays `v<version> · <commit>` with full provenance in the tooltip.
+- **CLI (`wm --version`):** Prints version, JDK version, and OS name.
+
+### 9.2 Fail-Loud Unhandled Capture & 1-Click Anonymized Diagnostic Export
+- **Global Capture:** The Web Console registers `window.addEventListener('error', ...)` and `window.addEventListener('unhandledrejection', ...)`, appending entries to a bounded pure-core ring-buffer (`modules/core/diagnostics.js`) and surfacing a non-blocking dismissible banner (`#global-error-banner`).
+- **1-Click Export (`#btn-copy-diagnostics`):** Copies a self-contained JSON diagnostic bundle (`provenance`, `route`, `recentEvents`, `recentErrors`, `generatedAt`) to the clipboard after passing through the pure redaction filter.
+- **STRIDE Redaction Contract:** Strips `Bearer`/`Basic` credentials, `Authorization`/`Cookie`/`X-Api-Key` header values, sensitive query parameters (`token`, `apiKey`, `secret`, `password`, `key`), IPv4 addresses, and local OS home directory paths (`/Users/<name>`, `/home/<name>`, `C:\Users\<name>`).

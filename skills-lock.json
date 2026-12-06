@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "skills": {
+    "adopt-factory-stack": {
+      "source": "mattiasgreen/base",
+      "sourceType": "github",
+      "sourceUrl": "https://github.com/mattiasgreen/base",
+      "path": "skills/adopt-factory-stack",
+      "commit": "e1d5d8b88770578b26a48a815f0e735bd08aad23"
+    },
+    "frontend-vanilla-es6": {
+      "source": "mattiasgreen/base",
+      "sourceType": "github",
+      "sourceUrl": "https://github.com/mattiasgreen/base",
+      "path": "skills/frontend-vanilla-es6",
+      "commit": "e1d5d8b88770578b26a48a815f0e735bd08aad23"
+    }
+  }
+}

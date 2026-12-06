@@ -4,9 +4,21 @@ Global guidelines, architecture topology, and workflows for autonomous coding ag
 
 ---
 
-## 1. Core Architecture & Subproject Topology
+## 1. Reference Pointers & Precedence
 
-`wiremock-extensions` is a modular suite of production extensions for WireMock Standalone (JDK 21).
+- **Domain vocabulary:** Read [`GLOSSARY.md`](GLOSSARY.md) before naming types, modules, Admin API fields, CLI flags, or UI labels; use canonical terms and avoid listed synonyms.
+- **Architectural decisions:** Read [`docs/adr/`](docs/adr/0001-wiremock-extension-architecture.md) before proposing structural refactors. **`AGENTS.md`, `CODING_STANDARDS.md`, `GLOSSARY.md`, and `docs/adr/` always take precedence over generic agent skill heuristics** (e.g., `/improve-codebase-architecture` or `/code-review`).
+- **Judgement-call standards:** Read [`CODING_STANDARDS.md`](CODING_STANDARDS.md) during implementation and `/code-review` (DMMF/Statechart overrides, Humble Shell Law, Anti-`if` Bug-Fix Law, Spec-to-Verification Parity).
+
+---
+
+## 2. Core Architecture & Subproject Topology
+
+`wiremock-extensions` is a modular suite of production extensions for WireMock Standalone (**JDK 21**; JEP 330 for `wiremock-cli`; minimal runtime deps for extension libraries — do **not** apply JEP 458 zero-dep runtime rules to extension library modules).
+
+**Macro-Architecture (`docs/adr/0001`):** DMMF + FCIS + Hexagonal + **The Humble Shell Law (~100% Pure Core)**:
+- **Pure Core (`..core..`, `stateful/ast`, `stateful/engine`, `netem/model`, `netem/matcher`, `ui/Journal*`, `ui/modules/core/`):** ~100% of business logic, branching decisions, validation rules, and state transitions (`step(State, Event) -> (NextState, List<Effect>)`). Immutable ADTs (`sealed interface` + `record`, zero `null`, zero I/O, zero ambient clocks/randomness, zero logging).
+- **Humble Shells & Adapters (`AdminApiExtension`, `ServeEventListener`, `ResponseTransformerV2`, `WireMockCli`, `WireMockConsoleProxy`, `web/shell/`):** Zero domain conditionals, zero state transitions, zero scattered mutable domain fields. Strictly: parse edge input → invoke pure `core/` → swap immutable `State` ref & execute `Effect`s → serialize/render output.
 
 | Subproject | Responsibility | Primary Extension Points | Scoped Guide |
 | :--- | :--- | :--- | :--- |
@@ -23,58 +35,56 @@ Global guidelines, architecture topology, and workflows for autonomous coding ag
 
 ---
 
-## 2. Inviolable Constraints
+## 3. Inviolable Constraints
 
 1. **Zero NPM / Zero JS Bundlers (`wiremock-extension-ui`)**:
-   - Pure Vanilla ES6 modules (`import` / `export`), HTML, and CSS. **NEVER** introduce `package.json`, `npm`, `yarn`, `pnpm`, Webpack, Vite, or external CDN links. See [`wiremock-extension-ui/AGENTS.md`](wiremock-extension-ui/AGENTS.md).
+   - Pure Vanilla ES6 modules (`import` / `export`), HTML, and CSS. **NEVER** introduce `package.json`, `npm`, `yarn`, `pnpm`, Webpack, Vite, or external CDN links. See [`wiremock-extension-ui/AGENTS.md`](wiremock-extension-ui/AGENTS.md) and `.agents/skills/frontend-vanilla-es6/SKILL.md`.
 2. **Terse Documentation & Token Hygiene**:
    - Keep comments concise and focused on contracts, input/output types, DOM IDs, and Admin API routes.
-   - **NEVER view or hand-edit `CHANGELOG.md`** (managed automatically by `release-please`).
+   - **NEVER view or hand-edit `CHANGELOG.md`** or `gradle.properties` version (managed automatically by `release-please`).
    - Always pass `-q --console=plain` to `./gradlew` commands during inner-loop work to minimize console log token bloat.
-3. **Static Security & Defect Gate Before Formatting (SpotBugs + FindSecBugs, then Spotless)**:
-   - Always prioritize semantic correctness and security before aesthetics.
-   - Run `./gradlew :<module>:spotbugsMain` (`ignoreFailures = false`) and tests *before* running `./gradlew spotlessApply`.
-   - Never format code that still has failing tests, unhandled exceptions, or SpotBugs defect violations.
-   - Always use explicit `Locale.ROOT` on case conversions (`toLowerCase(Locale.ROOT)`).
-   - Always sanitize potential CRLF (`\r`, `\n`) characters before logging dynamic inputs.
-   - Always load classpath resources via static class literals (`MyClass.class.getResourceAsStream(...)`), never `getClass()`.
+3. **Semantics & Security Before Formatting (SpotBugs + FindSecBugs, then Spotless)**:
+   - Always run static defect/security gates (`lint` / `spotbugsMain`) and tests *before* running `./gradlew spotlessApply`.
+   - Never format code that still has failing tests, unhandled exceptions, or static analysis violations.
 4. **Strict Zero-Credential-Inspection & No-Circumvention Policy**:
    - **NEVER** extract, dump, or query credentials, tokens, passwords, or secrets (`git credential fill`, OS keychains, `~/.ssh`, `~/.git-credentials`, `~/.netrc`, `~/.aws`, `~/.config/gh`, or environment secret dumps).
    - If a remote resource returns `401` or `403`, reproduce locally or ask the user for the log snippet.
 
 ---
 
-## 3. Fast Inner-Loop vs. Outer-Loop Workflow
+## 4. First-Pass-Green Cheat-Sheet (Avoid Linter Loops)
 
-- **Never run full multi-module `./gradlew check` or unfiltered E2E suites during active code edits.**
-- **Inner Loop (Sub-5s to 10s)**:
-  - Backend / Java / Casual: `./gradlew :<module>:test --tests "ClassName.methodName" -q --console=plain`
-  - UI Static Contract & ES6 Unit Tests: `./gradlew :wiremock-extension-ui:test --tests "UiAssetAndContractTest" --tests "UiModuleUnitTest" -q --console=plain`
-  - UI Targeted Playwright Scenario: `./gradlew :wiremock-extension-ui:test --tests "Ui*PlaywrightTest.testMethodName" -q --console=plain`
-  - Developer CLI & Proxy: `./gradlew :wiremock-cli:test --tests "WireMockCliTest.shouldEvaluateStubExpressions" -q --console=plain`
-  - Instant CLI Run (0s compile): `./wiremock-cli/bin/wm info` or `java wiremock-cli/WireMockCli.java stubs`
-  - Instant Console Proxy Run (0s compile): `./wiremock-cli/bin/wm proxy` or `java wiremock-cli/WireMockConsoleProxy.java`
-- **Pre-Commit Verification & Gate (Ordered: Semantics -> Polish)**:
-  1. **Defects & Tests First**: Verify bytecode correctness and static defects before touching source formatting:
-     ```bash
-     ./gradlew :<module>:spotbugsMain :<module>:test -q --console=plain
-     ```
-  2. **Format & Final Gate**: Once code is semantically verified, format and run the outer gate:
-     ```bash
-     ./gradlew spotlessApply check -q --console=plain
-     ```
+- **Compiler (`-Xlint:all -Werror`):** Zero unused imports, raw types, or unchecked casts; keep JDK 21 source compatibility.
+- **SpotBugs / FindSecBugs:** Always pass `Locale.ROOT` (`toLowerCase(Locale.ROOT)`), sanitize `\r`/`\n` before logging dynamic strings, load classpath resources via static class literals (`MyClass.class.getResourceAsStream(...)`, never `getClass()`).
+- **Humble Shell & Pure Core:** Put all domain branching, validation, and state transitions in pure `core/` (`sealed interface` + `record`, zero I/O/clocks/logging). Keep WireMock endpoints, listeners, CLI, and `web/shell/` strictly to parse → call `core/` → swap/interpret → render.
+- **Closure JSDoc (`wiremock-extension-ui/src/main/resources/ui/**/*.js`):** Use Closure syntax (`!Array<T>`, `!Object<string, T>`, `?number`, `{{ prop: (T|undefined) }=}`, `function(!T): void`) — never TypeScript syntax (`T[]`, `Record<>`, `prop?: T`). Narrow `event.target instanceof Node`; prefer `textContent` or `escapeHtml(...)`; zero new `alert()`/`confirm()`.
 
 ---
 
-## 4. Subagent Delegation & On-Demand Skills
+## 5. Concentric Verification Rings (Smallest-Scope-First)
+
+Always run the **tightest ring** that covers your edit. **Never run Ring 3 E2E suites or full `./gradlew check` during active code edits.** Always pass `-q --console=plain`.
+
+| Ring | Trigger | Command |
+| :--- | :--- | :--- |
+| **Ring 0 — Micro / Edit Loop** | Every edit / TDD step (`< 5s`) | Backend: `./gradlew :<module>:test --tests "ClassName.methodName" -q --console=plain`<br>UI contracts & unit: `./gradlew :wiremock-extension-ui:fastTest -q --console=plain`<br>UI targeted E2E: `./gradlew :wiremock-extension-ui:test --tests "Ui*PlaywrightTest.testMethodName" -q --console=plain`<br>CLI instant run: `./wiremock-cli/bin/wm info` or `java wiremock-cli/WireMockCli.java stubs` |
+| **Ring 1 — Fast Local Gate** | Feature slice or refactor complete (`5–15s`) | `./gradlew fastCheck -q --console=plain` *(incremental `lint` + Level 1–2 `fastTest` + `spotlessCheck`; zero Playwright browsers or Quarkus containers)* |
+| **Ring 2 — Pre-Commit / Ticket Gate** | Ticket complete / ready to commit | 1. `./gradlew lint fastTest -q --console=plain`<br>2. `./gradlew spotlessApply check -q --console=plain` *(adds Playwright E2E + `javadoc` + `spotlessCheck`)* |
+| **Ring 3 — Pre-Merge / CI Gate** | PR open / merge to `main` | `./gradlew outerLoop -q --console=plain` *(runs full `check` + `:wiremock-extension-casual:quarkusIntegrationTest`)* |
+
+---
+
+## 6. Subagent Delegation & On-Demand Skills
 
 - **Token-Smart Subagent Usage**:
   - Delegate broad codebase searches or inspection of large test/HTML files (>30 KB) to the `research` subagent (`Model: "flash"`) so raw file dumps do not bloat the main planner context.
   - Use concurrent `self` subagents for independent parallel tasks (e.g., updating `docs/spec/` documentation while running module verification tests).
 - **On-Demand Workspace Skills (`.agents/skills/`)**:
-  - **`feature-pr-lifecycle`**: Activate when creating, verifying, opening PRs, monitoring CI, and merging feature branches to `main`.
-  - **`release-and-media`**: Activate when managing release-please PR approvals, tracking releases, and publishing zero-bloat demo video assets.
-  - **`ux-audit-and-snapshots`**: Activate when designing, modifying, or reviewing UI features (5-Phase Senior Loop, `captureUiSnapshots`, multimodal inspection, and 5 Lenses UX review).
-  - **`pr-and-release-prep`**: Activate before committing, creating a PR, or checking `release-please` / Maven Central readiness.
-  - **`demo-video-recording`**: Activate when recording animated GIFs, pitch deck screenshots, or Playwright WebM video tours.
-  - **`casual-upstream-sync`**: Activate when modifying `se.laz.casual.*` protocol classes in `wiremock-extension-casual`.
+  - **`adopt-factory-stack`**: Audit and adopt `mattiasgreen/base` guardrails incrementally as a brownfield ratchet.
+  - **`frontend-vanilla-es6`**: First-pass-green guide for Zero-NPM Vanilla ES6, MVU, `RemoteData`, Closure JSDoc, and DOM/XSS/a11y invariants.
+  - **`feature-pr-lifecycle`**: Create, verify, open PRs, monitor CI, and squash-merge feature branches to `main` using `gh`.
+  - **`release-and-media`**: Manage release-please PR approvals, track releases, and publish zero-bloat demo video assets.
+  - **`ux-audit-and-snapshots`**: Design, modify, or review UI features (5-Phase Senior Loop, `captureUiSnapshots`, multimodal inspection, and 5 Lenses UX review).
+  - **`pr-and-release-prep`**: Pre-commit/PR checklist, `release-please` / Maven Central readiness, and PR summary generation.
+  - **`demo-video-recording`**: Record animated GIFs, pitch deck screenshots, or Playwright WebM video tours.
+  - **`casual-upstream-sync`**: Modify `se.laz.casual.*` protocol classes in `wiremock-extension-casual`.

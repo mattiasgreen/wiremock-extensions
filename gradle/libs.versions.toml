@@ -15,6 +15,10 @@ swagger-parser = "2.1.25"
 resilience4j = "2.2.0"
 spotbugs-plugin = "6.1.7"
 findsecbugs = "1.14.0"
+closure-compiler = "v20250407"
+nu-validator = "20.7.2"
+archunit = "1.4.1"
+axe-core = "4.10.2"
 casual = "3.4.0"
 netty = "4.1.121.Final"
 
@@ -49,6 +53,11 @@ prometheus-metrics-exporter-common = { module = "io.prometheus:prometheus-metric
 prometheus-metrics-exposition-formats = { module = "io.prometheus:prometheus-metrics-exposition-formats", version.ref = "prometheus" }
 swagger-parser = { module = "io.swagger.parser.v3:swagger-parser", version.ref = "swagger-parser" }
 findsecbugs-plugin = { module = "com.h3xstream.findsecbugs:findsecbugs-plugin", version.ref = "findsecbugs" }
+closure-compiler = { module = "com.google.javascript:closure-compiler", version.ref = "closure-compiler" }
+nu-validator = { module = "nu.validator:validator", version.ref = "nu-validator" }
+archunit-junit5 = { module = "com.tngtech.archunit:archunit-junit5", version.ref = "archunit" }
+axe-core-playwright = { module = "com.deque.html.axe-core:playwright", version.ref = "axe-core" }
 
 [plugins]
 spotbugs = { id = "com.github.spotbugs", version.ref = "spotbugs-plugin" }
+pitest = { id = "info.solidsoft.pitest", version = "1.19.0-rc.1" }

@@ -1,5 +1,6 @@
 package com.github.mattiasgreen.wiremock.ui;
 
+import com.github.mattiasgreen.wiremock.ui.core.BuildProvenance;
 import com.github.tomakehurst.wiremock.admin.Router;
 import com.github.tomakehurst.wiremock.client.ResponseDefinitionBuilder;
 import com.github.tomakehurst.wiremock.common.Json;
@@ -18,10 +19,14 @@ import java.time.Instant;
 import java.time.format.DateTimeParseException;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 
 public class UiAdminApiEndpoint implements AdminApiExtension {
 
     public static final String EXTENSION_NAME = "ui-admin-endpoint";
+
+    private static final String UI_CSP_HEADER =
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' http: https:";
 
     private static final List<String> DEV_ROOT_CANDIDATES = List.of(
             System.getProperty("wiremock.ui.dev.staticDir", ""),
@@ -58,6 +63,10 @@ public class UiAdminApiEndpoint implements AdminApiExtension {
                 RequestMethod.GET,
                 "/ui/modules/{module}",
                 (admin, serveEvent, pathParams) -> serveResource("/ui/modules/" + pathParams.get("module")));
+        router.add(
+                RequestMethod.GET,
+                "/ui/modules/core/{module}",
+                (admin, serveEvent, pathParams) -> serveResource("/ui/modules/core/" + pathParams.get("module")));
     }
 
     private ResponseDefinition serveJournalRequests(Admin admin, ServeEvent serveEvent) {
@@ -135,47 +144,30 @@ public class UiAdminApiEndpoint implements AdminApiExtension {
         }
     }
 
+    private static final BuildProvenance BUILD_PROVENANCE = loadBuildProvenance();
+
     private ResponseDefinition serveVersionInfo() {
-        String version = resolveVersion();
-        String commit = resolveGitCommit();
-        String branch = resolveGitBranch();
-        String json =
-                String.format("{\"version\":\"%s\",\"commit\":\"%s\",\"branch\":\"%s\"}", version, commit, branch);
         return ResponseDefinitionBuilder.responseDefinition()
                 .withStatus(200)
                 .withHeader("Content-Type", "application/json; charset=utf-8")
                 .withHeader("Cache-Control", "no-cache, no-store, must-revalidate")
-                .withBody(json)
+                .withHeader("X-Content-Type-Options", "nosniff")
+                .withBody(Json.write(BUILD_PROVENANCE.toMap()))
                 .build();
     }
 
-    private String resolveVersion() {
-        String ver = getClass().getPackage().getImplementationVersion();
-        return (ver != null && !ver.isBlank()) ? ver : "1.2.0";
-    }
-
-    private String resolveGitCommit() {
-        try {
-            Process process = new ProcessBuilder("git", "rev-parse", "--short", "HEAD").start();
-            String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8).trim();
-            if (!output.isBlank() && !output.contains("fatal")) {
-                return output;
+    private static BuildProvenance loadBuildProvenance() {
+        Properties props = new Properties();
+        try (InputStream in = UiAdminApiEndpoint.class.getResourceAsStream("/ui/build-provenance.properties")) {
+            if (in != null) {
+                props.load(in);
             }
-        } catch (IOException | RuntimeException ignored) {
+        } catch (IOException ignored) {
+            // Fallback to UNKNOWN fields handled by BuildProvenance
         }
-        return "27d3381";
-    }
-
-    private String resolveGitBranch() {
-        try {
-            Process process = new ProcessBuilder("git", "rev-parse", "--abbrev-ref", "HEAD").start();
-            String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8).trim();
-            if (!output.isBlank() && !output.contains("fatal")) {
-                return output;
-            }
-        } catch (IOException | RuntimeException ignored) {
-        }
-        return "feat/openapi-proxy-recording";
+        String javaVersion = System.getProperty("java.version", BuildProvenance.UNKNOWN);
+        String osName = System.getProperty("os.name", BuildProvenance.UNKNOWN);
+        return BuildProvenance.fromProperties(props, javaVersion, osName);
     }
 
     private static String resolveContentType(String path) {
@@ -217,13 +209,18 @@ public class UiAdminApiEndpoint implements AdminApiExtension {
                 if (Files.isRegularFile(filePath)) {
                     try {
                         String content = Files.readString(filePath, StandardCharsets.UTF_8);
-                        return ResponseDefinitionBuilder.responseDefinition()
+                        ResponseDefinitionBuilder builder = ResponseDefinitionBuilder.responseDefinition()
                                 .withStatus(200)
                                 .withHeader("Content-Type", contentType)
                                 .withHeader("Cache-Control", "no-cache, no-store, must-revalidate")
+                                .withHeader("X-Content-Type-Options", "nosniff")
+                                .withHeader("Referrer-Policy", "no-referrer")
                                 .withHeader("X-Served-From", "dev-filesystem")
-                                .withBody(content)
-                                .build();
+                                .withBody(content);
+                        if (resourcePath.endsWith(".html")) {
+                            builder.withHeader("Content-Security-Policy", UI_CSP_HEADER);
+                        }
+                        return builder.build();
                     } catch (IOException e) {
                         return ResponseDefinitionBuilder.responseDefinition()
                                 .withStatus(500)
@@ -245,12 +242,17 @@ public class UiAdminApiEndpoint implements AdminApiExtension {
                         .build();
             }
             String content = new String(in.readAllBytes(), StandardCharsets.UTF_8);
-            return ResponseDefinitionBuilder.responseDefinition()
+            ResponseDefinitionBuilder builder = ResponseDefinitionBuilder.responseDefinition()
                     .withStatus(200)
                     .withHeader("Content-Type", contentType)
                     .withHeader("Cache-Control", "public, max-age=3600")
-                    .withBody(content)
-                    .build();
+                    .withHeader("X-Content-Type-Options", "nosniff")
+                    .withHeader("Referrer-Policy", "no-referrer")
+                    .withBody(content);
+            if (resourcePath.endsWith(".html")) {
+                builder.withHeader("Content-Security-Policy", UI_CSP_HEADER);
+            }
+            return builder.build();
         } catch (IOException e) {
             return ResponseDefinitionBuilder.responseDefinition()
                     .withStatus(500)

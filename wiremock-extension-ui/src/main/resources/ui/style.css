@@ -15,6 +15,12 @@
   --status-2xx: #10b981;
   --status-4xx: #f59e0b;
   --status-5xx: #ef4444;
+  --text-primary: var(--text-main);
+  --bg-hover: var(--bg-tertiary);
+  --bg-card: var(--bg-secondary);
+  --font-mono: 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace;
+  --color-success: var(--status-2xx);
+  --color-danger: var(--status-5xx);
 }
 
 * {

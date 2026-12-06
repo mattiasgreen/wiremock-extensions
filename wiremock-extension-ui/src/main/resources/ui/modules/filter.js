@@ -42,7 +42,7 @@ export function evaluateQuery(query, matcherFn) {
  * Extracts all searchable text values from an arbitrary object/value.
  * Converts strings, numbers, booleans, nested objects, and arrays into a lowercase string.
  *
- * @param {any} obj
+ * @param {*} obj
  * @returns {string} Lowercase concatenated searchable string
  */
 export function extractSearchableText(obj) {
@@ -62,10 +62,10 @@ export function extractSearchableText(obj) {
  * Searches standard fields (method, URL, name, tags, project, entity) as well as
  * deep attributes (request matchers, headers, queryParameters, bodyPatterns, response body, metadata).
  *
- * @param {object} stub The stub mapping object
+ * @param {!Object<string, *>} stub The stub mapping object
  * @param {string} query The raw filter string
- * @param {string} [stubUrl] Optional pre-extracted URL
- * @param {string} [stubProject] Optional project name
+ * @param {string=} stubUrl Optional pre-extracted URL
+ * @param {string=} stubProject Optional project name
  * @returns {boolean}
  */
 export function matchesStub(stub, query, stubUrl = '', stubProject = '') {
@@ -107,9 +107,10 @@ export function matchesStub(stub, query, stubUrl = '', stubProject = '') {
  * Searches standard fields (method, URL, status, stubName, entity) as well as
  * deep attributes (request headers, query params, request body, response body, response headers).
  *
- * @param {object} req The journal request serve event
+ * @param {!Object<string, *>} req The journal request serve event
  * @param {string} query The raw filter string
- * @param {string} [statefulEntity] Optional extracted stateful entity header
+ * @param {string=} statefulEntity Optional extracted stateful entity header
+ * @param {string=} resolution Optional resolution label
  * @returns {boolean}
  */
 export function matchesJournalEntry(req, query, statefulEntity = '', resolution = '') {
