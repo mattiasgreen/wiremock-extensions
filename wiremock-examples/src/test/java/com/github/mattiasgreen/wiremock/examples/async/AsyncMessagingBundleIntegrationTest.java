@@ -114,6 +114,12 @@ class AsyncMessagingBundleIntegrationTest {
             assertThat(records).hasSize(2);
             assertThat(records.get(0).value()).isEqualTo("{\"order\":\"ORD-1\"}");
             assertThat(records.get(1).value()).isEqualTo("{\"order\":\"ORD-2\"}");
+
+            // mediateInboundMessage runs on a virtual thread after Produce ACK; wait briefly for journal mediation
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+            while (asyncEngine.getMessagesConsumed() < 2L && System.nanoTime() < deadline) {
+                Thread.sleep(20);
+            }
             assertThat(asyncEngine.getMessagesConsumed()).isEqualTo(2L);
 
             // Verify authentic ServeEvents ingested into WireMock core RequestJournal
