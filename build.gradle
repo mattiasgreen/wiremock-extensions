@@ -282,9 +282,10 @@ tasks.register('pitestCore') {
 
 tasks.register('outerLoop') {
     group = 'verification'
-    description = 'Ring 3 pre-merge gate: full check (Playwright E2E + javadoc + spotless) and Casual Quarkus integration tests'
+    description = 'Ring 3 pre-merge gate: full check (Playwright E2E + javadoc + spotless), pitestCore, and Casual Quarkus integration tests'
     dependsOn subprojects.collect { it.tasks.named('check') },
             tasks.named('spotlessCheck'),
+            tasks.named('pitestCore'),
             project(':wiremock-extension-casual').tasks.named('quarkusIntegrationTest')
 }
 

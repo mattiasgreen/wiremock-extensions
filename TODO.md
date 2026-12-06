@@ -8,12 +8,12 @@ Comprehensive review of project structure, code style, architecture, and enginee
 
 Mechanical baselines frozen during the `mattiasgreen/base` brownfield adoption (`docs/adr/0001`). Burn these down incrementally as small, independent tickets — remove each item from its freeze list once clean:
 
-- [x] **UI-1a — Break all 12 ES6 circular imports & extract pure `modules/core/stub-helpers.js`:** `ContractRulesTest.es6ModuleGraphHasZeroCycles()` now passes with 0 cycles. *(Follow-up: full `state.js` MVU/`RemoteData` migration.)*
-- [x] **UI-2 — Eliminate all blocking `alert()`/`confirm()` dialogs:** Replaced all 25 calls with non-blocking `#toast-container` + `<dialog id="confirm-dialog">`; `ContractRulesTest.webJsNeverUsesBlockingAlertOrConfirm()` now enforces zero regressions.
+- [x] **UI-1 — Break all 12 ES6 circular imports & extract pure `modules/core/` (`stub-helpers.js`, `app-state.js` with `RemoteData`):** `ContractRulesTest.es6ModuleGraphHasZeroCycles()` passes with **0** cycles; `state.js` delegates URL/target/strategy/URI logic to pure `modules/core/app-state.js`.
+- [x] **UI-2 — Eliminate all blocking `alert()`/`confirm()` dialogs:** Replaced all 25 calls with non-blocking `#toast-container` + `<dialog id="confirm-dialog">`; `ContractRulesTest.webJsNeverUsesBlockingAlertOrConfirm()` enforces zero regressions.
 - [x] **UI-3 — Replace Closure bracket-access escape hatches with `@typedef` wire contracts:** Added `modules/core/types.js` and removed all `obj['prop']` workarounds in `journal.js`, `netem.js`, and `openapi.js`.
-- [x] **SHELL-1 — Shrink Admin API, CLI & Extension Humble Shells (PMD Complexity Burn-Down):** Shrunk PMD legacy complexity baseline from **31 → 4** classes (100% of `stateful`, `openapi`, `netem`, `json-logging`, `otel`, `cli`, and `ui` now enforced at `CognitiveComplexity <= 15` and `CyclomaticComplexity <= 12`). *(Remaining 4: `CasualServer`, `CasualWireMockGateway`, `ProductPortalServer`, `UpstreamBackendServer`.)*
-- [ ] **CORE-1 — Burn down remaining ArchUnit `archunit_store` pure-core baseline:** Remove the remaining frozen I/O/framework dependencies in `wiremock-extension-bundle/src/test/resources/archunit_store/`.
-- [x] **TEST-1 — Raise `stateful` & `ui.core` PITest mutation score to >= 85%:** `stateful` reached **96%** (threshold raised to 85%); `ui.core` reached **99%** (threshold raised to 85%). *(Follow-up: wire `pitestCore` into CI `outerLoop`.)*
+- [x] **SHELL-1 — Shrink Admin API, CLI, Casual, Examples & Extension Humble Shells (PMD Complexity Burn-Down):** Shrunk PMD legacy complexity baseline from **31 → 0** classes across all 10 modules (`CognitiveComplexity <= 15`, `CyclomaticComplexity <= 12` enforced everywhere with zero exemptions).
+- [x] **CORE-1 — Burn down ArchUnit `archunit_store` pure-core baseline to 0:** Extracted pure zero-`java.net` `CidrMatcher` in `netem.matcher` and moved `SourceIpMatcher` socket adapter to `netem.engine`; `archunit_store` now has **0 violations**.
+- [x] **TEST-1 — Raise `stateful` & `ui.core` PITest mutation score to >= 85% & wire `pitestCore` into `outerLoop`:** `stateful` reached **96%** (`85` threshold), `ui.core` reached **99%** (`85` threshold), and `pitestCore` is wired into Ring 3 `outerLoop`.
 - [ ] **BUILD-1 — Upgrade Spotless + `palantirJavaFormat` for JDK 25 daemon compatibility:** Upgrade Spotless (`7.0.2` → `8.x`) and `palantirJavaFormat` (`2.50.0` → JDK 25-compatible release) so local JDK 25 daemons run `fastCheck` without switching `JAVA_HOME` to JDK 21.
 
 ---

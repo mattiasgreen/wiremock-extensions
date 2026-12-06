@@ -1,9 +1,9 @@
 <?xml version="1.0"?>
-<ruleset name="WireMock Extensions PMD Ratchet Rules"
+<ruleset name="WireMock Extensions PMD Rules"
          xmlns="http://pmd.sourceforge.net/ruleset/2.0.0"
          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
          xsi:schemaLocation="http://pmd.sourceforge.net/ruleset/2.0.0 https://pmd.sourceforge.io/ruleset_2_0_0.xsd">
-    <description>High-signal dead-code, empty-catch, and outward Humble Shell complexity ratchet (zero formatting noise).</description>
+    <description>High-signal dead-code, empty-catch, and outward Humble Shell complexity rules (zero legacy exemptions).</description>
 
     <rule ref="category/java/bestpractices.xml/UnusedLocalVariable"/>
     <rule ref="category/java/bestpractices.xml/UnusedPrivateField"/>
@@ -13,22 +13,14 @@
             <property name="allowCommentedBlocks" value="true"/>
         </properties>
     </rule>
-
-    <!--
-        Outward Humble Shell Complexity Ratchet:
-        All NEW and currently-compliant classes are strictly enforced at CognitiveComplexity <= 15
-        and CyclomaticComplexity <= 12. Remaining 4 legacy classes (Casual + Examples) frozen until burned down via TODO.md.
-    -->
     <rule ref="category/java/design.xml/CognitiveComplexity">
         <properties>
             <property name="reportLevel" value="15"/>
-            <property name="violationSuppressXPath" value="//ClassDeclaration[@SimpleName=('CasualServer','CasualWireMockGateway','ProductPortalServer','UpstreamBackendServer')]"/>
         </properties>
     </rule>
     <rule ref="category/java/design.xml/CyclomaticComplexity">
         <properties>
             <property name="methodReportLevel" value="12"/>
-            <property name="violationSuppressXPath" value="//ClassDeclaration[@SimpleName=('CasualServer','CasualWireMockGateway','ProductPortalServer','UpstreamBackendServer')]"/>
         </properties>
     </rule>
     <rule ref="category/java/design.xml/ExcessiveParameterList">
