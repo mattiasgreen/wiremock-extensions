@@ -231,10 +231,10 @@ subprojects {
 
     tasks.register('fastTest', Test) {
         group = 'verification'
-        description = 'Ring 1 fast Level 1-2 unit and contract tests (excludes Playwright E2E and slow tags)'
+        description = 'Ring 1 fast Level 1-2 unit and contract tests (excludes Playwright E2E, FatJar smoke, and slow tags)'
         testClassesDirs = sourceSets.test.output.classesDirs
         classpath = sourceSets.test.runtimeClasspath
-        exclude '**/*PlaywrightTest.class'
+        exclude '**/*PlaywrightTest.class', '**/FatJarSmokeTest.class'
         useJUnitPlatform {
             excludeTags 'recording', 'pitch-deck', 'ui-snapshot', 'benchmark', 'e2e'
         }
