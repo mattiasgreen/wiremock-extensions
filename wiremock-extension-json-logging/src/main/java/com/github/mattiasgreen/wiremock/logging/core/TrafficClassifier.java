@@ -1,6 +1,7 @@
 package com.github.mattiasgreen.wiremock.logging.core;
 
 import java.util.Locale;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Pure classification helpers for structured WireMock traffic log events.
@@ -37,7 +38,7 @@ public final class TrafficClassifier {
         return "http";
     }
 
-    public static String firstNonBlank(String primary, String fallback) {
+    public static @Nullable String firstNonBlank(@Nullable String primary, @Nullable String fallback) {
         if (primary != null && !primary.isBlank()) {
             return primary;
         }

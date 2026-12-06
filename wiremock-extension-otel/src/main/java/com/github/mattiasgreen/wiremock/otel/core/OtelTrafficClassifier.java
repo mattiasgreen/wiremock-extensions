@@ -1,6 +1,7 @@
 package com.github.mattiasgreen.wiremock.otel.core;
 
 import java.util.Locale;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Pure classification and URL parsing helpers for OpenTelemetry metrics and spans.
@@ -12,10 +13,10 @@ public final class OtelTrafficClassifier {
     private OtelTrafficClassifier() {}
 
     public static String resolveProtocol(
-            String explicitProtocol,
+            @Nullable String explicitProtocol,
             boolean hasCasualServiceHeader,
-            String url,
-            String contentType,
+            @Nullable String url,
+            @Nullable String contentType,
             boolean hasGrpcServiceHeader) {
         if (explicitProtocol != null && !explicitProtocol.isBlank()) {
             return explicitProtocol.toLowerCase(Locale.ROOT);
@@ -29,7 +30,7 @@ public final class OtelTrafficClassifier {
         return "http";
     }
 
-    public static String resolveCasualRpcService(String casualServiceHeader, String url) {
+    public static @Nullable String resolveCasualRpcService(@Nullable String casualServiceHeader, @Nullable String url) {
         if (casualServiceHeader != null) {
             return casualServiceHeader;
         }
@@ -64,7 +65,7 @@ public final class OtelTrafficClassifier {
         return matched ? "stubbed" : "unmatched";
     }
 
-    public static String firstNonBlank(String primary, String fallback, String defaultValue) {
+    public static String firstNonBlank(@Nullable String primary, @Nullable String fallback, String defaultValue) {
         if (primary != null && !primary.isBlank()) {
             return primary;
         }
@@ -74,11 +75,11 @@ public final class OtelTrafficClassifier {
         return defaultValue;
     }
 
-    public static String nonBlankOrDefault(String value, String defaultValue) {
+    public static String nonBlankOrDefault(@Nullable String value, String defaultValue) {
         return value != null && !value.isBlank() ? value : defaultValue;
     }
 
-    public static String sanitizeSpanPath(String rawUrl) {
+    public static String sanitizeSpanPath(@Nullable String rawUrl) {
         if (rawUrl == null || rawUrl.isEmpty()) {
             return "/";
         }
@@ -86,7 +87,7 @@ public final class OtelTrafficClassifier {
         return queryIndex >= 0 ? rawUrl.substring(0, queryIndex) : rawUrl;
     }
 
-    public static String extractQuery(String rawUrl) {
+    public static @Nullable String extractQuery(@Nullable String rawUrl) {
         if (rawUrl == null) {
             return null;
         }

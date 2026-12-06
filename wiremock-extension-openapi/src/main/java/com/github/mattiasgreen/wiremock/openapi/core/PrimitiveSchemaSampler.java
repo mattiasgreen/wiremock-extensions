@@ -11,6 +11,7 @@ import io.swagger.v3.oas.models.media.StringSchema;
 import io.swagger.v3.oas.models.media.UUIDSchema;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 
 /**
  * Pure deterministic sampler for primitive OpenAPI schema types and formats.
@@ -28,53 +29,48 @@ public final class PrimitiveSchemaSampler {
     private PrimitiveSchemaSampler() {}
 
     public static Object sample(Schema<?> schema) {
-        Object formatted = sampleByFormat(schema);
-        if (formatted != null) {
-            return formatted;
-        }
-        Object typed = sampleByType(schema);
-        return typed != null ? typed : "sample";
+        return sampleByFormat(schema).or(() -> sampleByType(schema)).orElse("sample");
     }
 
-    private static Object sampleByFormat(Schema<?> schema) {
+    private static Optional<Object> sampleByFormat(Schema<?> schema) {
         String format = schema.getFormat() != null ? schema.getFormat().toLowerCase(Locale.ROOT) : "";
         String byFormatName = FORMAT_SAMPLES.get(format);
         if (byFormatName != null) {
-            return byFormatName;
+            return Optional.of(byFormatName);
         }
         return sampleByFormattedSubclass(schema);
     }
 
-    private static Object sampleByFormattedSubclass(Schema<?> schema) {
+    private static Optional<Object> sampleByFormattedSubclass(Schema<?> schema) {
         if (schema instanceof UUIDSchema) {
-            return FORMAT_SAMPLES.get("uuid");
+            return Optional.ofNullable(FORMAT_SAMPLES.get("uuid"));
         }
         if (schema instanceof DateTimeSchema) {
-            return FORMAT_SAMPLES.get("date-time");
+            return Optional.ofNullable(FORMAT_SAMPLES.get("date-time"));
         }
         if (schema instanceof DateSchema) {
-            return FORMAT_SAMPLES.get("date");
+            return Optional.ofNullable(FORMAT_SAMPLES.get("date"));
         }
         if (schema instanceof EmailSchema) {
-            return FORMAT_SAMPLES.get("email");
+            return Optional.ofNullable(FORMAT_SAMPLES.get("email"));
         }
-        return null;
+        return Optional.empty();
     }
 
-    private static Object sampleByType(Schema<?> schema) {
+    private static Optional<Object> sampleByType(Schema<?> schema) {
         String type = schema.getType() != null ? schema.getType().toLowerCase(Locale.ROOT) : "";
         if (schema instanceof IntegerSchema || "integer".equals(type)) {
-            return 1;
+            return Optional.of(1);
         }
         if (schema instanceof NumberSchema || "number".equals(type)) {
-            return 9.99;
+            return Optional.of(9.99);
         }
         if (schema instanceof BooleanSchema || "boolean".equals(type)) {
-            return true;
+            return Optional.of(true);
         }
         if (schema instanceof StringSchema || "string".equals(type)) {
-            return schema.getName() != null ? schema.getName() : "string";
+            return Optional.of(schema.getName() != null ? schema.getName() : "string");
         }
-        return null;
+        return Optional.empty();
     }
 }

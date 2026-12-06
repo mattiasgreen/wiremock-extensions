@@ -8,6 +8,7 @@ import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicLong;
+import org.jspecify.annotations.Nullable;
 
 public final class StateEngine {
 
@@ -17,10 +18,10 @@ public final class StateEngine {
             int status,
             String body,
             Map<String, String> headers,
-            String entityType,
-            String matchedRoute,
+            @Nullable String entityType,
+            @Nullable String matchedRoute,
             boolean invariantsPassed,
-            String invariantMessage) {
+            @Nullable String invariantMessage) {
         public ExecutionResult(int status, String body, Map<String, String> headers) {
             this(status, body, headers, null, null, true, null);
         }
@@ -36,12 +37,16 @@ public final class StateEngine {
     private record CompiledRule(AstModelDefinition model, AstRuleDefinition rule, RouteMatcher matcher) {}
 
     private sealed interface BodyParseOutcome {
+        record Empty() implements BodyParseOutcome {}
+
         record Parsed(JsonNode body) implements BodyParseOutcome {}
 
         record Invalid(ExecutionResult error) implements BodyParseOutcome {}
     }
 
     private sealed interface EntityOutcome {
+        record None() implements EntityOutcome {}
+
         record Resolved(String entityId, ObjectNode entity) implements EntityOutcome {}
 
         record NotFound(ExecutionResult error) implements EntityOutcome {}
@@ -107,8 +112,12 @@ public final class StateEngine {
         return stateStore;
     }
 
-    public ExecutionResult execute(
-            String correlationId, String method, String path, String requestBodyJson, Map<String, String> headers) {
+    public @Nullable ExecutionResult execute(
+            @Nullable String correlationId,
+            String method,
+            String path,
+            @Nullable String requestBodyJson,
+            Map<String, String> headers) {
         String effectiveCorrelation = (correlationId != null && !correlationId.isBlank()) ? correlationId : "DEFAULT";
         for (CompiledRule candidate : collectCandidateRules(effectiveCorrelation)) {
             Optional<Map<String, String>> matchResult = candidate.matcher().match(method, path);
@@ -136,16 +145,23 @@ public final class StateEngine {
             AstModelDefinition model,
             AstRuleDefinition rule,
             Map<String, String> pathParams,
-            String requestBodyJson) {
+            @Nullable String requestBodyJson) {
         BodyParseOutcome bodyOutcome = parseRequestBody(requestBodyJson);
         if (bodyOutcome instanceof BodyParseOutcome.Invalid invalid) {
             return invalid.error();
         }
-        JsonNode requestBody = ((BodyParseOutcome.Parsed) bodyOutcome).body();
+        @Nullable JsonNode requestBody = bodyOutcome instanceof BodyParseOutcome.Parsed parsed ? parsed.body() : null;
 
         EntityOutcome entityOutcome = resolveOrCreateEntity(correlationId, model, rule, pathParams);
         if (entityOutcome instanceof EntityOutcome.NotFound notFound) {
             return notFound.error();
+        }
+        if (entityOutcome instanceof EntityOutcome.None) {
+            Optional<ExecutionResult> invariantFailure = evaluateInvariants(model, rule, null, pathParams);
+            if (invariantFailure.isPresent()) {
+                return invariantFailure.get();
+            }
+            return buildSuccessResponse(model, rule, null, null);
         }
         EntityOutcome.Resolved resolved = (EntityOutcome.Resolved) entityOutcome;
 
@@ -155,16 +171,14 @@ public final class StateEngine {
         }
 
         AstMutator.MutationResult mutationResult = applyMutations(rule, resolved.entity(), requestBody, pathParams);
-        if (resolved.entityId() != null && mutationResult.entity() != null) {
-            stateStore.putEntity(correlationId, model.entity(), resolved.entityId(), mutationResult.entity());
-        }
+        stateStore.putEntity(correlationId, model.entity(), resolved.entityId(), mutationResult.entity());
 
         return buildSuccessResponse(model, rule, mutationResult.entity(), mutationResult.affectedItem());
     }
 
-    private BodyParseOutcome parseRequestBody(String requestBodyJson) {
+    private BodyParseOutcome parseRequestBody(@Nullable String requestBodyJson) {
         if (requestBodyJson == null || requestBodyJson.isBlank()) {
-            return new BodyParseOutcome.Parsed(null);
+            return new BodyParseOutcome.Empty();
         }
         try {
             return new BodyParseOutcome.Parsed(AstJson.readTree(requestBodyJson));
@@ -184,7 +198,7 @@ public final class StateEngine {
             pathParams.put(idParam, entityId);
         }
         if (entityId == null) {
-            return new EntityOutcome.Resolved(null, null);
+            return new EntityOutcome.None();
         }
         return loadOrInitializeEntity(correlationId, model.entity(), entityId, isCreateRule);
     }
@@ -206,7 +220,10 @@ public final class StateEngine {
     }
 
     private Optional<ExecutionResult> evaluateInvariants(
-            AstModelDefinition model, AstRuleDefinition rule, ObjectNode entity, Map<String, String> pathParams) {
+            AstModelDefinition model,
+            AstRuleDefinition rule,
+            @Nullable ObjectNode entity,
+            Map<String, String> pathParams) {
         String matchedRoute = rule.route().method() + " " + rule.route().pathPattern();
         for (AstInvariant inv : rule.invariants()) {
             if (!AstEvaluator.evaluate(inv.condition(), entity, pathParams)) {
@@ -225,9 +242,12 @@ public final class StateEngine {
     }
 
     private AstMutator.MutationResult applyMutations(
-            AstRuleDefinition rule, ObjectNode initialEntity, JsonNode requestBody, Map<String, String> pathParams) {
+            AstRuleDefinition rule,
+            ObjectNode initialEntity,
+            @Nullable JsonNode requestBody,
+            Map<String, String> pathParams) {
         ObjectNode entity = initialEntity;
-        JsonNode lastAffectedItem = null;
+        @Nullable JsonNode lastAffectedItem = null;
         for (AstMutation mutation : rule.mutations()) {
             AstMutator.MutationResult res = AstMutator.apply(mutation, entity, requestBody, pathParams, idGenerator);
             entity = res.entity();
@@ -239,7 +259,10 @@ public final class StateEngine {
     }
 
     private ExecutionResult buildSuccessResponse(
-            AstModelDefinition model, AstRuleDefinition rule, ObjectNode entity, JsonNode lastAffectedItem) {
+            AstModelDefinition model,
+            AstRuleDefinition rule,
+            @Nullable ObjectNode entity,
+            @Nullable JsonNode lastAffectedItem) {
         AstResponse responseSpec = rule.response();
         String responseBody = formatResponseBody(responseSpec.source(), entity, lastAffectedItem);
 
@@ -258,7 +281,8 @@ public final class StateEngine {
                 null);
     }
 
-    private String formatResponseBody(AstResponseSource source, ObjectNode entity, JsonNode affectedItem) {
+    private String formatResponseBody(
+            AstResponseSource source, @Nullable ObjectNode entity, @Nullable JsonNode affectedItem) {
         return switch (source) {
             case AstResponseSource.Entity ignored -> serializeOrEmptyObject(entity);
             case AstResponseSource.LastAppendedItem ignored -> serializeOrEmptyObject(affectedItem);
@@ -268,11 +292,11 @@ public final class StateEngine {
         };
     }
 
-    private static String serializeOrEmptyObject(JsonNode node) {
+    private static String serializeOrEmptyObject(@Nullable JsonNode node) {
         return node != null ? node.toString() : "{}";
     }
 
-    private static String formatSubPath(ObjectNode entity, String path) {
+    private static String formatSubPath(@Nullable ObjectNode entity, String path) {
         if (entity != null && entity.has(path)) {
             return entity.get(path).toString();
         }

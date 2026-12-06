@@ -2,24 +2,27 @@ package com.github.mattiasgreen.wiremock.stateful.engine;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.NullNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.github.mattiasgreen.wiremock.stateful.ast.AstJson;
 import com.github.mattiasgreen.wiremock.stateful.ast.AstMutation;
 import com.github.mattiasgreen.wiremock.stateful.ast.AstValueSource;
 import java.util.Iterator;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicLong;
+import org.jspecify.annotations.Nullable;
 
 public final class AstMutator {
 
     private AstMutator() {}
 
-    public record MutationResult(ObjectNode entity, JsonNode affectedItem) {}
+    public record MutationResult(ObjectNode entity, @Nullable JsonNode affectedItem) {}
 
     public static MutationResult apply(
             AstMutation mutation,
             ObjectNode entity,
-            JsonNode requestBody,
+            @Nullable JsonNode requestBody,
             Map<String, String> pathParams,
             AtomicLong idGenerator) {
         return switch (mutation) {
@@ -45,7 +48,7 @@ public final class AstMutator {
     private static MutationResult applySetField(
             AstMutation.SetField setField,
             ObjectNode entity,
-            JsonNode requestBody,
+            @Nullable JsonNode requestBody,
             Map<String, String> pathParams,
             AtomicLong idGenerator) {
         JsonNode valNode = resolveValueSource(setField.value(), requestBody, pathParams, idGenerator);
@@ -56,7 +59,7 @@ public final class AstMutator {
     private static MutationResult applyAppendToList(
             AstMutation.AppendToList append,
             ObjectNode entity,
-            JsonNode requestBody,
+            @Nullable JsonNode requestBody,
             Map<String, String> pathParams,
             AtomicLong idGenerator) {
         ArrayNode listNode = getOrCreateArray(entity, append.collectionPath());
@@ -76,7 +79,7 @@ public final class AstMutator {
     private static MutationResult applyUpdateListItem(
             AstMutation.UpdateListItem update,
             ObjectNode entity,
-            JsonNode requestBody,
+            @Nullable JsonNode requestBody,
             Map<String, String> pathParams,
             AtomicLong idGenerator) {
         JsonNode collection = entity.get(update.collectionPath());
@@ -84,29 +87,35 @@ public final class AstMutator {
             return new MutationResult(entity, null);
         }
         String expectedId = pathParams.get(update.idParam());
-        ObjectNode matched = findListItem((ArrayNode) collection, update.idField(), expectedId);
-        if (matched == null) {
+        if (expectedId == null) {
+            return new MutationResult(entity, null);
+        }
+        Optional<ObjectNode> matched = findListItem((ArrayNode) collection, update.idField(), expectedId);
+        if (matched.isEmpty()) {
             return new MutationResult(entity, null);
         }
         JsonNode valNode = resolveValueSource(update.value(), requestBody, pathParams, idGenerator);
-        matched.set(update.targetField(), valNode);
-        return new MutationResult(entity, matched);
+        matched.get().set(update.targetField(), valNode);
+        return new MutationResult(entity, matched.get());
     }
 
-    private static ObjectNode findListItem(ArrayNode array, String idField, String expectedId) {
+    private static Optional<ObjectNode> findListItem(ArrayNode array, String idField, String expectedId) {
         for (Iterator<JsonNode> it = array.elements(); it.hasNext(); ) {
             JsonNode element = it.next();
             if (element.isObject()
                     && element.has(idField)
                     && element.get(idField).asText().equals(expectedId)) {
-                return (ObjectNode) element;
+                return Optional.of((ObjectNode) element);
             }
         }
-        return null;
+        return Optional.empty();
     }
 
     private static JsonNode resolveValueSource(
-            AstValueSource source, JsonNode requestBody, Map<String, String> pathParams, AtomicLong idGenerator) {
+            AstValueSource source,
+            @Nullable JsonNode requestBody,
+            Map<String, String> pathParams,
+            AtomicLong idGenerator) {
         return switch (source) {
             case AstValueSource.RequestBody ignored -> requestBody != null
                     ? requestBody.deepCopy()
@@ -114,12 +123,15 @@ public final class AstMutator {
             case AstValueSource.RequestBodyWithGeneratedId withId -> copyWithGeneratedId(
                     withId, requestBody, idGenerator);
             case AstValueSource.LiteralValue literal -> AstJson.valueToTree(literal.value());
-            case AstValueSource.PathParam pathParam -> AstJson.valueToTree(pathParams.get(pathParam.paramName()));
+            case AstValueSource.PathParam pathParam -> {
+                String paramValue = pathParams.get(pathParam.paramName());
+                yield paramValue != null ? AstJson.valueToTree(paramValue) : NullNode.getInstance();
+            }
         };
     }
 
     private static ObjectNode copyWithGeneratedId(
-            AstValueSource.RequestBodyWithGeneratedId withId, JsonNode requestBody, AtomicLong idGenerator) {
+            AstValueSource.RequestBodyWithGeneratedId withId, @Nullable JsonNode requestBody, AtomicLong idGenerator) {
         ObjectNode node = (requestBody != null && requestBody.isObject())
                 ? ((ObjectNode) requestBody).deepCopy()
                 : AstJson.createObjectNode();

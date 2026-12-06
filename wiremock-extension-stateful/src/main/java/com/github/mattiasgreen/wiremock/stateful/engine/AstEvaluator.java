@@ -6,12 +6,15 @@ import com.github.mattiasgreen.wiremock.stateful.ast.AstExpression;
 import java.util.Iterator;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
+import org.jspecify.annotations.Nullable;
 
 public final class AstEvaluator {
 
     private AstEvaluator() {}
 
-    public static boolean evaluate(AstExpression expression, JsonNode context, Map<String, String> pathParams) {
+    public static boolean evaluate(
+            AstExpression expression, @Nullable JsonNode context, Map<String, String> pathParams) {
         Object val = evaluateExpression(expression, context, pathParams);
         if (val instanceof Boolean b) {
             return b;
@@ -19,8 +22,8 @@ public final class AstEvaluator {
         return val != null;
     }
 
-    public static Object evaluateExpression(
-            AstExpression expression, JsonNode context, Map<String, String> pathParams) {
+    public static @Nullable Object evaluateExpression(
+            AstExpression expression, @Nullable JsonNode context, Map<String, String> pathParams) {
         return switch (expression) {
             case AstExpression.FieldRef fieldRef -> extractValue(context, fieldRef.path());
             case AstExpression.Literal literal -> literal.value();
@@ -31,28 +34,27 @@ public final class AstEvaluator {
         };
     }
 
-    private static int evaluateCollectionSize(JsonNode context, String path) {
-        JsonNode node = extractJsonNode(context, path);
-        if (node != null && node.isArray()) {
-            return node.size();
-        }
-        return 0;
+    private static int evaluateCollectionSize(@Nullable JsonNode context, String path) {
+        return extractJsonNode(context, path)
+                .filter(JsonNode::isArray)
+                .map(JsonNode::size)
+                .orElse(0);
     }
 
     private static boolean evaluateBinaryOp(
-            AstExpression.BinaryOp binaryOp, JsonNode context, Map<String, String> pathParams) {
+            AstExpression.BinaryOp binaryOp, @Nullable JsonNode context, Map<String, String> pathParams) {
         Object left = evaluateExpression(binaryOp.left(), context, pathParams);
         Object right = evaluateExpression(binaryOp.right(), context, pathParams);
         return compare(binaryOp.operator(), left, right);
     }
 
     private static boolean evaluateCollectionAllMatch(
-            AstExpression.CollectionAllMatch allMatch, JsonNode context, Map<String, String> pathParams) {
-        JsonNode node = extractJsonNode(context, allMatch.collectionPath());
-        if (node == null || !node.isArray() || node.isEmpty()) {
+            AstExpression.CollectionAllMatch allMatch, @Nullable JsonNode context, Map<String, String> pathParams) {
+        Optional<JsonNode> nodeOpt = extractJsonNode(context, allMatch.collectionPath());
+        if (nodeOpt.isEmpty() || !nodeOpt.get().isArray() || nodeOpt.get().isEmpty()) {
             return true;
         }
-        ArrayNode arrayNode = (ArrayNode) node;
+        ArrayNode arrayNode = (ArrayNode) nodeOpt.get();
         for (Iterator<JsonNode> it = arrayNode.elements(); it.hasNext(); ) {
             if (!evaluate(allMatch.predicate(), it.next(), pathParams)) {
                 return false;
@@ -62,12 +64,12 @@ public final class AstEvaluator {
     }
 
     private static boolean evaluateCollectionAnyMatch(
-            AstExpression.CollectionAnyMatch anyMatch, JsonNode context, Map<String, String> pathParams) {
-        JsonNode node = extractJsonNode(context, anyMatch.collectionPath());
-        if (node == null || !node.isArray() || node.isEmpty()) {
+            AstExpression.CollectionAnyMatch anyMatch, @Nullable JsonNode context, Map<String, String> pathParams) {
+        Optional<JsonNode> nodeOpt = extractJsonNode(context, anyMatch.collectionPath());
+        if (nodeOpt.isEmpty() || !nodeOpt.get().isArray() || nodeOpt.get().isEmpty()) {
             return false;
         }
-        ArrayNode arrayNode = (ArrayNode) node;
+        ArrayNode arrayNode = (ArrayNode) nodeOpt.get();
         for (Iterator<JsonNode> it = arrayNode.elements(); it.hasNext(); ) {
             if (evaluate(anyMatch.predicate(), it.next(), pathParams)) {
                 return true;
@@ -76,9 +78,9 @@ public final class AstEvaluator {
         return false;
     }
 
-    private static JsonNode extractJsonNode(JsonNode context, String path) {
+    private static Optional<JsonNode> extractJsonNode(@Nullable JsonNode context, @Nullable String path) {
         if (context == null || path == null) {
-            return null;
+            return Optional.empty();
         }
         String[] parts = path.split("\\.");
         JsonNode current = context;
@@ -87,18 +89,19 @@ public final class AstEvaluator {
                 continue;
             }
             if (current == null || !current.has(part)) {
-                return null;
+                return Optional.empty();
             }
             current = current.get(part);
         }
-        return current;
+        return Optional.ofNullable(current);
     }
 
-    private static Object extractValue(JsonNode context, String path) {
-        JsonNode node = extractJsonNode(context, path);
-        if (node == null || node.isNull()) {
+    private static @Nullable Object extractValue(@Nullable JsonNode context, @Nullable String path) {
+        Optional<JsonNode> nodeOpt = extractJsonNode(context, path);
+        if (nodeOpt.isEmpty() || nodeOpt.get().isNull()) {
             return null;
         }
+        JsonNode node = nodeOpt.get();
         if (node.isTextual()) {
             return node.asText();
         }
@@ -114,7 +117,7 @@ public final class AstEvaluator {
         return node.asText();
     }
 
-    private static boolean compare(AstExpression.Operator operator, Object left, Object right) {
+    private static boolean compare(AstExpression.Operator operator, @Nullable Object left, @Nullable Object right) {
         return switch (operator) {
             case EQUALS -> Objects.equals(normalize(left), normalize(right));
             case NOT_EQUALS -> !Objects.equals(normalize(left), normalize(right));
@@ -123,7 +126,8 @@ public final class AstEvaluator {
         };
     }
 
-    private static boolean compareNumbers(AstExpression.Operator operator, Object left, Object right) {
+    private static boolean compareNumbers(
+            AstExpression.Operator operator, @Nullable Object left, @Nullable Object right) {
         if (!(left instanceof Number numLeft) || !(right instanceof Number numRight)) {
             return false;
         }
@@ -138,7 +142,7 @@ public final class AstEvaluator {
         };
     }
 
-    private static Object normalize(Object val) {
+    private static @Nullable Object normalize(@Nullable Object val) {
         if (val instanceof Number n) {
             return n.doubleValue();
         }

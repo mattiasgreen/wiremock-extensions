@@ -94,17 +94,16 @@ final class IpLiteralParser {
 
     private static Optional<byte[]> parseIpv6Segment(String segment, boolean allowTrailingIpv4) {
         String[] parts = segment.split(":", -1);
-        byte[] trailingIpv4 = null;
+        Optional<byte[]> trailingIpv4 = Optional.empty();
         int hextetCount = parts.length;
         if (allowTrailingIpv4 && parts[parts.length - 1].indexOf('.') >= 0) {
-            Optional<byte[]> ipv4Opt = parseIpv4(parts[parts.length - 1]);
-            if (ipv4Opt.isEmpty()) {
+            trailingIpv4 = parseIpv4(parts[parts.length - 1]);
+            if (trailingIpv4.isEmpty()) {
                 return Optional.empty();
             }
-            trailingIpv4 = ipv4Opt.get();
             hextetCount--;
         }
-        int totalBytes = hextetCount * 2 + (trailingIpv4 != null ? IPV4_BYTE_LENGTH : 0);
+        int totalBytes = hextetCount * 2 + (trailingIpv4.isPresent() ? IPV4_BYTE_LENGTH : 0);
         if (totalBytes > IPV6_BYTE_LENGTH) {
             return Optional.empty();
         }
@@ -112,7 +111,7 @@ final class IpLiteralParser {
     }
 
     private static Optional<byte[]> assembleIpv6Segment(
-            String[] parts, int hextetCount, byte[] trailingIpv4, int totalBytes) {
+            String[] parts, int hextetCount, Optional<byte[]> trailingIpv4, int totalBytes) {
         byte[] result = new byte[totalBytes];
         for (int i = 0; i < hextetCount; i++) {
             int hextet = parseHextet(parts[i]);
@@ -122,8 +121,8 @@ final class IpLiteralParser {
             result[i * 2] = (byte) (hextet >> 8);
             result[i * 2 + 1] = (byte) hextet;
         }
-        if (trailingIpv4 != null) {
-            System.arraycopy(trailingIpv4, 0, result, hextetCount * 2, IPV4_BYTE_LENGTH);
+        if (trailingIpv4.isPresent()) {
+            System.arraycopy(trailingIpv4.get(), 0, result, hextetCount * 2, IPV4_BYTE_LENGTH);
         }
         return Optional.of(result);
     }

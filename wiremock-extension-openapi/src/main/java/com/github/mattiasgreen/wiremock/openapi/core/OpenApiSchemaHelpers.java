@@ -5,6 +5,7 @@ import io.swagger.v3.oas.models.examples.Example;
 import io.swagger.v3.oas.models.media.ObjectSchema;
 import io.swagger.v3.oas.models.media.Schema;
 import java.util.Map;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Pure helper utilities for resolving OpenAPI schema references and extracting explicit examples.
@@ -32,7 +33,7 @@ public final class OpenApiSchemaHelpers {
         return resolved != null ? resolved : schema;
     }
 
-    public static Object firstExampleValue(Map<String, Example> examples) {
+    public static @Nullable Object firstExampleValue(@Nullable Map<String, Example> examples) {
         if (examples == null || examples.isEmpty()) {
             return null;
         }

@@ -5,6 +5,7 @@ import java.time.format.DateTimeParseException;
 import java.util.Locale;
 import java.util.function.Predicate;
 import java.util.regex.Pattern;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Pure boolean query evaluation, verdict classification, and filter criteria parsing
@@ -30,9 +31,9 @@ public final class JournalQuery {
             String query,
             String verdict,
             boolean unmatchedOnly,
-            Integer status,
-            Instant since,
-            Instant until,
+            @Nullable Integer status,
+            @Nullable Instant since,
+            @Nullable Instant until,
             int limit) {
 
         public FilterCriteria {
@@ -42,16 +43,16 @@ public final class JournalQuery {
         }
 
         public static FilterCriteria parse(
-                String rawQuery,
-                String rawVerdict,
-                String rawUnmatched,
-                String rawStatus,
-                String rawSince,
-                String rawUntil,
-                String rawLimit) {
+                @Nullable String rawQuery,
+                @Nullable String rawVerdict,
+                @Nullable String rawUnmatched,
+                @Nullable String rawStatus,
+                @Nullable String rawSince,
+                @Nullable String rawUntil,
+                @Nullable String rawLimit) {
             return new FilterCriteria(
-                    rawQuery,
-                    rawVerdict,
+                    rawQuery != null ? rawQuery : "",
+                    normalizeVerdict(rawVerdict),
                     Boolean.parseBoolean(rawUnmatched),
                     parseOptionalInteger(rawStatus),
                     parseInstant(rawSince),
@@ -74,7 +75,7 @@ public final class JournalQuery {
             String casualErrorState,
             String statefulEntity) {}
 
-    public static String normalizeVerdict(String verdict) {
+    public static String normalizeVerdict(@Nullable String verdict) {
         return (verdict != null && !verdict.isBlank()) ? verdict.trim().toLowerCase(Locale.ROOT) : "all";
     }
 
@@ -83,12 +84,12 @@ public final class JournalQuery {
         return Math.max(MIN_LIMIT, Math.min(MAX_LIMIT, effective));
     }
 
-    public static int parseLimit(String rawLimit) {
+    public static int parseLimit(@Nullable String rawLimit) {
         Integer parsed = parseOptionalInteger(rawLimit);
         return parsed != null ? Math.max(MIN_LIMIT, Math.min(MAX_LIMIT, parsed)) : DEFAULT_LIMIT;
     }
 
-    public static Integer parseOptionalInteger(String raw) {
+    public static @Nullable Integer parseOptionalInteger(@Nullable String raw) {
         if (raw == null || raw.isBlank()) {
             return null;
         }
@@ -99,7 +100,7 @@ public final class JournalQuery {
         }
     }
 
-    public static Instant parseInstant(String raw) {
+    public static @Nullable Instant parseInstant(@Nullable String raw) {
         if (raw == null || raw.isBlank()) {
             return null;
         }
@@ -163,7 +164,8 @@ public final class JournalQuery {
                 || containsLower(snapshot.statefulEntity(), term);
     }
 
-    private static boolean matchesTimeRange(Instant loggedAt, Instant since, Instant until) {
+    private static boolean matchesTimeRange(
+            @Nullable Instant loggedAt, @Nullable Instant since, @Nullable Instant until) {
         if (loggedAt == null) {
             return true;
         }
@@ -204,7 +206,7 @@ public final class JournalQuery {
         return value != null && value.toLowerCase(Locale.ROOT).contains(term);
     }
 
-    private static Instant parseEpochMillis(String raw) {
+    private static @Nullable Instant parseEpochMillis(String raw) {
         try {
             return Instant.ofEpochMilli(Long.parseLong(raw));
         } catch (NumberFormatException ignored) {

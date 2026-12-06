@@ -5,6 +5,8 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.github.mattiasgreen.wiremock.stateful.ast.AstJson;
 import com.github.mattiasgreen.wiremock.stateful.ast.AstModelDefinition;
 import java.util.Locale;
+import java.util.Optional;
+import org.jspecify.annotations.Nullable;
 
 public final class StatefulAdminCore {
 
@@ -18,20 +20,21 @@ public final class StatefulAdminCore {
         record Invalid(String errorMessage) implements RegistrationOutcome {}
     }
 
-    public static RegistrationOutcome parseRegistration(String requestBody, String headerCorrelationId) {
+    public static RegistrationOutcome parseRegistration(
+            @Nullable String requestBody, @Nullable String headerCorrelationId) {
         if (requestBody == null || requestBody.isBlank()) {
             return new RegistrationOutcome.Invalid("Request body cannot be empty");
         }
         try {
             JsonNode rootNode = AstJson.readTree(requestBody);
             if (isWrappedModel(rootNode)) {
-                String bodyCorrelationId = extractBodyCorrelationId(rootNode);
+                Optional<String> bodyCorrelationId = extractBodyCorrelationId(rootNode);
                 AstModelDefinition model = AstJson.treeToValue(rootNode.get("model"), AstModelDefinition.class);
                 return new RegistrationOutcome.Valid(
                         resolveCorrelationId(headerCorrelationId, bodyCorrelationId), model);
             }
             AstModelDefinition model = AstJson.fromJson(requestBody, AstModelDefinition.class);
-            return new RegistrationOutcome.Valid(resolveCorrelationId(headerCorrelationId, null), model);
+            return new RegistrationOutcome.Valid(resolveCorrelationId(headerCorrelationId, Optional.empty()), model);
         } catch (JsonProcessingException | IllegalArgumentException e) {
             return new RegistrationOutcome.Invalid("Failed to register stateful model: " + e.getMessage());
         }
@@ -50,27 +53,30 @@ public final class StatefulAdminCore {
         return "{\"status\":\"CLEARED\",\"correlationId\":\"" + correlationId + "\"}";
     }
 
-    public static String formatErrorResponse(String message) {
+    public static String formatErrorResponse(@Nullable String message) {
         String safeMessage = message == null ? "" : message.replace("\"", "\\\"");
         return "{\"error\":\"" + safeMessage + "\"}";
     }
 
-    private static boolean isWrappedModel(JsonNode rootNode) {
+    private static boolean isWrappedModel(@Nullable JsonNode rootNode) {
         return rootNode != null
                 && rootNode.has("model")
                 && rootNode.get("model").isObject();
     }
 
-    private static String extractBodyCorrelationId(JsonNode rootNode) {
-        return rootNode.has("correlationId") ? rootNode.get("correlationId").asText() : null;
+    private static Optional<String> extractBodyCorrelationId(JsonNode rootNode) {
+        return rootNode.has("correlationId")
+                ? Optional.of(rootNode.get("correlationId").asText())
+                : Optional.empty();
     }
 
-    private static String resolveCorrelationId(String headerCorrelationId, String bodyCorrelationId) {
+    private static String resolveCorrelationId(
+            @Nullable String headerCorrelationId, Optional<String> bodyCorrelationId) {
         if (headerCorrelationId != null && !headerCorrelationId.isBlank()) {
             return headerCorrelationId;
         }
-        if (bodyCorrelationId != null && !bodyCorrelationId.isBlank()) {
-            return bodyCorrelationId;
+        if (bodyCorrelationId.isPresent() && !bodyCorrelationId.get().isBlank()) {
+            return bodyCorrelationId.get();
         }
         return DEFAULT_CORRELATION_ID;
     }
