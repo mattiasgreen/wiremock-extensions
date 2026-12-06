@@ -3,7 +3,9 @@
  * Contract: Bound to #journal-table, #journal-search, #journal-auto-refresh.
  */
 import { state } from './state.js';
+import { ServeEvent } from './core/types.js';
 import { elements, escapeHtml } from './dom.js';
+import { showToast } from './feedback.js';
 import { highlightJson } from './highlighter.js';
 import { setRoute, activateTab } from './router.js';
 import { matchesJournalEntry } from './filter.js';
@@ -45,6 +47,8 @@ function getHeader(headers, name) {
  * - 'stateful'  (🧠 STATEFUL): Handled by wiremock-extension-stateful AST engine
  * - 'stub'      (📌 STUB / 📌 STUB · TPL): Served offline by a static or templated stub
  * - 'unmatched' (⚠️ UNMATCHED): No stub or proxy route matched (HTTP 404)
+ *
+ * @param {!ServeEvent} req
  */
 export function getRequestVerdict(req) {
   const resHeaders = (req.response && req.response.headers) || (req.responseDefinition && req.responseDefinition.headers) || {};
@@ -60,7 +64,7 @@ export function getRequestVerdict(req) {
       tooltip: 'Simulated by in-memory AST stateful engine (wiremock-extension-stateful)'
     };
   }
-  if (!req['wasMatched']) {
+  if (!req.wasMatched) {
     return {
       key: 'unmatched',
       type: 'unmatched',
@@ -475,7 +479,7 @@ function setupEventDelegation() {
         freezeBtn.textContent = '✅ Frozen!';
         setTimeout(() => freezeBtn.textContent = '📸 Freeze Stub', 1500);
       } catch (err) {
-        alert('Failed to freeze stub: ' + err.message);
+        showToast('Failed to freeze stub: ' + err.message, 'error');
         freezeBtn.textContent = '📸 Freeze Stub';
       } finally {
         freezeBtn.disabled = false;

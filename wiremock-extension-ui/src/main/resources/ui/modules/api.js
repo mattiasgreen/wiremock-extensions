@@ -4,21 +4,49 @@
  */
 import { state } from './state.js';
 import { elements } from './dom.js';
-import { renderStubList } from './stubs.js';
-import { renderJournal } from './journal.js';
-import { renderScenarios } from './scenarios.js';
-import { renderProjectSelector, updateFilterCounts } from './projects.js';
-import { updateBulkToolbar } from './bulk-actions.js';
-import {
-  parseHeadersInput,
-  updateTesterRoute,
-  displaySentRequest,
-  displayResponseResult,
-  saveTesterHistoryItem,
-  loadTesterHistoryFromStorage
-} from './tester.js';
-import { applyRouteFromUrl } from './router.js';
 import { detectCapabilities } from './capabilities.js';
+
+/**
+ * Decoupled UI callbacks registered by app.js to keep api.js acyclic.
+ * @type {{
+ *   renderStubList: ?function(): void,
+ *   renderJournal: ?function(): void,
+ *   renderScenarios: ?function(!Array<*>): void,
+ *   renderProjectSelector: ?function(): void,
+ *   updateFilterCounts: ?function(): void,
+ *   updateBulkToolbar: ?function(): void,
+ *   applyRouteFromUrl: ?function(): void,
+ *   parseHeadersInput: ?function(string): !Object<string, string>,
+ *   updateTesterRoute: ?function(boolean): void,
+ *   displaySentRequest: ?function(string, string, string, string): void,
+ *   displayResponseResult: ?function((number|string), string, number, !Array<string>, string): void,
+ *   saveTesterHistoryItem: ?function(!Object<string, *>): void,
+ *   loadTesterHistoryFromStorage: ?function(): void
+ * }}
+ */
+const apiCallbacks = {
+  renderStubList: null,
+  renderJournal: null,
+  renderScenarios: null,
+  renderProjectSelector: null,
+  updateFilterCounts: null,
+  updateBulkToolbar: null,
+  applyRouteFromUrl: null,
+  parseHeadersInput: null,
+  updateTesterRoute: null,
+  displaySentRequest: null,
+  displayResponseResult: null,
+  saveTesterHistoryItem: null,
+  loadTesterHistoryFromStorage: null
+};
+
+/**
+ * Registers UI renderer and tester callbacks for API orchestration functions.
+ * @param {!Object<string, *>} handlers
+ */
+export function registerApiCallbacks(handlers) {
+  Object.assign(apiCallbacks, handlers);
+}
 
 export function apiUrl(endpoint) {
   if (!endpoint) return '';
@@ -216,7 +244,7 @@ export function loadJournal() {
           ? data.meta.filtered
           : state.currentRequests.length;
       }
-      renderJournal();
+      if (apiCallbacks.renderJournal) apiCallbacks.renderJournal();
     })
     .catch(() => {
       // Fallback for vanilla WireMock instances without /ui/api/requests
@@ -229,7 +257,7 @@ export function loadJournal() {
         state.journalServerFiltered = false;
         if (elements.statRequests) elements.statRequests.textContent = state.currentRequests.length;
         if (elements.journalCount) elements.journalCount.textContent = state.currentRequests.length;
-        renderJournal();
+        if (apiCallbacks.renderJournal) apiCallbacks.renderJournal();
       });
     })
     .catch(err => {
@@ -276,7 +304,7 @@ export function loadScenarios() {
 
       state.allScenarios = allScenarios;
       if (elements.statScenarios) elements.statScenarios.textContent = allScenarios.length;
-      renderScenarios(allScenarios);
+      if (apiCallbacks.renderScenarios) apiCallbacks.renderScenarios(allScenarios);
     })
     .catch(err => {
       console.warn('Could not load scenarios', err);
@@ -302,7 +330,7 @@ export function deleteStatefulSession(correlationId) {
 }
 
 export function loadData() {
-  loadTesterHistoryFromStorage();
+  if (apiCallbacks.loadTesterHistoryFromStorage) apiCallbacks.loadTesterHistoryFromStorage();
   return detectCapabilities(doFetch)
     .then(caps => {
       const promises = [loadMappings(), loadJournal()];
@@ -319,10 +347,10 @@ export function loadData() {
       return Promise.all(promises);
     })
     .then(() => {
-      renderStubList();
-      renderProjectSelector();
-      updateFilterCounts();
-      updateBulkToolbar();
+      if (apiCallbacks.renderStubList) apiCallbacks.renderStubList();
+      if (apiCallbacks.renderProjectSelector) apiCallbacks.renderProjectSelector();
+      if (apiCallbacks.updateFilterCounts) apiCallbacks.updateFilterCounts();
+      if (apiCallbacks.updateBulkToolbar) apiCallbacks.updateBulkToolbar();
       const dynamicCount = (state.statefulModels || []).reduce((acc, m) => acc + ((m.rules && m.rules.length) || 0), 0);
       const totalStubs = state.currentStubs.length + state.disabledStubs.length + dynamicCount;
       if (elements.statStubs) elements.statStubs.textContent = totalStubs;
@@ -342,7 +370,7 @@ export function loadData() {
       return loadScenarios();
     })
     .then(() => {
-      applyRouteFromUrl();
+      if (apiCallbacks.applyRouteFromUrl) apiCallbacks.applyRouteFromUrl();
     })
     .catch(err => {
       console.error('Error refreshing data', err);
@@ -357,11 +385,11 @@ export function executeTesterRequest() {
     url = '/' + url;
   }
   const headersText = elements.testerHeaders ? elements.testerHeaders.value : '';
-  const headers = parseHeadersInput(headersText);
+  const headers = apiCallbacks.parseHeadersInput ? apiCallbacks.parseHeadersInput(headersText) : {};
   const bodyText = elements.testerBody ? elements.testerBody.value.trim() : '';
 
-  updateTesterRoute(false);
-  displaySentRequest(method, url, headersText, bodyText);
+  if (apiCallbacks.updateTesterRoute) apiCallbacks.updateTesterRoute(false);
+  if (apiCallbacks.displaySentRequest) apiCallbacks.displaySentRequest(method, url, headersText, bodyText);
 
   if (elements.btnTesterSend) {
     elements.btnTesterSend.disabled = true;
@@ -404,41 +432,49 @@ export function executeTesterRequest() {
     })
     .then(body => {
       const elapsed = Math.round(performance.now() - startTime);
-      displayResponseResult(responseMeta.status, responseMeta.statusText, elapsed, responseMeta.headerLines, body);
+      if (apiCallbacks.displayResponseResult) {
+        apiCallbacks.displayResponseResult(responseMeta.status, responseMeta.statusText, elapsed, responseMeta.headerLines, body);
+      }
 
-      saveTesterHistoryItem({
-        timestamp: Date.now(),
-        method: method,
-        url: url,
-        headersText: headersText,
-        bodyText: bodyText,
-        status: responseMeta.status,
-        statusText: responseMeta.statusText,
-        duration: elapsed,
-        size: new Blob([body]).size,
-        responseHeaders: responseMeta.headerLines,
-        responseBody: body
-      });
+      if (apiCallbacks.saveTesterHistoryItem) {
+        apiCallbacks.saveTesterHistoryItem({
+          timestamp: Date.now(),
+          method: method,
+          url: url,
+          headersText: headersText,
+          bodyText: bodyText,
+          status: responseMeta.status,
+          statusText: responseMeta.statusText,
+          duration: elapsed,
+          size: new Blob([body]).size,
+          responseHeaders: responseMeta.headerLines,
+          responseBody: body
+        });
+      }
 
       loadJournal();
     })
     .catch(err => {
       const elapsed = Math.round(performance.now() - startTime);
-      displayResponseResult('ERROR', err.message, elapsed, [], 'Fetch error: ' + err.message);
+      if (apiCallbacks.displayResponseResult) {
+        apiCallbacks.displayResponseResult('ERROR', err.message, elapsed, [], 'Fetch error: ' + err.message);
+      }
 
-      saveTesterHistoryItem({
-        timestamp: Date.now(),
-        method: method,
-        url: url,
-        headersText: headersText,
-        bodyText: bodyText,
-        status: 0,
-        statusText: err.message,
-        duration: elapsed,
-        size: 0,
-        responseHeaders: [],
-        responseBody: 'Fetch error: ' + err.message
-      });
+      if (apiCallbacks.saveTesterHistoryItem) {
+        apiCallbacks.saveTesterHistoryItem({
+          timestamp: Date.now(),
+          method: method,
+          url: url,
+          headersText: headersText,
+          bodyText: bodyText,
+          status: 0,
+          statusText: err.message,
+          duration: elapsed,
+          size: 0,
+          responseHeaders: [],
+          responseBody: 'Fetch error: ' + err.message
+        });
+      }
     })
     .finally(() => {
       if (elements.btnTesterSend) {

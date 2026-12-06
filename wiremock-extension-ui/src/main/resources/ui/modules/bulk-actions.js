@@ -4,6 +4,7 @@
  */
 import { state } from './state.js';
 import { elements } from './dom.js';
+import { showToast, confirmAction } from './feedback.js';
 import { bulkStubs, loadData } from './api.js';
 import { exportStubs } from './import-export.js';
 import { renderStubList } from './stubs.js';
@@ -82,7 +83,7 @@ export function handleStubCheckboxClick(stubId, isChecked) {
   updateBulkToolbar();
 }
 
-export function executeBulkAction(action) {
+export async function executeBulkAction(action) {
   const ids = Array.from(state.selectedStubIds);
   if (ids.length === 0) return;
 
@@ -92,7 +93,11 @@ export function executeBulkAction(action) {
   }
 
   if (action === 'delete') {
-    if (!confirm(`Are you sure you want to permanently delete ${ids.length} selected stubs?`)) {
+    const confirmed = await confirmAction(
+      `Are you sure you want to permanently delete ${ids.length} selected stubs?`,
+      { title: 'Delete Selected Stubs', confirmLabel: 'Delete' }
+    );
+    if (!confirmed) {
       return;
     }
   }
@@ -103,6 +108,6 @@ export function executeBulkAction(action) {
       return loadData();
     })
     .catch(err => {
-      alert(`Bulk ${action} failed: ${err.message}`);
+      showToast(`Bulk ${action} failed: ${err.message}`, 'error');
     });
 }

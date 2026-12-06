@@ -4,6 +4,7 @@
  */
 
 import { elements } from './dom.js';
+import { OpenApiImportResponse } from './core/types.js';
 import { doFetch, loadData, inspectOpenApi } from './api.js';
 
 export function setupOpenApiModal() {
@@ -223,9 +224,10 @@ export function setupOpenApiModal() {
           body: JSON.stringify(payload)
         });
 
+        /** @type {!OpenApiImportResponse} */
         const data = await response.json();
         if (response.ok) {
-          showFeedback(`Successfully created ${data['totalStubsCreated']} stubs from OpenAPI spec!`, false);
+          showFeedback(`Successfully created ${data.totalStubsCreated} stubs from OpenAPI spec!`, false);
           await loadData();
           setTimeout(() => {
             closeModal();

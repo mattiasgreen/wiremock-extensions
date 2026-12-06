@@ -4,8 +4,9 @@
  */
 import { state } from './state.js';
 import { elements } from './dom.js';
+import { showToast } from './feedback.js';
 import { importMappings, loadData } from './api.js';
-import { getStubProject } from './projects.js';
+import { getStubProject } from './core/stub-helpers.js';
 
 export function exportStubs(scope = 'all') {
   let list = [];
@@ -26,7 +27,7 @@ export function exportStubs(scope = 'all') {
   }
 
   if (list.length === 0) {
-    alert('No stubs to export.');
+    showToast('No stubs to export.', 'info');
     return;
   }
 

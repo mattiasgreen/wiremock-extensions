@@ -4,6 +4,7 @@
  */
 import { state } from './state.js';
 import { elements, escapeHtml } from './dom.js';
+import { showToast, confirmAction } from './feedback.js';
 import {
   toggleStubState,
   deleteStubMapping,
@@ -29,15 +30,19 @@ export function handleToggleStub(stubId) {
       }
     })
     .catch(err => {
-      alert('Failed to toggle stub: ' + err.message);
+      showToast('Failed to toggle stub: ' + err.message, 'error');
     });
 }
 
-export function handleDeleteStub(stubId) {
+export async function handleDeleteStub(stubId) {
   if (!stubId) return;
   const found = [...state.currentStubs, ...state.disabledStubs].find(s => s.id === stubId);
   const name = found ? (found.name || stubId) : stubId;
-  if (!confirm(`Are you sure you want to permanently delete stub "${name}"?`)) {
+  const confirmed = await confirmAction(
+    `Are you sure you want to permanently delete stub "${name}"?`,
+    { title: 'Delete Stub', confirmLabel: 'Delete' }
+  );
+  if (!confirmed) {
     return;
   }
 
@@ -52,7 +57,7 @@ export function handleDeleteStub(stubId) {
       return loadData();
     })
     .catch(err => {
-      alert('Failed to delete stub: ' + err.message);
+      showToast('Failed to delete stub: ' + err.message, 'error');
     });
 }
 
@@ -511,7 +516,7 @@ export function saveStubEditor() {
       });
     })
     .catch(err => {
-      alert('Failed to save stub mapping: ' + err.message);
+      showToast('Failed to save stub mapping: ' + err.message, 'error');
     });
 }
 

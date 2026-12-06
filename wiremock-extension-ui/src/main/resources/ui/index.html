@@ -991,6 +991,26 @@
   </div>
   </div>
 
+  <!-- Non-blocking Toast Notification Stack -->
+  <div id="toast-container" class="toast-container" role="status" aria-live="polite" aria-atomic="true" data-testid="toast-container"></div>
+
+  <!-- Accessible Confirmation Dialog -->
+  <dialog id="confirm-dialog" class="confirm-dialog" aria-labelledby="confirm-dialog-title" aria-describedby="confirm-dialog-message" data-testid="confirm-dialog">
+    <div class="confirm-dialog-card">
+      <div class="modal-header">
+        <h3 id="confirm-dialog-title">Confirm Action</h3>
+        <button type="button" id="btn-confirm-close" class="modal-close" aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p id="confirm-dialog-message" class="confirm-dialog-message"></p>
+      </div>
+      <div class="modal-footer confirm-dialog-footer">
+        <button type="button" id="btn-confirm-cancel" class="btn btn-secondary" data-testid="btn-confirm-cancel">Cancel</button>
+        <button type="button" id="btn-confirm-ok" class="btn btn-danger" data-testid="btn-confirm-ok">Confirm</button>
+      </div>
+    </div>
+  </dialog>
+
   <script type="module" src="app.js"></script>
 </body>
 </html>

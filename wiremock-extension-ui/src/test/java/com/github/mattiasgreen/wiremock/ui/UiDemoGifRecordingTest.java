@@ -372,8 +372,9 @@ public class UiDemoGifRecordingTest {
             page.waitForSelector("#bulk-actions-bar:not(.hidden)");
             recordFrame(page, encoder, 1100);
 
-            page.onceDialog(Dialog::accept);
             page.locator("#btn-bulk-delete").click();
+            page.waitForSelector("#confirm-dialog[open]");
+            page.locator("#btn-confirm-ok").click();
             page.waitForSelector(".stub-list .empty-state");
             recordFrame(page, encoder, 1400);
 

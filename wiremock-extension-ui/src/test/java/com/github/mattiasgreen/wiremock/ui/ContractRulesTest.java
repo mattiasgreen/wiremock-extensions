@@ -35,6 +35,8 @@ class ContractRulesTest {
     private static final Pattern CSS_VAR_REF = Pattern.compile("var\\(\\s*(--[a-zA-Z0-9_-]+)");
     private static final Pattern MD_LINK = Pattern.compile("\\[[^\\]]+\\]\\(([^)]+)\\)");
     private static final Pattern ADR_FILE = Pattern.compile("^(\\d{4})-[a-z0-9-]+\\.md$");
+    private static final Pattern BLOCKING_DIALOG_PATTERN =
+            Pattern.compile("(?<![.\\w$])(?:window\\.)?(?:alert|confirm)\\s*\\(");
 
     @Test
     void webCoreModulesRemainPureAndNeverImportShell() throws IOException {
@@ -55,24 +57,10 @@ class ContractRulesTest {
         assertThat(violations).as("JS core purity violations").isEmpty();
     }
 
-    // Brownfield ratchet baseline: pre-existing ES6 circular edges frozen until burned down.
-    // New circular imports will immediately fail Ring 1.
-    private static final Set<String> LEGACY_CYCLE_EDGES = Set.of(
-            "modules/api.js -> modules/projects.js",
-            "modules/api.js -> modules/scenarios.js",
-            "modules/api.js -> modules/stubs.js",
-            "modules/bulk-actions.js -> modules/api.js",
-            "modules/bulk-actions.js -> modules/stubs.js",
-            "modules/import-export.js -> modules/api.js",
-            "modules/import-export.js -> modules/projects.js",
-            "modules/journal.js -> modules/stubs.js",
-            "modules/lifecycle.js -> modules/api.js",
-            "modules/lifecycle.js -> modules/projects.js",
-            "modules/lifecycle.js -> modules/stubs.js",
-            "modules/projects.js -> modules/stubs.js");
+    private static final Set<String> LEGACY_CYCLE_EDGES = Set.of();
 
     @Test
-    void es6ModuleGraphHasNoNewCycles() throws IOException {
+    void es6ModuleGraphHasZeroCycles() throws IOException {
         Path uiRoot = Path.of("src/main/resources/ui").toAbsolutePath().normalize();
         List<Path> jsFiles = filesWithExtension(uiRoot, ".js");
         assertThat(jsFiles).isNotEmpty();
@@ -100,8 +88,28 @@ class ContractRulesTest {
         List<String> newCycles = cycles.stream()
                 .filter(edge -> !LEGACY_CYCLE_EDGES.contains(edge))
                 .toList();
-        assertThat(newCycles)
-                .as("New circular ES6 module imports detected (not in frozen baseline)")
+        assertThat(newCycles).as("Circular ES6 module imports detected").isEmpty();
+    }
+
+    @Test
+    void webJsNeverUsesBlockingAlertOrConfirm() throws IOException {
+        Path uiRoot = Path.of("src/main/resources/ui");
+        List<Path> jsFiles = filesWithExtension(uiRoot, ".js");
+        assertThat(jsFiles).isNotEmpty();
+
+        List<String> violations = new ArrayList<>();
+        for (Path jsFile : jsFiles) {
+            String raw = Files.readString(jsFile, StandardCharsets.UTF_8);
+            String code = raw.replaceAll("/\\*[\\s\\S]*?\\*/", "").replaceAll("//.*", "");
+            Matcher m = BLOCKING_DIALOG_PATTERN.matcher(code);
+            if (m.find()) {
+                violations.add(uiRoot.relativize(jsFile).toString().replace('\\', '/')
+                        + " calls blocking dialog: "
+                        + m.group().trim());
+            }
+        }
+        assertThat(violations)
+                .as("UI JS must use non-blocking toasts and <dialog> instead of alert()/confirm()")
                 .isEmpty();
     }
 

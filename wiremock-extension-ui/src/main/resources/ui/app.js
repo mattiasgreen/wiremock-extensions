@@ -14,6 +14,7 @@ import {
   buildAnonymizedReport
 } from './modules/core/diagnostics.js';
 import { elements } from './modules/dom.js';
+import { showToast, confirmAction } from './modules/feedback.js';
 import { highlightJson } from './modules/highlighter.js';
 import {
   parseHash,
@@ -31,7 +32,8 @@ import {
   generateJavaStubFor,
   renderStubList,
   selectStub,
-  sendStubToTester
+  sendStubToTester,
+  registerStubCallbacks
 } from './modules/stubs.js';
 import {
   getRequestVerdict,
@@ -48,6 +50,10 @@ import {
   appendHeader,
   parseHeadersInput,
   updateTesterRoute,
+  displaySentRequest,
+  displayResponseResult,
+  saveTesterHistoryItem,
+  loadTesterHistoryFromStorage,
   setInspectorTab,
   clearTesterHistory,
   renderTesterResponse,
@@ -79,10 +85,12 @@ import {
 } from './modules/import-export.js';
 import {
   handleSelectAllToggle,
+  handleStubCheckboxClick,
   executeBulkAction,
   updateBulkToolbar
 } from './modules/bulk-actions.js';
 import {
+  registerApiCallbacks,
   doFetch,
   apiGet,
   loadMappings,
@@ -137,6 +145,25 @@ if (window.location.pathname && !window.location.pathname.endsWith('/')) {
 }
 
 // Wire inter-module callbacks
+registerApiCallbacks({
+  renderStubList,
+  renderJournal,
+  renderScenarios,
+  renderProjectSelector,
+  updateFilterCounts,
+  updateBulkToolbar,
+  applyRouteFromUrl,
+  parseHeadersInput,
+  updateTesterRoute,
+  displaySentRequest,
+  displayResponseResult,
+  saveTesterHistoryItem,
+  loadTesterHistoryFromStorage
+});
+registerStubCallbacks({
+  openStubEditor,
+  handleStubCheckboxClick
+});
 registerJournalLoader(loadJournal);
 registerScenarioFetchers({ doFetch, loadScenarios });
 setupOpenApiModal();
@@ -421,7 +448,7 @@ if (elements.btnEditorFormatJson) {
       const parsed = JSON.parse(bodyEl.value);
       bodyEl.value = JSON.stringify(parsed, null, 2);
     } catch (err) {
-      alert('Invalid JSON: ' + err.message);
+      showToast('Invalid JSON: ' + err.message, 'error');
     }
   });
 }
@@ -664,7 +691,7 @@ if (elements.btnJournalSnapshotFiltered) {
         renderJournal();
       }, 2000);
     } catch (err) {
-      alert('Failed to snapshot recordings: ' + err.message);
+      showToast('Failed to snapshot recordings: ' + err.message, 'error');
       elements.btnJournalSnapshotFiltered.innerHTML = origText;
       renderJournal();
     }
@@ -697,8 +724,8 @@ if (elements.btnRefreshJournal) {
   });
 }
 if (elements.btnResetJournal) {
-  elements.btnResetJournal.addEventListener('click', () => {
-    if (confirm('Are you sure you want to clear the request journal?')) {
+  elements.btnResetJournal.addEventListener('click', async () => {
+    if (await confirmAction('Are you sure you want to clear the request journal?', { title: 'Clear Journal', confirmLabel: 'Clear' })) {
       doFetch('/__admin/requests', { method: 'DELETE' })
         .then(() => {
           state.journalCurrentPage = 1;
@@ -741,8 +768,8 @@ if (elements.btnTesterResetForm) {
   });
 }
 if (elements.btnTesterClearHistory) {
-  elements.btnTesterClearHistory.addEventListener('click', () => {
-    if (confirm('Clear all request history?')) {
+  elements.btnTesterClearHistory.addEventListener('click', async () => {
+    if (await confirmAction('Clear all request history?', { title: 'Clear History', confirmLabel: 'Clear' })) {
       clearTesterHistory();
     }
   });
@@ -781,7 +808,7 @@ if (elements.btnTesterFormatJson) {
       elements.testerBody.value = JSON.stringify(parsed, null, 2);
       appendHeader('Content-Type', 'application/json');
     } catch (err) {
-      alert('Invalid JSON: ' + err.message);
+      showToast('Invalid JSON: ' + err.message, 'error');
     }
   });
 }
@@ -850,8 +877,8 @@ if (elements.btnRefreshScenarios) {
   });
 }
 if (elements.btnResetScenarios) {
-  elements.btnResetScenarios.addEventListener('click', () => {
-    if (confirm('Reset all scenarios to their Started state?')) {
+  elements.btnResetScenarios.addEventListener('click', async () => {
+    if (await confirmAction('Reset all scenarios to their Started state?', { title: 'Reset Scenarios', confirmLabel: 'Reset' })) {
       doFetch('/__admin/scenarios/reset', { method: 'POST' })
         .then(() => loadScenarios())
         .catch(err => console.warn('Could not reset scenarios', err));

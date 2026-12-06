@@ -5,7 +5,11 @@
  */
 import { state } from './state.js';
 import { elements, escapeHtml } from './dom.js';
+import { showToast } from './feedback.js';
 import { createStatefulModel, loadData } from './api.js';
+import { normalizeStatefulModelsToStubs } from './core/stub-helpers.js';
+
+export { normalizeStatefulModelsToStubs };
 
 export const DYNAMIC_TEMPLATES = {
   'case-management': {
@@ -181,55 +185,6 @@ export const DYNAMIC_TEMPLATES = {
 };
 
 /**
- * Normalizes stateful model rules into unified stub representations.
- */
-export function normalizeStatefulModelsToStubs(models) {
-  if (!Array.isArray(models)) return [];
-  const result = [];
-
-  models.forEach((model, modelIdx) => {
-    const entity = model.entity || 'entity';
-    const rules = Array.isArray(model.rules) ? model.rules : [];
-
-    rules.forEach((rule, ruleIdx) => {
-      const method = (rule.route && rule.route.method) || 'GET';
-      const path = (rule.route && rule.route.pathPattern) || `/${entity}`;
-      const statusCode = (rule.response && rule.response.statusCode) || 200;
-      const id = `dynamic-${entity}-${ruleIdx}`;
-
-      const invariants = Array.isArray(rule.invariants) ? rule.invariants : [];
-      const mutations = Array.isArray(rule.mutations) ? rule.mutations : [];
-
-      result.push({
-        id: id,
-        isDynamic: true,
-        name: `[🧠 STATEFUL] ${entity.toUpperCase()}: ${method} ${path}`,
-        priority: 1,
-        request: {
-          method: method,
-          urlPathTemplate: path
-        },
-        response: {
-          status: statusCode
-        },
-        model: model,
-        rule: rule,
-        entity: entity,
-        urlRange: `${path.replace(/{[^}]+}/g, '*')}`,
-        invariants: invariants,
-        mutations: mutations,
-        metadata: {
-          project: `🧠 ${entity}`,
-          tags: ['dynamic', 'stateful', entity]
-        }
-      });
-    });
-  });
-
-  return result;
-}
-
-/**
  * Initializes the dynamic stub creation modal and event listeners.
  */
 export function setupDynamicStubModal() {
@@ -281,7 +236,7 @@ export function setupDynamicStubModal() {
       try {
         modelData = JSON.parse(txtJson ? txtJson.value : '{}');
       } catch (err) {
-        alert('Invalid JSON in model definition: ' + err.message);
+        showToast('Invalid JSON in model definition: ' + err.message, 'error');
         return;
       }
 
@@ -299,7 +254,7 @@ export function setupDynamicStubModal() {
           return loadData();
         })
         .catch(err => {
-          alert('Failed to register dynamic model: ' + err.message);
+          showToast('Failed to register dynamic model: ' + err.message, 'error');
         })
         .finally(() => {
           btnSave.disabled = false;

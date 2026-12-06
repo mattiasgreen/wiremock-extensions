@@ -139,15 +139,11 @@ public class UiScenariosAndStatefulPlaywrightTest extends AbstractUiPlaywrightTe
         page.waitForSelector("#dynamic-stub-modal:not(.hidden)");
 
         page.locator("#dynamic-model-json").fill("{ malformed json syntax ]");
-        final boolean[] dialogHandled = {false};
-        page.onceDialog(dialog -> {
-            assertThat(dialog.message()).contains("Invalid JSON");
-            dialogHandled[0] = true;
-            dialog.accept();
-        });
         page.locator("#btn-save-dynamic").click();
-        page.waitForTimeout(100);
-        assertThat(dialogHandled[0]).isTrue();
+        Locator toast =
+                page.locator("#toast-container [data-testid='toast-message']").last();
+        toast.waitFor();
+        assertThat(toast.textContent()).contains("Invalid JSON");
         assertThat(page.locator("#dynamic-stub-modal").isVisible()).isTrue();
 
         page.locator("#dynamic-template-select").selectOption("order-fulfillment");

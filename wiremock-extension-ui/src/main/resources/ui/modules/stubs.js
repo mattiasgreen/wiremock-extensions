@@ -6,23 +6,27 @@ import { state } from './state.js';
 import { elements, escapeHtml } from './dom.js';
 import { highlightJson } from './highlighter.js';
 import { setRoute, toBase64, activateTab } from './router.js';
-import { getStubProject } from './projects.js';
-import { handleToggleStub, handleDeleteStub, openStubEditor } from './lifecycle.js';
-import { handleStubCheckboxClick, updateBulkToolbar } from './bulk-actions.js';
-import { normalizeStatefulModelsToStubs } from './dynamic-stubs.js';
 import { matchesStub } from './filter.js';
+import {
+  getStubUrl,
+  getStubProject,
+  normalizeStatefulModelsToStubs
+} from './core/stub-helpers.js';
 
-export function getStubUrl(req) {
-  if (!req) return '/';
-  return (
-    req.url ||
-    req.urlPath ||
-    req.urlPathTemplate ||
-    req.urlPattern ||
-    req.urlPathPattern ||
-    req.urlPathMatching ||
-    '/'
-  );
+export { getStubUrl };
+
+/** @type {{ openStubEditor: ?function(?Object<string, *>, boolean): void, handleStubCheckboxClick: ?function(string, boolean): void }} */
+const stubCallbacks = {
+  openStubEditor: null,
+  handleStubCheckboxClick: null
+};
+
+/**
+ * Registers action callbacks from lifecycle and bulk-actions modules to avoid circular imports.
+ * @param {{ openStubEditor: ?function(?Object<string, *>, boolean): void, handleStubCheckboxClick: ?function(string, boolean): void }} handlers
+ */
+export function registerStubCallbacks(handlers) {
+  Object.assign(stubCallbacks, handlers);
 }
 
 export function generateCurl(method, path, headers = {}, body = '') {
@@ -180,7 +184,7 @@ export function renderStubList() {
     const btnEmptyCreate = document.getElementById('btn-empty-create-stub');
     if (btnEmptyCreate) {
       btnEmptyCreate.addEventListener('click', () => {
-        openStubEditor(null, false);
+        if (stubCallbacks.openStubEditor) stubCallbacks.openStubEditor(null, false);
       });
     }
     if (elements.stubDetailEmpty) elements.stubDetailEmpty.classList.remove('hidden');
@@ -266,7 +270,7 @@ export function renderStubList() {
     if (chk) {
       chk.addEventListener('change', (e) => {
         e.stopPropagation();
-        handleStubCheckboxClick(stub.id, chk.checked);
+        if (stubCallbacks.handleStubCheckboxClick) stubCallbacks.handleStubCheckboxClick(stub.id, chk.checked);
       });
     }
 

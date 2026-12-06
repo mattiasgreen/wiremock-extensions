@@ -4,7 +4,9 @@
  */
 import { state } from './state.js';
 import { elements, escapeHtml } from './dom.js';
-import { getStubUrl, sendStubToTester } from './stubs.js';
+import { showToast } from './feedback.js';
+import { getStubUrl } from './core/stub-helpers.js';
+import { sendStubToTester } from './stubs.js';
 
 let doFetchFn = null;
 let loadScenariosFn = null;
@@ -202,7 +204,7 @@ export function attachScenarioEventListeners() {
           body: JSON.stringify({ state: targetState })
         })
         .then(() => { if (loadScenariosFn) loadScenariosFn(); })
-        .catch(err => alert('Failed to set scenario state: ' + err.message))
+        .catch(err => showToast('Failed to set scenario state: ' + err.message, 'error'))
         .finally(() => { btn.disabled = false; });
       }
     });
@@ -219,7 +221,7 @@ export function attachScenarioEventListeners() {
           body: JSON.stringify({ state: 'Started' })
         })
         .then(() => { if (loadScenariosFn) loadScenariosFn(); })
-        .catch(err => alert('Failed to reset scenario: ' + err.message))
+        .catch(err => showToast('Failed to reset scenario: ' + err.message, 'error'))
         .finally(() => { btn.disabled = false; });
       }
     });

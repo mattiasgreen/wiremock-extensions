@@ -83,7 +83,6 @@ public class UiNetEmPlaywrightTest {
         Browser browser = AbstractUiPlaywrightTest.getSharedBrowser();
         context = browser.newContext();
         page = context.newPage();
-        page.onDialog(dialog -> dialog.accept());
         page.onPageError(error -> {
             System.err.println("BROWSER UNCAUGHT ERROR: " + error);
             pageErrors.add(error);
@@ -199,6 +198,8 @@ public class UiNetEmPlaywrightTest {
 
         // 3. Click Reset All Toxics
         page.locator("#btn-netem-reset-all").click();
+        page.waitForSelector("#confirm-dialog[open]");
+        page.locator("#btn-confirm-ok").click();
         page.waitForSelector("#netem-toxics-list .empty-state");
         assertThat(page.locator("#netem-toxics-list").textContent()).contains("No network impairments active");
         assertThat(Integer.parseInt(statActiveToxics.textContent().trim())).isEqualTo(0);

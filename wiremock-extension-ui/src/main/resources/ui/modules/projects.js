@@ -4,42 +4,15 @@
  */
 import { state } from './state.js';
 import { elements } from './dom.js';
-import { getStubUrl } from './stubs.js';
+import { showToast } from './feedback.js';
 import { setProjectMode, snapshotProjectRecordings } from './api.js';
+import {
+  extractBaseSegment,
+  getStubProject,
+  getStubApi
+} from './core/stub-helpers.js';
 
-export function extractBaseSegment(path) {
-  if (!path || path === '/') return 'Root';
-  const clean = path.replace(/^https?:\/\/[^/]+/, '').split('?')[0];
-  const parts = clean.split('/').filter(Boolean);
-  if (parts.length === 0) return 'Root';
-  // If first segment is 'api', check second segment (e.g. /api/v1/orders -> orders)
-  if (parts[0].toLowerCase() === 'api' && parts.length > 1) {
-    if (/^v\d+$/i.test(parts[1]) && parts.length > 2) {
-      return parts[2].toLowerCase();
-    }
-    return parts[1].toLowerCase();
-  }
-  return parts[0].toLowerCase();
-}
-
-export function getStubProject(stub) {
-  if (stub.metadata && stub.metadata.project) {
-    return String(stub.metadata.project);
-  }
-  const url = getStubUrl(stub.request);
-  const base = extractBaseSegment(url);
-  return base ? `api-${base}` : 'Ungrouped';
-}
-
-export function getStubApi(stub) {
-  if (stub.metadata && stub.metadata.api) {
-    return String(stub.metadata.api);
-  }
-  if (stub.metadata && Array.isArray(stub.metadata.tags) && stub.metadata.tags.length > 0) {
-    return String(stub.metadata.tags[0]);
-  }
-  return 'General';
-}
+export { extractBaseSegment, getStubProject, getStubApi };
 
 export function computeProjects() {
   const all = [...state.currentStubs, ...state.disabledStubs];
@@ -160,7 +133,7 @@ export function setupProjectLifecycleBar(loadDataFn) {
         await setProjectMode(targetProject, targetMode);
         if (loadDataFn) await loadDataFn();
       } catch (err) {
-        alert('Failed to switch project mode: ' + err.message);
+        showToast('Failed to switch project mode: ' + err.message, 'error');
       } finally {
         if (elements.btnProjectModeToggle) elements.btnProjectModeToggle.disabled = false;
       }
@@ -175,9 +148,9 @@ export function setupProjectLifecycleBar(loadDataFn) {
         elements.btnProjectSnapshot.textContent = 'Capturing...';
         const res = await snapshotProjectRecordings(targetProject);
         if (loadDataFn) await loadDataFn();
-        alert(`Snapshot complete! Captured ${res.totalRecorded || 0} stubs in disabled state for review.`);
+        showToast(`Snapshot complete! Captured ${res.totalRecorded || 0} stubs in disabled state for review.`, 'success');
       } catch (err) {
-        alert('Failed to snapshot project recordings: ' + err.message);
+        showToast('Failed to snapshot project recordings: ' + err.message, 'error');
       } finally {
         if (elements.btnProjectSnapshot) {
           elements.btnProjectSnapshot.disabled = false;

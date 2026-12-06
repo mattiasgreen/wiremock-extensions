@@ -4,7 +4,9 @@
  */
 
 import { state } from './state.js';
+import { NetEmProxy, NetEmJournalEntry } from './core/types.js';
 import { doFetch } from './api.js';
+import { showToast, confirmAction } from './feedback.js';
 
 let journalRefreshTimer = null;
 let currentProxyName = 'wiremock-netem';
@@ -47,7 +49,7 @@ export function initNetEmTab() {
   const resetAllBtn = document.getElementById('btn-netem-reset-all');
   if (resetAllBtn) {
     resetAllBtn.addEventListener('click', async () => {
-      if (confirm('Reset all NetEm toxics? Traffic will return to normal.')) {
+      if (await confirmAction('Reset all NetEm toxics? Traffic will return to normal.', { title: 'Reset NetEm Toxics', confirmLabel: 'Reset' })) {
         await resetAllToxics();
       }
     });
@@ -194,19 +196,21 @@ export async function loadNetEmStatus(silent = false) {
   try {
     const res = await doFetch('/__admin/tcp-netem/proxies');
     if (!res.ok) return;
+    /** @type {!Array<!NetEmProxy>} */
     const proxies = await res.json();
     if (!proxies || proxies.length === 0) {
       renderNoProxies();
       return;
     }
 
+    /** @type {!NetEmProxy} */
     const proxy = proxies[0];
     currentProxyName = proxy.name;
 
     // Ingress badge
     const badge = document.getElementById('netem-ingress-info');
     if (badge) {
-      badge.textContent = `Ingress: 127.0.0.1:${proxy['listenPort']} ➔ Target: ${proxy['targetHost']}:${proxy['targetPort']} (${proxy.name})`;
+      badge.textContent = `Ingress: 127.0.0.1:${proxy.listenPort} ➔ Target: ${proxy.targetHost}:${proxy.targetPort} (${proxy.name})`;
     }
 
     // Stats
@@ -346,6 +350,7 @@ export async function loadNetEmJournal() {
   }
 }
 
+/** @param {!Array<!NetEmJournalEntry>} entries */
 function renderJournal(entries) {
   const tbody = document.getElementById('netem-journal-tbody');
   if (!tbody) return;
@@ -356,14 +361,14 @@ function renderJournal(entries) {
   }
 
   tbody.innerHTML = entries.map(e => {
-    const timeStr = new Date(e['timestampEpochMs']).toLocaleTimeString();
+    const timeStr = new Date(e.timestampEpochMs).toLocaleTimeString();
     const targetScope = e.scope || e.correlationId;
     const corrBadge = targetScope
       ? `<span class="badge-corr-table">${escapeHtml(targetScope)}</span>`
       : '<span class="muted-text">-</span>';
 
     const outcomeBadge = e.impaired
-      ? `<span class="netem-outcome outcome-impaired" title="${escapeHtml(e['appliedToxics'])}">⚠️ Impaired</span>`
+      ? `<span class="netem-outcome outcome-impaired" title="${escapeHtml(e.appliedToxics)}">⚠️ Impaired</span>`
       : '<span class="netem-outcome outcome-normal">✅ Normal</span>';
 
     return `
@@ -371,9 +376,9 @@ function renderJournal(entries) {
         <td class="cell-time">${timeStr}</td>
         <td class="cell-corr">${corrBadge}</td>
         <td class="cell-addr">${escapeHtml(e.clientAddress || 'unknown')}</td>
-        <td class="cell-num">${e['durationMs']}ms</td>
-        <td class="cell-num">${e['bytesUpstream']}B / ${e['bytesDownstream']}B</td>
-        <td class="cell-toxics">${escapeHtml(e['appliedToxics'] || e.terminationReason || '-')}</td>
+        <td class="cell-num">${e.durationMs}ms</td>
+        <td class="cell-num">${e.bytesUpstream}B / ${e.bytesDownstream}B</td>
+        <td class="cell-toxics">${escapeHtml(e.appliedToxics || e.terminationReason || '-')}</td>
         <td class="cell-outcome">${outcomeBadge}</td>
       </tr>
     `;
@@ -450,7 +455,7 @@ function updateAttributeInputs(type) {
 async function submitNewToxic() {
   const name = document.getElementById('netem-toxic-name')?.value?.trim();
   if (!name) {
-    alert('Please enter a unique toxic name.');
+    showToast('Please enter a unique toxic name.', 'error');
     return;
   }
   const type = document.getElementById('netem-toxic-type')?.value;
@@ -500,10 +505,10 @@ async function submitNewToxic() {
       await loadNetEmStatus();
     } else {
       const err = await res.json().catch(() => ({}));
-      alert(`Failed to add toxic: ${err.error || res.statusText}`);
+      showToast(`Failed to add toxic: ${err.error || res.statusText}`, 'error');
     }
   } catch (e) {
-    alert(`Error: ${e.message}`);
+    showToast(`Error: ${e.message}`, 'error');
   }
 }
 

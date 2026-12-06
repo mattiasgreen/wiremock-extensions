@@ -5,7 +5,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import com.github.tomakehurst.wiremock.WireMockServer;
 import com.github.tomakehurst.wiremock.core.WireMockConfiguration;
-import com.microsoft.playwright.Dialog;
 import com.microsoft.playwright.Locator;
 import com.microsoft.playwright.Page;
 import com.microsoft.playwright.options.WaitForSelectorState;
@@ -136,8 +135,9 @@ public class UiOpenApiPlaywrightTest extends AbstractUiPlaywrightTest {
             if (page.locator(".stub-card").count() > 0) {
                 page.locator("#chk-select-all").click();
                 page.waitForSelector("#bulk-actions-bar:not(.hidden)");
-                page.onceDialog(Dialog::accept);
                 page.locator("#btn-bulk-delete").click();
+                page.waitForSelector("#confirm-dialog[open]");
+                page.locator("#btn-confirm-ok").click();
                 page.waitForSelector(".stub-list .empty-state");
                 assertThat(page.locator(".stub-card").count()).isEqualTo(0);
             }
@@ -376,8 +376,8 @@ public class UiOpenApiPlaywrightTest extends AbstractUiPlaywrightTest {
             page.waitForSelector("#project-lifecycle-bar:not(.hidden)");
             assertThat(page.locator("#project-mode-badge").textContent()).contains("LIVE PROXY");
 
-            page.onceDialog(dialog -> dialog.accept());
             page.locator("#btn-project-snapshot").click();
+            page.waitForSelector("#toast-container [data-testid='toast-message']:has-text('Snapshot complete')");
 
             page.waitForSelector("#btn-filter-disabled");
             page.locator("#btn-filter-disabled").click();

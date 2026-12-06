@@ -5,7 +5,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import com.github.tomakehurst.wiremock.WireMockServer;
 import com.github.tomakehurst.wiremock.core.WireMockConfiguration;
-import com.microsoft.playwright.Dialog;
 import com.microsoft.playwright.Locator;
 import com.microsoft.playwright.Page;
 import java.net.URI;
@@ -122,8 +121,9 @@ public class UiJournalAndTesterPlaywrightTest extends AbstractUiPlaywrightTest {
         page.locator("#btn-expand-tester-history").click();
         assertThat(historyPanel.getAttribute("class")).doesNotContain("collapsed");
 
-        page.onceDialog(Dialog::accept);
         page.locator("#btn-tester-clear-history").click();
+        page.waitForSelector("#confirm-dialog[open]");
+        page.locator("#btn-confirm-ok").click();
         assertThat(page.locator(".history-item").count()).isEqualTo(0);
 
         assertThat(pageErrors).isEmpty();
