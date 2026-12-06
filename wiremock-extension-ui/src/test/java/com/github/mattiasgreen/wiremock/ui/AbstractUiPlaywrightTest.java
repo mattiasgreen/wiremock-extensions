@@ -34,6 +34,7 @@ public abstract class AbstractUiPlaywrightTest {
     protected static final List<String> consoleErrors = Collections.synchronizedList(new ArrayList<>());
     protected static final List<String> pageErrors = Collections.synchronizedList(new ArrayList<>());
     protected static final List<String> httpErrors = Collections.synchronizedList(new ArrayList<>());
+    protected final List<String> expectedErrorPatterns = Collections.synchronizedList(new ArrayList<>());
     protected static com.github.mattiasgreen.wiremock.async.engine.AsyncEngine asyncEngine;
 
     private static boolean initialized = false;
@@ -93,6 +94,7 @@ public abstract class AbstractUiPlaywrightTest {
         consoleErrors.clear();
         pageErrors.clear();
         httpErrors.clear();
+        expectedErrorPatterns.clear();
 
         context = browser.newContext(
                 new Browser.NewContextOptions().setPermissions(List.of("clipboard-read", "clipboard-write")));
@@ -136,11 +138,49 @@ public abstract class AbstractUiPlaywrightTest {
         });
     }
 
+    /**
+     * Narrow per-test opt-out allowing expected HTTP/page/console errors matching a substring
+     * (for example tests that intentionally trigger a 404/409 or synthetic error boundary).
+     */
+    protected void expectErrorMatching(String substring) {
+        if (substring != null && !substring.isBlank()) {
+            expectedErrorPatterns.add(substring);
+        }
+    }
+
+    private List<String> filterUnexpected(List<String> errors) {
+        List<String> unexpected = new ArrayList<>();
+        synchronized (errors) {
+            for (String err : errors) {
+                boolean allowed = false;
+                synchronized (expectedErrorPatterns) {
+                    for (String pattern : expectedErrorPatterns) {
+                        if (err != null && err.contains(pattern)) {
+                            allowed = true;
+                            break;
+                        }
+                    }
+                }
+                if (!allowed) {
+                    unexpected.add(err);
+                }
+            }
+        }
+        return unexpected;
+    }
+
     @AfterEach
     void tearDownEach() {
         try {
-            assertThat(pageErrors).as("Uncaught page errors in test").isEmpty();
-            assertThat(consoleErrors).as("Browser console errors in test").isEmpty();
+            assertThat(filterUnexpected(pageErrors))
+                    .as("Uncaught page errors in test")
+                    .isEmpty();
+            assertThat(filterUnexpected(consoleErrors))
+                    .as("Browser console errors in test")
+                    .isEmpty();
+            assertThat(filterUnexpected(httpErrors))
+                    .as("Unexpected HTTP >= 400 errors in test")
+                    .isEmpty();
         } finally {
             if (activeProfiler != null) {
                 activeProfiler.stopAndRecord();

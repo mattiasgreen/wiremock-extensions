@@ -62,11 +62,11 @@ export function resolveMacro(val) {
 /**
  * Loads user preferences from browser localStorage, falling back to defaults.
  *
- * @returns {{ headers: Array<{ name: string, value: string, enabled: boolean }>, excludedJsonPaths: string[] }}
+ * @returns {{ headers: !Array<{ name: string, value: string, enabled: boolean }>, excludedJsonPaths: !Array<string> }}
  */
 export function loadPreferences() {
   try {
-    const saved = localStorage.getItem(LOCAL_SETTINGS_KEY);
+    const saved = window.localStorage.getItem(LOCAL_SETTINGS_KEY);
     if (saved) {
       const parsed = JSON.parse(saved);
       const headers = Array.isArray(parsed.headers) ? parsed.headers : DEFAULT_HEADERS;
@@ -77,7 +77,7 @@ export function loadPreferences() {
 
   let headers = DEFAULT_HEADERS;
   try {
-    const savedHeaders = localStorage.getItem(LOCAL_HEADERS_KEY);
+    const savedHeaders = window.localStorage.getItem(LOCAL_HEADERS_KEY);
     if (savedHeaders) {
       const parsed = JSON.parse(savedHeaders);
       if (Array.isArray(parsed)) {
@@ -95,7 +95,7 @@ export function loadPreferences() {
 /**
  * Persists preferences into browser localStorage.
  *
- * @param {{ headers?: Array<{ name: string, value: string, enabled?: boolean }>, excludedJsonPaths?: string[] }} prefs
+ * @param {{ headers: (!Array<!Object>|undefined), excludedJsonPaths: (!Array<string>|undefined) }} prefs
  */
 export function savePreferences(prefs) {
   if (!prefs || typeof prefs !== 'object') return;
@@ -105,8 +105,8 @@ export function savePreferences(prefs) {
 
   const toSave = { headers, excludedJsonPaths };
   try {
-    localStorage.setItem(LOCAL_SETTINGS_KEY, JSON.stringify(toSave));
-    localStorage.setItem(LOCAL_HEADERS_KEY, JSON.stringify(headers));
+    window.localStorage.setItem(LOCAL_SETTINGS_KEY, JSON.stringify(toSave));
+    window.localStorage.setItem(LOCAL_HEADERS_KEY, JSON.stringify(headers));
   } catch (_) {}
 }
 
@@ -128,7 +128,7 @@ export function saveExcludedJsonPaths(paths) {
 
 export function isLocalHeadersEnabled() {
   try {
-    const saved = localStorage.getItem(LOCAL_HEADERS_ENABLED_KEY);
+    const saved = window.localStorage.getItem(LOCAL_HEADERS_ENABLED_KEY);
     if (saved === null) return true;
     return saved === 'true';
   } catch (_) {
@@ -138,7 +138,7 @@ export function isLocalHeadersEnabled() {
 
 export function setLocalHeadersEnabled(enabled) {
   try {
-    localStorage.setItem(LOCAL_HEADERS_ENABLED_KEY, enabled ? 'true' : 'false');
+    window.localStorage.setItem(LOCAL_HEADERS_ENABLED_KEY, enabled ? 'true' : 'false');
   } catch (_) {}
 }
 
@@ -147,7 +147,7 @@ export function setLocalHeadersEnabled(enabled) {
  *
  * @param {string} path
  * @param {string} key
- * @param {string[]} excludedPaths
+ * @param {!Array<string>=} excludedPaths
  * @returns {boolean}
  */
 export function isJsonPathExcluded(path, key, excludedPaths = []) {

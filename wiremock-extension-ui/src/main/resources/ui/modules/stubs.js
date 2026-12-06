@@ -66,7 +66,7 @@ export function findCatalogStubById(id) {
   return stubCatalog.getById(id);
 }
 
-export function getVisibleCatalogStubs(searchQuery) {
+export function getVisibleCatalogStubs(searchQuery = undefined) {
   const filter = (searchQuery !== undefined ? searchQuery : (elements.searchBox && elements.searchBox.value || '')).trim();
   return stubCatalog.query({
     search: filter,

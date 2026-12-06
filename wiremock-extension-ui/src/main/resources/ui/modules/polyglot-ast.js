@@ -22,11 +22,7 @@ import {
  * Formats a concise payload descriptor badge combining non-trivial container encoding,
  * syntax format, non-UTF-8 character encoding, and byte size.
  *
- * @param {object} [opts]
- * @param {string} [opts.format='TEXT']
- * @param {string|null} [opts.encoding=null]
- * @param {string} [opts.charset='UTF-8']
- * @param {string|number|null} [opts.sizeKb=null]
+ * @param {!Object=} opts - Descriptor options (format, encoding, charset, sizeKb)
  * @returns {string}
  */
 export function formatPayloadDescriptor({ format = 'TEXT', encoding = null, charset = 'UTF-8', sizeKb = null } = {}) {
@@ -120,7 +116,7 @@ export function unescapeXmlEntities(str) {
  * `tokenStart` and `tokenEnd` include the surrounding double quotes; `valueStart`/`valueEnd` exclude them.
  *
  * @param {string} jsonText
- * @returns {Array<{ tokenStart: number, tokenEnd: number, valueStart: number, valueEnd: number, rawValue: string, path: string, key: string }>}
+ * @returns {!Array<{ tokenStart: number, tokenEnd: number, valueStart: number, valueEnd: number, rawValue: string, path: string, key: string }>}
  */
 export function scanJsonStringLiterals(jsonText) {
   if (typeof jsonText !== 'string' || !jsonText.trim()) return [];
@@ -303,8 +299,8 @@ function findTagEndOffset(xmlText, startIdx) {
  * embedded payload regions, tracking exact character spans.
  *
  * @param {string} xmlText
- * @param {string} [basePath='$']
- * @returns {Array<{ tagName: string, path: string, key: string, encoding: 'XML_CDATA'|'XML_ENTITY_TEXT', span: { start: number, end: number }, rawValue: string, unescapedValue: string }>}
+ * @param {string=} basePath
+ * @returns {!Array<{ tagName: string, path: string, key: string, encoding: string, span: { start: number, end: number }, rawValue: string, unescapedValue: string }>}
  */
 export function scanXmlEmbeddedRegions(xmlText, basePath = '$') {
   if (typeof xmlText !== 'string' || !xmlText.trim()) return [];
@@ -594,10 +590,10 @@ function analyzeJsonStringLiteral(lit, maxDepth, currentDepth, basePath, idx) {
  * Recursively discovers embedded JSON, XML, KV, or Base64 payloads inside raw text with exact spans.
  *
  * @param {string} text
- * @param {number} [maxDepth=5]
- * @param {number} [currentDepth=0]
- * @param {string} [basePath='$']
- * @returns {Array<object>}
+ * @param {number=} maxDepth
+ * @param {number=} currentDepth
+ * @param {string=} basePath
+ * @returns {!Array<!Object>}
  */
 export function discoverEmbeddedPayloads(text, maxDepth = 5, currentDepth = 0, basePath = '$') {
   if (typeof text !== 'string' || currentDepth >= maxDepth) return [];
@@ -768,11 +764,9 @@ function encodeNodeWireToken(wireText, node, isParentJson) {
  * Falls back to strict JSONPath traversal (never top-level key lookup) only when parentText was externally reformatted.
  *
  * @param {string} parentText
- * @param {object} node
+ * @param {!Object} node
  * @param {string} editedUnescapedText
- * @param {object} [options]
- * @param {'auto'|'compact'|'multiline'|null} [options.wireStyleOverride=null]
- * @param {string|null} [options.parentPath=null]
+ * @param {!Object=} options - Splice options (wireStyleOverride, parentPath)
  * @returns {string}
  */
 export function spliceEmbeddedPayloadEdit(parentText, node, editedUnescapedText, { wireStyleOverride = null, parentPath = null } = {}) {
@@ -844,9 +838,9 @@ export function spliceEmbeddedPayloadEdit(parentText, node, editedUnescapedText,
  * up through all intermediate parents back to `rootText`.
  *
  * @param {string} rootText
- * @param {Array<object>|object} nodePathChain
+ * @param {(!Array<!Object>|!Object)} nodePathChain
  * @param {string} editedLeafText
- * @param {object} [options]
+ * @param {!Object=} options
  * @returns {string}
  */
 export function applyNestedPathEdit(rootText, nodePathChain, editedLeafText, options = {}) {
@@ -870,10 +864,10 @@ export function applyNestedPathEdit(rootText, nodePathChain, editedLeafText, opt
  * Applies edited text of a single child node back into its parent container text with optional validation.
  *
  * @param {string} parentText
- * @param {object} nodeDescriptor
+ * @param {!Object} nodeDescriptor
  * @param {string} editedChildText
- * @param {object} [options]
- * @param {object|null} [parentDescriptor=null]
+ * @param {!Object=} options
+ * @param {?Object=} parentDescriptor
  * @returns {string}
  */
 export function applyNestedPayloadEdit(parentText, nodeDescriptor, editedChildText, options = {}, parentDescriptor = null) {
@@ -887,7 +881,7 @@ export function applyNestedPayloadEdit(parentText, nodeDescriptor, editedChildTe
   }
 
   let wireStyleOverride = options.wireStyleOverride || null;
-  if (!wireStyleOverride && options.minifyOnSave === true) {
+  if (!wireStyleOverride && options['minifyOnSave'] === true) {
     wireStyleOverride = 'compact';
   }
 
@@ -900,9 +894,9 @@ export function applyNestedPayloadEdit(parentText, nodeDescriptor, editedChildTe
 /**
  * Cascades edits from a legacy lens stack frame list up to root wire text.
  *
- * @param {Array<{ text?: string, payload?: string, descriptor?: object }>} stackFrames
+ * @param {!Array<!Object>} stackFrames
  * @param {string} deepestEditedText
- * @param {object} [options={}]
+ * @param {!Object=} options
  * @returns {string}
  */
 export function cascadeLensStackToRoot(stackFrames, deepestEditedText, options = {}) {
@@ -935,9 +929,9 @@ export function cascadeLensStackToRoot(stackFrames, deepestEditedText, options =
  * filters any overlapping spans, and slices into ordered code/embedded segments with zero placeholders.
  *
  * @param {string} text
- * @param {number} [maxDepth=5]
- * @param {object|string|string[]|null} [headers=null]
- * @returns {{ formattedText: string, format: string, charset: string, nodes: Array<object>, segments: Array<{ type: 'code'|'embedded', text?: string, format?: string, node?: object }> }}
+ * @param {number=} maxDepth
+ * @param {(Object|string|!Array<string>|null)=} headers
+ * @returns {{ formattedText: string, format: string, charset: string, nodes: !Array<!Object>, segments: !Array<!Object> }}
  */
 export function buildPolyglotSegments(text, maxDepth = 5, headers = null) {
   if (typeof text !== 'string' || !text) {

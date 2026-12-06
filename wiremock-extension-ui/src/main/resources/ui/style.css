@@ -2,10 +2,20 @@
   --bg-primary: #0f172a;
   --bg-secondary: #1e293b;
   --bg-tertiary: #334155;
+  --bg-surface: #1e293b;
+  --bg-card: #1e293b;
+  --bg-code: #0b1120;
+  --bg-hover: #334155;
   --text-main: #f8fafc;
+  --text-primary: #f8fafc;
+  --text-color: #f8fafc;
   --text-muted: #94a3b8;
   --accent-color: #38bdf8;
+  --primary: #38bdf8;
   --border-color: #334155;
+  --color-success: #10b981;
+  --color-danger: #ef4444;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   --badge-get: #10b981;
   --badge-post: #3b82f6;
   --badge-put: #f59e0b;
@@ -4274,6 +4284,34 @@ a[disabled].cap-disabled,
 
 .toast-close:hover {
   color: var(--text-primary, #f1f5f9);
+}
+
+.global-error-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 16px;
+  background-color: rgba(239, 68, 68, 0.16);
+  border-bottom: 1px solid var(--color-danger);
+  color: var(--text-primary);
+  font-size: 0.85rem;
+}
+
+.global-error-banner.hidden {
+  display: none;
+}
+
+.global-error-message {
+  flex: 1 1 auto;
+  word-break: break-word;
+}
+
+.global-error-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
 }
 
 

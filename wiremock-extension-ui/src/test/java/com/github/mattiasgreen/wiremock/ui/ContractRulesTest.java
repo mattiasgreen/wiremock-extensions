@@ -68,7 +68,8 @@ class ContractRulesTest {
             String code = stripJsComments(Files.readString(jsFile, StandardCharsets.UTF_8));
             Matcher m = BLOCKING_DIALOG_PATTERN.matcher(code);
             while (m.find()) {
-                violations.add(jsFile + " uses forbidden blocking dialog: " + m.group().trim());
+                violations.add(
+                        jsFile + " uses forbidden blocking dialog: " + m.group().trim());
             }
         }
         assertThat(violations).as("Blocking browser dialog violations").isEmpty();
@@ -139,7 +140,9 @@ class ContractRulesTest {
         }
 
         Path adrDir = repoRoot.resolve("docs/adr");
-        assertThat(Files.isDirectory(adrDir)).as("docs/adr directory must exist").isTrue();
+        assertThat(Files.isDirectory(adrDir))
+                .as("docs/adr directory must exist")
+                .isTrue();
         List<Path> adrFiles = filesWithExtension(adrDir, ".md").stream()
                 .filter(p -> !"README.md".equalsIgnoreCase(p.getFileName().toString()))
                 .toList();

@@ -97,8 +97,8 @@ export function normalizeCharsetName(charset) {
  * Detects character encoding from XML prolog declaration or HTTP/Casual headers.
  * Priority: 1. XML prolog encoding, 2. X-Casual-Charset header, 3. Content-Type charset, 4. 'UTF-8'.
  *
- * @param {string} [text] Payload text
- * @param {object|string|string[]} [headers] Header map, raw multi-line header text, or header line array
+ * @param {string=} text Payload text
+ * @param {(Object|string|!Array<string>|null)=} headers Header map, raw multi-line header text, or header line array
  * @returns {string} Canonical uppercase charset (defaults to 'UTF-8')
  */
 export function detectCharset(text, headers = null) {
@@ -201,8 +201,8 @@ export function encodeStringToBytes(str, charset = 'UTF-8') {
 /**
  * Decodes a byte buffer into a string using the specified character encoding.
  *
- * @param {Uint8Array|ArrayBuffer|number[]} bytes
- * @param {string} [charset='UTF-8']
+ * @param {(!Uint8Array|!ArrayBuffer|!Array<number>|null)} bytes
+ * @param {string=} charset
  * @returns {string}
  */
 export function decodeBytesToString(bytes, charset = 'UTF-8') {
@@ -381,7 +381,7 @@ export function decodeBase64ToUtf8(b64Str) {
  * Returns null if not Base64 or not a valid JSON object/array.
  *
  * @param {string} b64Str
- * @returns {object|array|null}
+ * @returns {(Object|Array|null)}
  */
 export function tryDecodeBase64Json(b64Str) {
   if (typeof b64Str !== 'string') return null;

@@ -243,7 +243,7 @@ function buildRowHtml(req) {
   `;
 
   if (isExpanded) {
-    const isLoadingBodies = Boolean(req.summaryOnly);
+    const isLoadingBodies = Boolean(req['summaryOnly']);
     const reqHeadersHtml = highlightJson(reqHeaders);
     const reqBodyRaw = (req.request && (req.request.body || req.request.bodyAsBase64)) || '';
     const reqFmt = reqBodyRaw ? detectFormat(reqBodyRaw) : 'text';

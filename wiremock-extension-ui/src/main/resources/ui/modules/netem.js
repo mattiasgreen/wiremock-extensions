@@ -215,7 +215,7 @@ export async function loadNetEmStatus(silent = false) {
     // Ingress badge
     const badge = document.getElementById('netem-ingress-info');
     if (badge) {
-      badge.textContent = `Ingress: 127.0.0.1:${proxy.listenPort} ➔ Target: ${proxy.targetHost}:${proxy.targetPort} (${proxy.name})`;
+      badge.textContent = `Ingress: 127.0.0.1:${proxy['listenPort']} ➔ Target: ${proxy['targetHost']}:${proxy['targetPort']} (${proxy.name})`;
     }
 
     // Stats
@@ -365,14 +365,14 @@ function renderJournal(entries) {
   }
 
   tbody.innerHTML = entries.map(e => {
-    const timeStr = new Date(e.timestampEpochMs).toLocaleTimeString();
+    const timeStr = new Date(e['timestampEpochMs']).toLocaleTimeString();
     const targetScope = e.scope || e.correlationId;
     const corrBadge = targetScope
       ? `<span class="badge-corr-table">${escapeHtml(targetScope)}</span>`
       : '<span class="muted-text">-</span>';
 
     const outcomeBadge = e.impaired
-      ? `<span class="netem-outcome outcome-impaired" title="${escapeHtml(e.appliedToxics)}">⚠️ Impaired</span>`
+      ? `<span class="netem-outcome outcome-impaired" title="${escapeHtml(e['appliedToxics'])}">⚠️ Impaired</span>`
       : '<span class="netem-outcome outcome-normal">✅ Normal</span>';
 
     return `
@@ -381,8 +381,8 @@ function renderJournal(entries) {
         <td class="cell-corr">${corrBadge}</td>
         <td class="cell-addr">${escapeHtml(e.clientAddress || 'unknown')}</td>
         <td class="cell-num">${e.durationMs}ms</td>
-        <td class="cell-num">${e.bytesUpstream}B / ${e.bytesDownstream}B</td>
-        <td class="cell-toxics">${escapeHtml(e.appliedToxics || e.terminationReason || '-')}</td>
+        <td class="cell-num">${e['bytesUpstream']}B / ${e['bytesDownstream']}B</td>
+        <td class="cell-toxics">${escapeHtml(e['appliedToxics'] || e.terminationReason || '-')}</td>
         <td class="cell-outcome">${outcomeBadge}</td>
       </tr>
     `;

@@ -150,7 +150,7 @@ export function filterMessages(messages, query) {
     if (msg.destination) tokens.push(msg.destination);
 
     if (msg.headers && typeof msg.headers === 'object') {
-      for (const [k, v] of Object.entries(msg.headers)) {
+      for (const [k, v] of Object.entries(/** @type {!Object} */ (msg.headers))) {
         tokens.push(k);
         tokens.push(String(v));
       }

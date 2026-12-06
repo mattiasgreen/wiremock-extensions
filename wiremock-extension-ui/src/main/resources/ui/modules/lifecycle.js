@@ -312,7 +312,7 @@ export const STUB_TEMPLATES = {
 function cleanStubForWireMock(stub) {
   if (!stub || typeof stub !== 'object') return stub;
   const clean = { ...stub };
-  delete clean._disabled;
+  delete clean['_disabled'];
   return clean;
 }
 
@@ -348,8 +348,8 @@ export function openStubEditor(stub, clone = false, customTitle = null) {
   if (stub && clone) {
     initialStub = cleanStubForWireMock(stub);
     initialStub.name = `${stub.name || 'Stub'} (Copy)`;
-    delete initialStub.id;
-    delete initialStub.uuid;
+    delete initialStub['id'];
+    delete initialStub['uuid'];
   } else if (stub) {
     initialStub = cleanStubForWireMock(stub);
   } else {

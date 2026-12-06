@@ -7,7 +7,13 @@
 
 import { state, getWireMockUri } from './modules/state.js';
 import { elements } from './modules/dom.js';
-import { initDialogSystem } from './modules/dialog.js';
+import { initDialogSystem, showToast } from './modules/dialog.js';
+import {
+  createDiagnosticState,
+  recordEvent,
+  recordError,
+  buildAnonymizedReport
+} from './modules/core/diagnostics.js';
 import {
   highlightJson,
   formatPayload,
@@ -171,7 +177,8 @@ export {
   initQueues,
   refreshQueues,
   filterDestinations,
-  filterMessages
+  filterMessages,
+  getAnonymizedDiagnosticReport
 };
 
 // Normalize base pathname with trailing slash for relative neighbor URLs (e.g. ../swagger-ui/)
@@ -242,10 +249,109 @@ registerRouteHandlers({
   }
 });
 
+let diagnosticState = createDiagnosticState(50, 20);
+let buildProvenance = { commit: 'unknown', buildTimestamp: '' };
+
+function recordDiagnosticEvent(type, detail = '') {
+  diagnosticState = recordEvent(diagnosticState, type, detail, new Date().toISOString());
+}
+
+function showGlobalErrorBanner(message) {
+  const banner = document.getElementById('global-error-banner');
+  const msgEl = document.getElementById('global-error-message');
+  if (msgEl) {
+    msgEl.textContent = message;
+  }
+  if (banner) {
+    banner.classList.remove('hidden');
+  }
+}
+
+function getAnonymizedDiagnosticReport() {
+  return buildAnonymizedReport(diagnosticState, {
+    commit: buildProvenance.commit,
+    buildTimestamp: buildProvenance.buildTimestamp,
+    route: window.location.hash || '#stubs',
+    demoMode: isDemoModeActive(),
+    userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : '',
+    generatedAt: new Date().toISOString(),
+  });
+}
+
+async function copyDiagnosticsReport() {
+  recordDiagnosticEvent('copy-diagnostics', window.location.hash || '#stubs');
+  const json = JSON.stringify(getAnonymizedDiagnosticReport(), null, 2);
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(json);
+      showToast('Anonymized diagnostic report copied to clipboard', { type: 'success' });
+      return;
+    }
+  } catch (err) {
+    // Fall back to execCommand copy below
+  }
+  const textarea = document.createElement('textarea');
+  textarea.value = json;
+  textarea.setAttribute('readonly', '');
+  textarea.style.position = 'fixed';
+  textarea.style.opacity = '0';
+  document.body.appendChild(textarea);
+  textarea.select();
+  try {
+    document.execCommand('copy');
+    showToast('Anonymized diagnostic report copied to clipboard', { type: 'success' });
+  } catch (err) {
+    showToast('Failed to copy diagnostic report', { type: 'error' });
+  } finally {
+    textarea.remove();
+  }
+}
+
+function initDiagnosticsBoundary() {
+  window.addEventListener('error', (event) => {
+    const errObj = event && event.error;
+    const msg = (event && event.message) || (errObj && errObj.message) || 'Unexpected runtime error';
+    const stack = (errObj && errObj.stack) || '';
+    diagnosticState = recordError(diagnosticState, 'window.error', msg, stack, new Date().toISOString());
+    const latest = diagnosticState.errors[diagnosticState.errors.length - 1];
+    showGlobalErrorBanner(`Unexpected error: ${latest ? latest.message : msg}`);
+  });
+
+  window.addEventListener('unhandledrejection', (event) => {
+    const reason = event && event.reason;
+    const msg = reason instanceof Error ? reason.message : String(reason || 'Unhandled promise rejection');
+    const stack = reason instanceof Error && reason.stack ? reason.stack : '';
+    diagnosticState = recordError(diagnosticState, 'unhandledrejection', msg, stack, new Date().toISOString());
+    const latest = diagnosticState.errors[diagnosticState.errors.length - 1];
+    showGlobalErrorBanner(`Unhandled error: ${latest ? latest.message : msg}`);
+  });
+
+  const copyBtn = document.getElementById('btn-copy-diagnostics');
+  if (copyBtn) {
+    copyBtn.addEventListener('click', () => {
+      copyDiagnosticsReport();
+    });
+  }
+  const bannerCopyBtn = document.getElementById('btn-error-copy-diagnostics');
+  if (bannerCopyBtn) {
+    bannerCopyBtn.addEventListener('click', () => {
+      copyDiagnosticsReport();
+    });
+  }
+  const dismissBtn = document.getElementById('btn-error-dismiss');
+  if (dismissBtn) {
+    dismissBtn.addEventListener('click', () => {
+      const banner = document.getElementById('global-error-banner');
+      if (banner) banner.classList.add('hidden');
+    });
+  }
+}
+
 // Event Listeners: Navigation
 elements.tabs.forEach(tab => {
   tab.addEventListener('click', () => {
     const target = tab.getAttribute('data-tab') || (tab.dataset && tab.dataset.tab);
+    recordDiagnosticEvent('tab-switch', String(target || ''));
     activateTab(target, true);
     if (target === 'tab-netem') {
       activateNetEm();
@@ -269,6 +375,7 @@ function loadVersionInfo() {
     .then(data => {
       if (data && data.commit) {
         const ts = data.buildTimestamp || '';
+        buildProvenance = { commit: String(data.commit), buildTimestamp: String(ts) };
         badge.textContent = ts ? `${data.commit} · ${ts}` : data.commit;
         badge.title = ts
           ? `UI Commit: ${data.commit} | Built: ${ts}`
@@ -279,6 +386,8 @@ function loadVersionInfo() {
 }
 
 function boot() {
+  initDiagnosticsBoundary();
+  recordDiagnosticEvent('boot', window.location.hash || '#stubs');
   updateTargetHostDisplay();
   renderLocalHeaderChips();
   loadData();
