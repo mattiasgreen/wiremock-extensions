@@ -185,107 +185,99 @@ public final class UpstreamBackendServer implements CasualTransactionHandler, Au
     }
 
     private void registerHttpRoutes() {
-        // Case Management HTTP Endpoints
-        httpServer.createContext("/api/cases", exchange -> {
-            caseApiCallCount.incrementAndGet();
-            String path = exchange.getRequestURI().getPath();
-            String method = exchange.getRequestMethod();
+        httpServer.createContext("/api/cases", this::handleCasesExchange);
+        httpServer.createContext("/api/crm/customers/", this::handleCrmExchange);
+    }
 
-            if ("POST".equalsIgnoreCase(method) && "/api/cases".equals(path)) {
-                String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
-                String productCode = "PLATINUM-CREDIT";
-                String customerId = "CUST-42";
-                try {
-                    JsonNode n = objectMapper.readTree(body);
-                    if (n.has("productCode")) {
-                        productCode = n.path("productCode").asText("PLATINUM-CREDIT");
-                    }
-                    if (n.has("customerId")) {
-                        customerId = n.path("customerId").asText("CUST-42");
-                    }
-                } catch (JsonProcessingException ignored) {
-                }
-                sendJson(
-                        exchange,
-                        200,
-                        "{\"caseId\":\"CASE-1001\",\"customerId\":\"" + customerId + "\","
-                                + "\"productCode\":\"" + productCode + "\",\"status\":\"APPLICATION_RECEIVED\","
-                                + "\"processedBy\":\"upstream-server-B\"}");
-            } else if ("POST".equalsIgnoreCase(method) && path.endsWith("/offer")) {
-                String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
-                double annualFee = 299.00;
-                int creditLimit = 25000;
-                try {
-                    JsonNode n = objectMapper.readTree(body);
-                    if (n.has("annualFee")) {
-                        annualFee = n.path("annualFee").asDouble(299.00);
-                    }
-                    if (n.has("creditLimit")) {
-                        creditLimit = n.path("creditLimit").asInt(25000);
-                    }
-                } catch (JsonProcessingException ignored) {
-                }
-                sendJson(
-                        exchange,
-                        200,
-                        "{\"caseId\":\"CASE-1001\",\"status\":\"OFFER_READY\","
-                                + "\"annualFee\":" + annualFee + ",\"creditLimit\":" + creditLimit + ","
-                                + "\"processedBy\":\"upstream-server-B\"}");
-            } else if ("POST".equalsIgnoreCase(method) && path.endsWith("/complete")) {
-                sendJson(
-                        exchange,
-                        200,
-                        "{\"caseId\":\"CASE-1001\",\"status\":\"PURCHASED\","
-                                + "\"processedBy\":\"upstream-server-B\"}");
-            } else {
-                sendJson(exchange, 404, "{\"error\":\"Unknown case route\"}");
-            }
-        });
+    private void handleCasesExchange(HttpExchange exchange) throws IOException {
+        caseApiCallCount.incrementAndGet();
+        String path = exchange.getRequestURI().getPath();
+        String method = exchange.getRequestMethod();
 
-        // CRM System HTTP Endpoints
-        httpServer.createContext("/api/crm/customers/", exchange -> {
-            crmApiCallCount.incrementAndGet();
-            String path = exchange.getRequestURI().getPath();
-            String method = exchange.getRequestMethod();
+        if ("POST".equalsIgnoreCase(method) && "/api/cases".equals(path)) {
+            handleCreateCase(exchange);
+        } else if ("POST".equalsIgnoreCase(method) && path.endsWith("/offer")) {
+            handleCaseOffer(exchange);
+        } else if ("POST".equalsIgnoreCase(method) && path.endsWith("/complete")) {
+            sendJson(
+                    exchange,
+                    200,
+                    "{\"caseId\":\"CASE-1001\",\"status\":\"PURCHASED\"," + "\"processedBy\":\"upstream-server-B\"}");
+        } else {
+            sendJson(exchange, 404, "{\"error\":\"Unknown case route\"}");
+        }
+    }
 
-            if ("GET".equalsIgnoreCase(method) && path.endsWith("/kyc")) {
-                sendJson(
-                        exchange,
-                        200,
-                        "{\"customerId\":\"CUST-42\",\"fullName\":\"Eleanor Vance\","
-                                + "\"kycStatus\":\"VERIFIED\",\"riskTier\":\"LOW\","
-                                + "\"processedBy\":\"upstream-server-B\"}");
-            } else if ("GET".equalsIgnoreCase(method) && path.endsWith("/eligibility")) {
-                sendJson(
-                        exchange,
-                        200,
-                        "{\"customerId\":\"CUST-42\",\"doNotSell\":false,"
-                                + "\"eligibleForPurchase\":true,\"segment\":\"PREMIER\","
-                                + "\"processedBy\":\"upstream-server-B\"}");
-            } else if ("POST".equalsIgnoreCase(method) && path.endsWith("/sales")) {
-                String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
-                String productCode = "PLATINUM-CREDIT";
-                String customerId = "CUST-42";
-                try {
-                    JsonNode n = objectMapper.readTree(body);
-                    if (n.has("productCode")) {
-                        productCode = n.path("productCode").asText("PLATINUM-CREDIT");
-                    }
-                    if (n.has("customerId")) {
-                        customerId = n.path("customerId").asText("CUST-42");
-                    }
-                } catch (JsonProcessingException ignored) {
-                }
-                sendJson(
-                        exchange,
-                        200,
-                        "{\"customerId\":\"" + customerId + "\",\"salesRecordId\":\"SALE-5001\","
-                                + "\"productCode\":\"" + productCode + "\",\"status\":\"RECORDED\","
-                                + "\"processedBy\":\"upstream-server-B\"}");
-            } else {
-                sendJson(exchange, 404, "{\"error\":\"Unknown CRM route\"}");
-            }
-        });
+    private void handleCreateCase(HttpExchange exchange) throws IOException {
+        JsonNode body = parseJsonBody(exchange);
+        String productCode = body.path("productCode").asText("PLATINUM-CREDIT");
+        String customerId = body.path("customerId").asText("CUST-42");
+        sendJson(
+                exchange,
+                200,
+                "{\"caseId\":\"CASE-1001\",\"customerId\":\"" + customerId + "\","
+                        + "\"productCode\":\"" + productCode + "\",\"status\":\"APPLICATION_RECEIVED\","
+                        + "\"processedBy\":\"upstream-server-B\"}");
+    }
+
+    private void handleCaseOffer(HttpExchange exchange) throws IOException {
+        JsonNode body = parseJsonBody(exchange);
+        double annualFee = body.path("annualFee").asDouble(299.00);
+        int creditLimit = body.path("creditLimit").asInt(25000);
+        sendJson(
+                exchange,
+                200,
+                "{\"caseId\":\"CASE-1001\",\"status\":\"OFFER_READY\","
+                        + "\"annualFee\":" + annualFee + ",\"creditLimit\":" + creditLimit + ","
+                        + "\"processedBy\":\"upstream-server-B\"}");
+    }
+
+    private void handleCrmExchange(HttpExchange exchange) throws IOException {
+        crmApiCallCount.incrementAndGet();
+        String path = exchange.getRequestURI().getPath();
+        String method = exchange.getRequestMethod();
+
+        if ("GET".equalsIgnoreCase(method) && path.endsWith("/kyc")) {
+            sendJson(
+                    exchange,
+                    200,
+                    "{\"customerId\":\"CUST-42\",\"fullName\":\"Eleanor Vance\","
+                            + "\"kycStatus\":\"VERIFIED\",\"riskTier\":\"LOW\","
+                            + "\"processedBy\":\"upstream-server-B\"}");
+        } else if ("GET".equalsIgnoreCase(method) && path.endsWith("/eligibility")) {
+            sendJson(
+                    exchange,
+                    200,
+                    "{\"customerId\":\"CUST-42\",\"doNotSell\":false,"
+                            + "\"eligibleForPurchase\":true,\"segment\":\"PREMIER\","
+                            + "\"processedBy\":\"upstream-server-B\"}");
+        } else if ("POST".equalsIgnoreCase(method) && path.endsWith("/sales")) {
+            handleCrmSales(exchange);
+        } else {
+            sendJson(exchange, 404, "{\"error\":\"Unknown CRM route\"}");
+        }
+    }
+
+    private void handleCrmSales(HttpExchange exchange) throws IOException {
+        JsonNode body = parseJsonBody(exchange);
+        String productCode = body.path("productCode").asText("PLATINUM-CREDIT");
+        String customerId = body.path("customerId").asText("CUST-42");
+        sendJson(
+                exchange,
+                200,
+                "{\"customerId\":\"" + customerId + "\",\"salesRecordId\":\"SALE-5001\","
+                        + "\"productCode\":\"" + productCode + "\",\"status\":\"RECORDED\","
+                        + "\"processedBy\":\"upstream-server-B\"}");
+    }
+
+    private JsonNode parseJsonBody(HttpExchange exchange) throws IOException {
+        String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+        try {
+            return body.isBlank() ? objectMapper.createObjectNode() : objectMapper.readTree(body);
+        } catch (JsonProcessingException ignored) {
+            // Fall back to default field values when request body is not valid JSON
+            return objectMapper.createObjectNode();
+        }
     }
 
     private void sendJson(HttpExchange exchange, int status, String json) throws IOException {

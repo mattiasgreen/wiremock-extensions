@@ -16,6 +16,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.function.Supplier;
 import javax.transaction.xa.Xid;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -292,12 +293,7 @@ public class CasualServer implements AutoCloseable {
         private void handleDomainDiscovery(
                 ChannelHandlerContext ctx, CasualNWMessage<CasualDomainDiscoveryRequestMessage> msg) {
             CasualDomainDiscoveryRequestMessage req = msg.getMessage();
-            ProtocolVersion version = ProtocolVersion.VERSION_1_0;
-            try {
-                version = protocolHolder.get();
-            } catch (CasualProtocolException e) {
-                LOG.debug("Protocol version not yet available on discovery: {}", e.getMessage());
-            }
+            ProtocolVersion version = currentProtocolVersion("discovery");
             CasualDomainDiscoveryReplyMessage reply =
                     CasualDomainDiscoveryReplyMessage.of(req.getExecution(), domainId, domainName, version);
 
@@ -315,51 +311,65 @@ public class CasualServer implements AutoCloseable {
         private void handleServiceCall(
                 ChannelHandlerContext ctx, CasualNWMessage<CasualServiceCallRequestMessage> msg) {
             CasualServiceCallReplyMessage reply = serviceHandler.handle(msg.getMessage());
-            ProtocolVersion connVersion = ProtocolVersion.VERSION_1_0;
-            try {
-                connVersion = protocolHolder.get();
-            } catch (CasualProtocolException e) {
-                LOG.debug("Protocol version not yet available on service call: {}", e.getMessage());
-            }
-            if (connVersion != null) {
-                boolean needsRebuild = false;
-                if (connVersion.isGreaterThanOrEqualTo(ProtocolVersion.VERSION_1_3)) {
-                    if (reply.getType() != CasualNWMessageType.SERVICE_CALL_REPLY_V_1_3) {
-                        needsRebuild = true;
-                    }
-                } else {
-                    if (reply.getType() != CasualNWMessageType.SERVICE_CALL_REPLY) {
-                        needsRebuild = true;
-                    }
-                }
-                if (needsRebuild) {
-                    CasualServiceCallReplyMessage.Builder b = CasualServiceCallReplyMessage.createBuilder()
-                            .setProtocolVersion(connVersion)
-                            .setExecution(reply.getExecution())
-                            .setError(reply.getError())
-                            .setUserSuppliedError(reply.getUserDefinedCode())
-                            .setTransactionState(reply.getTransactionState())
-                            .setServiceBuffer(reply.getServiceBuffer());
-                    if (connVersion.isLessThan(ProtocolVersion.VERSION_1_3)) {
-                        Xid replyXid = null;
-                        try {
-                            replyXid = reply.getXid();
-                        } catch (CasualProtocolException ignored) {
-                        }
-                        if (replyXid == null && msg.getMessage() != null) {
-                            try {
-                                replyXid = msg.getMessage().getXid();
-                            } catch (CasualProtocolException ignored) {
-                            }
-                        }
-                        b.setXid(replyXid != null ? replyXid : XID.NULL_XID);
-                    }
-                    reply = b.build();
-                }
-            }
+            ProtocolVersion connVersion = currentProtocolVersion("service call");
+            reply = normalizeReplyForVersion(reply, msg.getMessage(), connVersion);
             CasualNWMessage<CasualServiceCallReplyMessage> replyMsg =
                     CasualNWMessageImpl.of(msg.getCorrelationId(), reply);
             writeMessage(ctx, replyMsg);
+        }
+
+        private ProtocolVersion currentProtocolVersion(String phase) {
+            try {
+                return protocolHolder.get();
+            } catch (CasualProtocolException e) {
+                LOG.debug("Protocol version not yet available on {}: {}", phase, e.getMessage());
+                return ProtocolVersion.VERSION_1_0;
+            }
+        }
+
+        private static CasualServiceCallReplyMessage normalizeReplyForVersion(
+                CasualServiceCallReplyMessage reply,
+                CasualServiceCallRequestMessage request,
+                ProtocolVersion connVersion) {
+            if (connVersion == null || !needsReplyRebuild(reply, connVersion)) {
+                return reply;
+            }
+            CasualServiceCallReplyMessage.Builder builder = CasualServiceCallReplyMessage.createBuilder()
+                    .setProtocolVersion(connVersion)
+                    .setExecution(reply.getExecution())
+                    .setError(reply.getError())
+                    .setUserSuppliedError(reply.getUserDefinedCode())
+                    .setTransactionState(reply.getTransactionState())
+                    .setServiceBuffer(reply.getServiceBuffer());
+            if (connVersion.isLessThan(ProtocolVersion.VERSION_1_3)) {
+                builder.setXid(resolveReplyXid(reply, request));
+            }
+            return builder.build();
+        }
+
+        private static boolean needsReplyRebuild(CasualServiceCallReplyMessage reply, ProtocolVersion connVersion) {
+            CasualNWMessageType expectedType = connVersion.isGreaterThanOrEqualTo(ProtocolVersion.VERSION_1_3)
+                    ? CasualNWMessageType.SERVICE_CALL_REPLY_V_1_3
+                    : CasualNWMessageType.SERVICE_CALL_REPLY;
+            return reply.getType() != expectedType;
+        }
+
+        private static Xid resolveReplyXid(
+                CasualServiceCallReplyMessage reply, CasualServiceCallRequestMessage request) {
+            Xid replyXid = extractXidSafely(reply::getXid);
+            if (replyXid == null && request != null) {
+                replyXid = extractXidSafely(request::getXid);
+            }
+            return replyXid != null ? replyXid : XID.NULL_XID;
+        }
+
+        private static Xid extractXidSafely(Supplier<Xid> xidSupplier) {
+            try {
+                return xidSupplier.get();
+            } catch (CasualProtocolException ignored) {
+                // Protocol 1.3+ replies do not carry an XID field
+                return null;
+            }
         }
 
         private void handlePrepare(

@@ -412,48 +412,66 @@ public final class ProductPortalServer implements AutoCloseable {
     }
 
     private void registerPortalRoutes() {
-        portalServer.createContext("/portal", exchange -> {
-            String path = exchange.getRequestURI().getPath();
-            if ("/portal".equals(path) || "/portal/".equals(path)) {
-                byte[] html = buildPortalHtml().getBytes(StandardCharsets.UTF_8);
-                exchange.getResponseHeaders().set("Content-Type", "text/html; charset=utf-8");
-                exchange.sendResponseHeaders(200, html.length);
-                try (OutputStream os = exchange.getResponseBody()) {
-                    os.write(html);
-                }
-            } else if ("/portal/api/apply".equals(path) && "POST".equalsIgnoreCase(exchange.getRequestMethod())) {
-                try {
-                    String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
-                    JsonNode node = body.isBlank() ? objectMapper.createObjectNode() : objectMapper.readTree(body);
-                    String customerId = node.path("customerId").asText("CUST-42");
-                    String productCode = node.path("productCode").asText(ProductCatalog.PLATINUM_CREDIT);
-                    String correlationId = node.path("correlationId").asText("BANK-TX-" + customerId);
-                    String faultMode = node.path("faultMode").asText("NONE");
-                    ApplicationOfferResult res = submitApplication(customerId, productCode, correlationId, faultMode);
-                    sendJsonResponse(exchange, 200, res);
-                } catch (Exception e) {
-                    sendJsonResponse(exchange, 500, Map.of("error", String.valueOf(e.getMessage())));
-                }
-            } else if ("/portal/api/approve".equals(path) && "POST".equalsIgnoreCase(exchange.getRequestMethod())) {
-                try {
-                    String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
-                    JsonNode node = body.isBlank() ? objectMapper.createObjectNode() : objectMapper.readTree(body);
-                    String caseId = node.path("caseId").asText("CASE-1001");
-                    String customerId = node.path("customerId").asText("CUST-42");
-                    String productCode = node.path("productCode").asText(ProductCatalog.PLATINUM_CREDIT);
-                    double amount = node.path("amount").asDouble(ProductCatalog.getFee(productCode));
-                    String correlationId = node.path("correlationId").asText("BANK-TX-" + caseId);
-                    String faultMode = node.path("faultMode").asText("NONE");
-                    PurchaseConfirmationResult res =
-                            approvePurchase(caseId, customerId, productCode, amount, correlationId, faultMode);
-                    sendJsonResponse(exchange, 200, res);
-                } catch (Exception e) {
-                    sendJsonResponse(exchange, 500, Map.of("error", String.valueOf(e.getMessage())));
-                }
-            } else {
-                sendJsonResponse(exchange, 404, Map.of("error", "Not found"));
-            }
-        });
+        portalServer.createContext("/portal", this::handlePortalExchange);
+    }
+
+    private void handlePortalExchange(HttpExchange exchange) throws IOException {
+        String path = exchange.getRequestURI().getPath();
+        String method = exchange.getRequestMethod();
+        if ("/portal".equals(path) || "/portal/".equals(path)) {
+            sendPortalHtml(exchange);
+        } else if ("/portal/api/apply".equals(path) && "POST".equalsIgnoreCase(method)) {
+            handleApplyApi(exchange);
+        } else if ("/portal/api/approve".equals(path) && "POST".equalsIgnoreCase(method)) {
+            handleApproveApi(exchange);
+        } else {
+            sendJsonResponse(exchange, 404, Map.of("error", "Not found"));
+        }
+    }
+
+    private void sendPortalHtml(HttpExchange exchange) throws IOException {
+        byte[] html = buildPortalHtml().getBytes(StandardCharsets.UTF_8);
+        exchange.getResponseHeaders().set("Content-Type", "text/html; charset=utf-8");
+        exchange.sendResponseHeaders(200, html.length);
+        try (OutputStream os = exchange.getResponseBody()) {
+            os.write(html);
+        }
+    }
+
+    private void handleApplyApi(HttpExchange exchange) throws IOException {
+        try {
+            JsonNode node = readJsonBody(exchange);
+            String customerId = node.path("customerId").asText("CUST-42");
+            String productCode = node.path("productCode").asText(ProductCatalog.PLATINUM_CREDIT);
+            String correlationId = node.path("correlationId").asText("BANK-TX-" + customerId);
+            String faultMode = node.path("faultMode").asText("NONE");
+            ApplicationOfferResult res = submitApplication(customerId, productCode, correlationId, faultMode);
+            sendJsonResponse(exchange, 200, res);
+        } catch (Exception e) {
+            sendJsonResponse(exchange, 500, Map.of("error", String.valueOf(e.getMessage())));
+        }
+    }
+
+    private void handleApproveApi(HttpExchange exchange) throws IOException {
+        try {
+            JsonNode node = readJsonBody(exchange);
+            String caseId = node.path("caseId").asText("CASE-1001");
+            String customerId = node.path("customerId").asText("CUST-42");
+            String productCode = node.path("productCode").asText(ProductCatalog.PLATINUM_CREDIT);
+            double amount = node.path("amount").asDouble(ProductCatalog.getFee(productCode));
+            String correlationId = node.path("correlationId").asText("BANK-TX-" + caseId);
+            String faultMode = node.path("faultMode").asText("NONE");
+            PurchaseConfirmationResult res =
+                    approvePurchase(caseId, customerId, productCode, amount, correlationId, faultMode);
+            sendJsonResponse(exchange, 200, res);
+        } catch (Exception e) {
+            sendJsonResponse(exchange, 500, Map.of("error", String.valueOf(e.getMessage())));
+        }
+    }
+
+    private JsonNode readJsonBody(HttpExchange exchange) throws IOException {
+        String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+        return body.isBlank() ? objectMapper.createObjectNode() : objectMapper.readTree(body);
     }
 
     private void sendJsonResponse(HttpExchange exchange, int status, Object payload) throws IOException {
