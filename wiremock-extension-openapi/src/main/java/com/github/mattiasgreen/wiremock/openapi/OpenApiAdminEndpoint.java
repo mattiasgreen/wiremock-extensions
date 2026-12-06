@@ -1,27 +1,30 @@
 package com.github.mattiasgreen.wiremock.openapi;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.github.tomakehurst.wiremock.admin.Router;
 import com.github.tomakehurst.wiremock.client.ResponseDefinitionBuilder;
 import com.github.tomakehurst.wiremock.common.Json;
+import com.github.tomakehurst.wiremock.common.url.PathParams;
+import com.github.tomakehurst.wiremock.core.Admin;
 import com.github.tomakehurst.wiremock.extension.AdminApiExtension;
 import com.github.tomakehurst.wiremock.http.RequestMethod;
+import com.github.tomakehurst.wiremock.http.ResponseDefinition;
+import com.github.tomakehurst.wiremock.stubbing.ServeEvent;
 import com.github.tomakehurst.wiremock.stubbing.StubMapping;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 
 /**
- * Admin API Extension providing endpoints to ingest OpenAPI specifications
+ * Admin API Extension providing endpoints to inspect and ingest OpenAPI specifications
  * and register generated WireMock stubs dynamically.
  *
- * Route: POST /__admin/openapi/import
+ * <p>Routes: {@code POST /__admin/openapi/inspect}, {@code POST /__admin/openapi/import}
  */
 public class OpenApiAdminEndpoint implements AdminApiExtension {
 
     public static final String EXTENSION_NAME = "openapi-admin-endpoint";
-    private final ObjectMapper objectMapper = new ObjectMapper();
+    private final OpenApiAdminPayloadParser payloadParser = new OpenApiAdminPayloadParser(new ObjectMapper());
+    private final OpenApiSpecInspector specInspector = new OpenApiSpecInspector();
 
     @Override
     public String getName() {
@@ -30,153 +33,73 @@ public class OpenApiAdminEndpoint implements AdminApiExtension {
 
     @Override
     public void contributeAdminApiRoutes(Router router) {
-        router.add(RequestMethod.POST, "/openapi/inspect", (admin, serveEvent, pathParams) -> {
-            String requestBody = serveEvent.getRequest().getBodyAsString();
-            if (requestBody == null || requestBody.isBlank()) {
-                return ResponseDefinitionBuilder.responseDefinition()
-                        .withStatus(400)
-                        .withHeader("Content-Type", "application/json")
-                        .withBody("{\"error\":\"Request body cannot be empty\"}")
-                        .build();
-            }
+        router.add(RequestMethod.POST, "/openapi/inspect", this::handleInspect);
+        router.add(RequestMethod.POST, "/openapi/import", this::handleImport);
+    }
 
-            String specContent = requestBody;
-            try {
-                if (requestBody.trim().startsWith("{")) {
-                    JsonNode node = objectMapper.readTree(requestBody);
-                    if (node.has("spec") && node.get("spec").isTextual()) {
-                        specContent = node.get("spec").asText();
-                    }
-                }
-            } catch (com.fasterxml.jackson.core.JsonProcessingException ignored) {
-            }
+    private ResponseDefinition handleInspect(Admin admin, ServeEvent serveEvent, PathParams pathParams) {
+        String requestBody = serveEvent.getRequest().getBodyAsString();
+        if (requestBody == null || requestBody.isBlank()) {
+            return errorResponse(400, "Request body cannot be empty");
+        }
+        String specContent = payloadParser.extractSpecContent(requestBody);
+        try {
+            OpenApiSpecInfo info = specInspector.inspect(specContent);
+            return jsonResponse(200, Json.write(info));
+        } catch (Exception e) {
+            return errorResponse(400, e.getMessage());
+        }
+    }
 
-            try {
-                OpenApiSpecInspector inspector = new OpenApiSpecInspector();
-                OpenApiSpecInfo info = inspector.inspect(specContent);
-                return ResponseDefinitionBuilder.responseDefinition()
-                        .withStatus(200)
-                        .withHeader("Content-Type", "application/json")
-                        .withBody(Json.write(info))
-                        .build();
-            } catch (Exception e) {
-                return ResponseDefinitionBuilder.responseDefinition()
-                        .withStatus(400)
-                        .withHeader("Content-Type", "application/json")
-                        .withBody("{\"error\":" + Json.write(e.getMessage()) + "}")
-                        .build();
-            }
-        });
+    private ResponseDefinition handleImport(Admin admin, ServeEvent serveEvent, PathParams pathParams) {
+        String requestBody = serveEvent.getRequest().getBodyAsString();
+        if (requestBody == null || requestBody.isBlank()) {
+            return errorResponse(400, "Request body cannot be empty");
+        }
+        OpenApiAdminPayloadParser.ImportPayload payload = payloadParser.parseImportPayload(requestBody);
+        try {
+            OpenApiStubGenerator generator = new OpenApiStubGenerator(payload.options());
+            List<StubMapping> generatedStubs = generator.generateStubs(payload.specContent());
+            List<OpenApiImportResult.StubSummary> summaries = registerStubs(admin, generatedStubs);
+            OpenApiImportResult result = new OpenApiImportResult(summaries.size(), summaries, List.of());
+            return jsonResponse(200, Json.write(result));
+        } catch (Exception e) {
+            return errorResponse(400, e.getMessage());
+        }
+    }
 
-        router.add(RequestMethod.POST, "/openapi/import", (admin, serveEvent, pathParams) -> {
-            String requestBody = serveEvent.getRequest().getBodyAsString();
-            if (requestBody == null || requestBody.isBlank()) {
-                return ResponseDefinitionBuilder.responseDefinition()
-                        .withStatus(400)
-                        .withHeader("Content-Type", "application/json")
-                        .withBody("{\"error\":\"Request body cannot be empty\"}")
-                        .build();
-            }
+    private List<OpenApiImportResult.StubSummary> registerStubs(Admin admin, List<StubMapping> generatedStubs) {
+        List<OpenApiImportResult.StubSummary> summaries = new ArrayList<>(generatedStubs.size());
+        for (StubMapping stub : generatedStubs) {
+            admin.addStubMapping(stub);
+            summaries.add(toStubSummary(stub));
+        }
+        return summaries;
+    }
 
-            String specContent = requestBody;
-            OpenApiStubOptions options = OpenApiStubOptions.defaults();
+    private OpenApiImportResult.StubSummary toStubSummary(StubMapping stub) {
+        int status = (stub.getResponse() != null && stub.getResponse().getStatus() > 0)
+                ? stub.getResponse().getStatus()
+                : 200;
+        String id = stub.getId() != null ? stub.getId().toString() : null;
+        return new OpenApiImportResult.StubSummary(
+                id,
+                stub.getName(),
+                stub.getRequest().getMethod().getName(),
+                stub.getRequest().getUrl(),
+                stub.getRequest().getUrlPathTemplate(),
+                status);
+    }
 
-            // Check if body is a JSON wrapper { "spec": "...", "options": { ... } }
-            try {
-                if (requestBody.trim().startsWith("{")) {
-                    JsonNode node = objectMapper.readTree(requestBody);
-                    if (node.has("spec") && node.get("spec").isTextual()) {
-                        specContent = node.get("spec").asText();
-                        if (node.has("options") && node.get("options").isObject()) {
-                            JsonNode opts = node.get("options");
-                            OpenApiStubOptions.Builder builder = OpenApiStubOptions.builder();
-                            if (opts.has("includeOnlySuccessResponses")) {
-                                builder.includeOnlySuccessResponses(
-                                        opts.get("includeOnlySuccessResponses").asBoolean());
-                            }
-                            if (opts.has("matchRequiredQueryParams")) {
-                                builder.matchRequiredQueryParams(
-                                        opts.get("matchRequiredQueryParams").asBoolean());
-                            }
-                            if (opts.has("matchRequiredHeaders")) {
-                                builder.matchRequiredHeaders(
-                                        opts.get("matchRequiredHeaders").asBoolean());
-                            }
-                            if (opts.has("useDefaultValues")) {
-                                builder.useDefaultValues(
-                                        opts.get("useDefaultValues").asBoolean());
-                            }
-                            if (opts.has("useSyntheticExamples")) {
-                                builder.useSyntheticExamples(
-                                        opts.get("useSyntheticExamples").asBoolean());
-                            }
-                            if (opts.has("generationMode")) {
-                                try {
-                                    builder.generationMode(GenerationMode.valueOf(
-                                            opts.get("generationMode").asText().toUpperCase(java.util.Locale.ROOT)));
-                                } catch (IllegalArgumentException ignored) {
-                                }
-                            }
-                            if (opts.has("proxyBaseUrl")
-                                    && !opts.get("proxyBaseUrl").isNull()) {
-                                builder.proxyBaseUrl(opts.get("proxyBaseUrl").asText());
-                            }
-                            if (opts.has("targetProject")
-                                    && !opts.get("targetProject").isNull()) {
-                                builder.targetProject(opts.get("targetProject").asText());
-                            }
-                            if (opts.has("additionalProxyHeaders")
-                                    && opts.get("additionalProxyHeaders").isObject()) {
-                                java.util.Iterator<Map.Entry<String, JsonNode>> fields =
-                                        opts.get("additionalProxyHeaders").fields();
-                                while (fields.hasNext()) {
-                                    Map.Entry<String, JsonNode> entry = fields.next();
-                                    builder.additionalProxyHeader(
-                                            entry.getKey(), entry.getValue().asText());
-                                }
-                            }
-                            options = builder.build();
-                        }
-                    }
-                }
-            } catch (com.fasterxml.jackson.core.JsonProcessingException ignored) {
-                // Not a wrapped JSON, treat whole body as raw YAML or JSON spec
-            }
+    private ResponseDefinition jsonResponse(int status, String jsonBody) {
+        return ResponseDefinitionBuilder.responseDefinition()
+                .withStatus(status)
+                .withHeader("Content-Type", "application/json")
+                .withBody(jsonBody)
+                .build();
+    }
 
-            try {
-                OpenApiStubGenerator generator = new OpenApiStubGenerator(options);
-                List<StubMapping> generatedStubs = generator.generateStubs(specContent);
-
-                List<OpenApiImportResult.StubSummary> summaries = new ArrayList<>();
-                for (StubMapping stub : generatedStubs) {
-                    admin.addStubMapping(stub);
-                    int status =
-                            (stub.getResponse() != null && stub.getResponse().getStatus() > 0)
-                                    ? stub.getResponse().getStatus()
-                                    : 200;
-                    summaries.add(new OpenApiImportResult.StubSummary(
-                            stub.getId() != null ? stub.getId().toString() : null,
-                            stub.getName(),
-                            stub.getRequest().getMethod().getName(),
-                            stub.getRequest().getUrl(),
-                            stub.getRequest().getUrlPathTemplate(),
-                            status));
-                }
-
-                OpenApiImportResult result = new OpenApiImportResult(summaries.size(), summaries, List.of());
-                return ResponseDefinitionBuilder.responseDefinition()
-                        .withStatus(200)
-                        .withHeader("Content-Type", "application/json")
-                        .withBody(Json.write(result))
-                        .build();
-
-            } catch (Exception e) {
-                return ResponseDefinitionBuilder.responseDefinition()
-                        .withStatus(400)
-                        .withHeader("Content-Type", "application/json")
-                        .withBody("{\"error\":" + Json.write(e.getMessage()) + "}")
-                        .build();
-            }
-        });
+    private ResponseDefinition errorResponse(int status, String message) {
+        return jsonResponse(status, "{\"error\":" + Json.write(message) + "}");
     }
 }
