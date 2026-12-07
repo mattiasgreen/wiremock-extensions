@@ -124,8 +124,8 @@ public class NetEmPipe implements Runnable {
                 }
                 context.startTransaction();
             }
-        } else if (!context.isTransactionActive()) {
-            context.startTransaction();
+        } else {
+            context.ensureTransactionActive();
         }
     }
 

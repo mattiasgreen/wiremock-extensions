@@ -369,6 +369,14 @@ public class NetEmContext {
         }
     }
 
+    /**
+     * Ensures a transaction is active for downstream/server-first traffic without clearing
+     * upstream pattern-match state or buffered request bytes (prevents keep-alive races).
+     */
+    public void ensureTransactionActive() {
+        txState.compareAndSet(IDLE, new TxState.Active(System.currentTimeMillis(), ""));
+    }
+
     public TxState getTxState() {
         return txState.get();
     }
