@@ -1,8 +1,8 @@
 /**
  * Top-level UI data orchestrator coordinating Admin API fetches and console view refreshes.
  */
-import { state, uiActions, registerUiActions } from './state.js';
-import { loading, success, failure, getCapabilities } from './core/app-state.js';
+import { state, dispatch, uiActions, registerUiActions } from './state.js';
+import { getCapabilities } from './core/app-state.js';
 import { requestJournal } from './request-journal.js';
 import { elements } from './dom.js';
 import { apiGet, doFetch, detectCapabilities } from './api.js';
@@ -13,24 +13,30 @@ import { updateBulkToolbar } from './bulk-actions.js';
 import { loadTesterHistoryFromStorage } from './tester.js';
 import { applyRouteFromUrl } from './router.js';
 
+/**
+ * @returns {!Promise<void>}
+ */
 export function loadMappings() {
-  state.stubsResource = loading();
+  dispatch({ type: 'STUBS_LOADING' });
   return apiGet('/__admin/mappings')
     .then(data => {
       const mappings = data.mappings || [];
-      state.currentStubs = mappings;
-      state.stubsResource = success(mappings);
+      dispatch({ type: 'STUBS_LOADED', mappings });
     })
     .catch(err => {
-      state.stubsResource = failure(err);
+      dispatch({ type: 'STUBS_FAILED', error: err });
       if (elements.stubList) {
         elements.stubList.innerHTML = `<div class="empty-state text-error">Failed to load stubs: ${err.message}</div>`;
       }
     });
 }
 
+/** @type {number} */
 let journalFetchSeq = 0;
 
+/**
+ * @returns {!Promise<void>}
+ */
 export function loadJournal() {
   const seq = ++journalFetchSeq;
   const limit = state.journalLimit || 100;
@@ -48,14 +54,14 @@ export function loadJournal() {
   if (state.journalUntil) params.set('until', state.journalUntil);
 
   const serverEndpoint = `/__admin/ui/api/requests?${params.toString()}`;
-  state.journalResource = loading();
+  dispatch({ type: 'JOURNAL_LOADING' });
 
   return apiGet(serverEndpoint)
     .then(data => {
       if (seq !== journalFetchSeq) return;
       const requests = data.requests || [];
       const meta = data.meta || null;
-      state.journalResource = success({ requests, meta, serverFiltered: true });
+      dispatch({ type: 'JOURNAL_LOADED', requests, meta, serverFiltered: true });
       requestJournal.setRequests(requests, meta, true, q);
       if (elements.statRequests) {
         elements.statRequests.textContent =
@@ -74,7 +80,7 @@ export function loadJournal() {
       return apiGet(fallbackEndpoint).then(data => {
         if (seq !== journalFetchSeq) return;
         const requests = data.requests || [];
-        state.journalResource = success({ requests, meta: null, serverFiltered: false });
+        dispatch({ type: 'JOURNAL_LOADED', requests, meta: null, serverFiltered: false });
         requestJournal.setRequests(requests, null, false);
         if (elements.statRequests) elements.statRequests.textContent = requestJournal.getTotalCount();
         if (elements.journalCount) elements.journalCount.textContent = requestJournal.getTotalCount();
@@ -83,14 +89,17 @@ export function loadJournal() {
     })
     .catch(err => {
       if (seq === journalFetchSeq) {
-        state.journalResource = failure(err);
+        dispatch({ type: 'JOURNAL_FAILED', error: err });
       }
       console.warn('Could not load journal', err);
     });
 }
 
+/**
+ * @returns {!Promise<void>}
+ */
 export function loadScenarios() {
-  state.scenariosResource = loading();
+  dispatch({ type: 'SCENARIOS_LOADING' });
   return apiGet('/__admin/scenarios')
     .then(data => {
       const apiScenarios = data.scenarios || [];
@@ -127,16 +136,19 @@ export function loadScenarios() {
         possibleStates: Array.from(sc.possibleStates)
       }));
 
-      state.scenariosResource = success(allScenarios);
+      dispatch({ type: 'SCENARIOS_LOADED', scenarios: allScenarios });
       if (elements.statScenarios) elements.statScenarios.textContent = allScenarios.length;
       renderScenarios(allScenarios);
     })
     .catch(err => {
-      state.scenariosResource = failure(err);
+      dispatch({ type: 'SCENARIOS_FAILED', error: err });
       console.warn('Could not load scenarios', err);
     });
 }
 
+/**
+ * @returns {!Promise<void>}
+ */
 export function loadData() {
   loadTesterHistoryFromStorage();
   return detectCapabilities(doFetch)

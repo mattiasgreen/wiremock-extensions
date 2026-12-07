@@ -3,8 +3,8 @@
  * Pure Vanilla JS, zero NPM dependencies.
  */
 
-import { state } from './state.js';
-import { modalNetemToxic, modalClosed, isModalOpen } from './core/app-state.js';
+import { dispatch } from './state.js';
+import { modalNetemToxic } from './core/app-state.js';
 import { escapeHtml } from './dom.js';
 import { confirmDialog, showToast } from './dialog.js';
 import { doFetch } from './api.js';
@@ -13,6 +13,10 @@ let journalRefreshTimer = null;
 let currentProxyName = 'wiremock-netem';
 let currentPatternType = 'ASCII';
 
+/**
+ * @param {string} str
+ * @returns {string}
+ */
 export function asciiToHex(str) {
   if (!str) return '';
   const bytes = new TextEncoder().encode(str);
@@ -21,6 +25,10 @@ export function asciiToHex(str) {
     .join(' ');
 }
 
+/**
+ * @param {string} hex
+ * @returns {string}
+ */
 export function hexToAscii(hex) {
   if (!hex) return '';
   const clean = hex.replace(/[^0-9a-fA-F]/g, '');
@@ -32,12 +40,17 @@ export function hexToAscii(hex) {
   return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
 }
 
+/**
+ * @param {string} hex
+ * @returns {boolean}
+ */
 export function isValidHex(hex) {
   if (!hex) return true;
   const clean = hex.replace(/[^0-9a-fA-F]/g, '');
   return clean.length % 2 === 0;
 }
 
+/** @returns {void} */
 export function initNetEmTab() {
   const refreshBtn = document.getElementById('btn-netem-refresh');
   if (refreshBtn) {
@@ -70,7 +83,7 @@ export function initNetEmTab() {
 
   if (addToxicBtn && addToxicModal) {
     addToxicBtn.addEventListener('click', () => {
-      state.modal = modalNetemToxic();
+      dispatch({ type: 'SET_MODAL', modal: modalNetemToxic() });
       addToxicModal.classList.remove('hidden');
     });
   }
@@ -78,14 +91,14 @@ export function initNetEmTab() {
   if (closeToxicModalBtn && addToxicModal) {
     closeToxicModalBtn.addEventListener('click', () => {
       addToxicModal.classList.add('hidden');
-      if (isModalOpen(state.modal, 'netem-toxic')) state.modal = modalClosed();
+      dispatch({ type: 'CLOSE_MODAL', ifKind: 'netem-toxic' });
     });
   }
 
   if (cancelToxicModalBtn && addToxicModal) {
     cancelToxicModalBtn.addEventListener('click', () => {
       addToxicModal.classList.add('hidden');
-      if (isModalOpen(state.modal, 'netem-toxic')) state.modal = modalClosed();
+      dispatch({ type: 'CLOSE_MODAL', ifKind: 'netem-toxic' });
     });
   }
 
@@ -177,16 +190,22 @@ export function initNetEmTab() {
   }
 }
 
+/** @returns {void} */
 export function activateNetEm() {
   loadNetEmStatus();
   loadNetEmJournal();
   setupJournalAutoRefresh(true);
 }
 
+/** @returns {void} */
 export function deactivateNetEm() {
   setupJournalAutoRefresh(false);
 }
 
+/**
+ * @param {boolean} enabled
+ * @returns {void}
+ */
 function setupJournalAutoRefresh(enabled) {
   if (journalRefreshTimer) {
     clearInterval(journalRefreshTimer);
@@ -203,6 +222,10 @@ function setupJournalAutoRefresh(enabled) {
   }
 }
 
+/**
+ * @param {boolean=} silent
+ * @returns {!Promise<void>}
+ */
 export async function loadNetEmStatus(silent = false) {
   try {
     const res = await doFetch('/__admin/tcp-netem/proxies');
@@ -236,11 +259,17 @@ export async function loadNetEmStatus(silent = false) {
   }
 }
 
+/**
+ * @param {string} id
+ * @param {string|number} val
+ * @returns {void}
+ */
 function setStatValue(id, val) {
   const el = document.getElementById(id);
   if (el) el.textContent = String(val);
 }
 
+/** @returns {void} */
 function renderNoProxies() {
   const container = document.getElementById('netem-toxics-list');
   if (container) {
@@ -248,6 +277,10 @@ function renderNoProxies() {
   }
 }
 
+/**
+ * @param {!Array<!Object>} toxics
+ * @returns {void}
+ */
 function renderToxicsList(toxics) {
   const container = document.getElementById('netem-toxics-list');
   if (!container) return;
@@ -303,6 +336,10 @@ function renderToxicsList(toxics) {
   });
 }
 
+/**
+ * @param {string} name
+ * @returns {!Promise<void>}
+ */
 export async function deleteToxic(name) {
   try {
     const res = await doFetch(`/__admin/tcp-netem/proxies/${encodeURIComponent(currentProxyName)}/toxics/${encodeURIComponent(name)}`, {
@@ -316,6 +353,7 @@ export async function deleteToxic(name) {
   }
 }
 
+/** @returns {!Promise<void>} */
 export async function resetAllToxics() {
   try {
     const res = await doFetch('/__admin/tcp-netem/reset', { method: 'POST' });
@@ -327,6 +365,10 @@ export async function resetAllToxics() {
   }
 }
 
+/**
+ * @param {string} presetName
+ * @returns {!Promise<void>}
+ */
 export async function applyPreset(presetName) {
   try {
     const res = await doFetch(`/__admin/tcp-netem/proxies/${encodeURIComponent(currentProxyName)}/presets/${encodeURIComponent(presetName)}`, {
@@ -340,6 +382,7 @@ export async function applyPreset(presetName) {
   }
 }
 
+/** @returns {!Promise<void>} */
 export async function loadNetEmJournal() {
   const filterCorr = document.getElementById('netem-journal-filter-corr')?.value?.trim();
   const filterOutcome = document.getElementById('netem-journal-filter-outcome')?.value;
@@ -353,12 +396,16 @@ export async function loadNetEmJournal() {
     const res = await doFetch(url);
     if (!res.ok) return;
     const entries = await res.json();
-    renderJournal(entries || []);
+    renderJournal(Array.isArray(entries) ? /** @type {!Array<!Object>} */ (entries) : []);
   } catch (e) {
     console.error('Failed to load NetEm journal', e);
   }
 }
 
+/**
+ * @param {!Array<!Object>} entries
+ * @returns {void}
+ */
 function renderJournal(entries) {
   const tbody = document.getElementById('netem-journal-tbody');
   if (!tbody) return;
@@ -393,6 +440,7 @@ function renderJournal(entries) {
   }).join('');
 }
 
+/** @returns {!Promise<void>} */
 export async function clearJournal() {
   try {
     const res = await doFetch('/__admin/tcp-netem/journal', { method: 'DELETE' });
@@ -404,6 +452,10 @@ export async function clearJournal() {
   }
 }
 
+/**
+ * @param {string} type
+ * @returns {void}
+ */
 function updateAttributeInputs(type) {
   const container = document.getElementById('netem-attribute-fields');
   if (!container) return;
@@ -460,6 +512,7 @@ function updateAttributeInputs(type) {
   }
 }
 
+/** @returns {!Promise<void>} */
 async function submitNewToxic() {
   const name = document.getElementById('netem-toxic-name')?.value?.trim();
   if (!name) {
@@ -510,7 +563,7 @@ async function submitNewToxic() {
     });
     if (res.ok) {
       document.getElementById('netem-add-toxic-modal')?.classList.add('hidden');
-      if (isModalOpen(state.modal, 'netem-toxic')) state.modal = modalClosed();
+      dispatch({ type: 'CLOSE_MODAL', ifKind: 'netem-toxic' });
       await loadNetEmStatus();
     } else {
       const err = await res.json().catch(() => ({}));

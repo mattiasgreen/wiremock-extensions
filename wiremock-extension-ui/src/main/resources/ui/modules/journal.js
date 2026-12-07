@@ -2,7 +2,7 @@
  * Request Journal viewer, diff inspector, and auto-refresh poller.
  * Contract: Bound to #journal-table, #journal-search, #journal-auto-refresh.
  */
-import { state, uiActions, registerUiActions } from './state.js';
+import { state, dispatch, uiActions, registerUiActions } from './state.js';
 import { getCapabilities } from './core/app-state.js';
 import { elements, escapeHtml } from './dom.js';
 import { confirmDialog, showToast } from './dialog.js';
@@ -41,6 +41,7 @@ import {
 } from './api.js';
 import { loadExcludedJsonPaths } from './settings.js';
 
+/** @returns {!Promise<void>} */
 function loadJournal() {
   return uiActions.loadJournal ? uiActions.loadJournal() : Promise.resolve();
 }
@@ -48,6 +49,10 @@ function loadJournal() {
 let journalAutoRefreshTimer = null;
 let loadJournalFn = null;
 
+/**
+ * @param {?function(): !Promise<void>} fn
+ * @returns {void}
+ */
 export function registerJournalLoader(fn) {
   loadJournalFn = fn;
 }
@@ -55,10 +60,14 @@ export function registerJournalLoader(fn) {
 const loadingRequestIds = new Set();
 const inFlightDetailRequests = new Map();
 
+/**
+ * @param {string} reqId
+ * @returns {!Promise<?Object>}
+ */
 export function ensureFullRequest(reqId) {
   if (!reqId) return Promise.resolve(null);
   const existing = requestJournal.findById(reqId);
-  if (!existing || !existing.summaryOnly) {
+  if (!existing || !existing['summaryOnly']) {
     return Promise.resolve(existing || null);
   }
   if (inFlightDetailRequests.has(reqId)) {
@@ -84,10 +93,14 @@ export function ensureFullRequest(reqId) {
   return promise;
 }
 
+/**
+ * @param {?string} reqId
+ * @returns {void}
+ */
 function hydrateAndRender(reqId) {
   if (!reqId) return;
   const existing = requestJournal.findById(reqId);
-  if (!existing || !existing.summaryOnly) return;
+  if (!existing || !existing['summaryOnly']) return;
   ensureFullRequest(reqId).then(() => {
     lastJournalRenderKey = '';
     if (state.expandedRequestId === reqId) {
@@ -96,12 +109,15 @@ function hydrateAndRender(reqId) {
   });
 }
 
+/**
+ * @param {string} reqId
+ * @param {boolean=} updateRoute
+ * @returns {void}
+ */
 export function toggleJournalDetail(reqId, updateRoute = true) {
-  if (state.expandedRequestId === reqId) {
-    state.expandedRequestId = null;
-  } else {
-    state.expandedRequestId = reqId;
-    hydrateAndRender(reqId);
+  const next = dispatch({ type: 'TOGGLE_EXPANDED_REQUEST', reqId });
+  if (next.expandedRequestId) {
+    hydrateAndRender(next.expandedRequestId);
   }
   renderJournal(false);
   if (updateRoute) {
@@ -111,6 +127,10 @@ export function toggleJournalDetail(reqId, updateRoute = true) {
 
 export { getRequestVerdict, getRequestResolution, detectRequestProtocol };
 
+/**
+ * @param {number|string|null|undefined} ts
+ * @returns {string}
+ */
 function formatJournalTime(ts) {
   if (!ts) return '-';
   const d = new Date(ts);
@@ -122,6 +142,10 @@ let scrollListenerAttached = false;
 let eventsDelegated = false;
 let lastJournalRenderKey = '';
 
+/**
+ * @param {!Object} req
+ * @returns {string}
+ */
 function buildRowHtml(req) {
   const isExpanded = req.id === state.expandedRequestId;
   const time = formatJournalTime(req.request && req.request.loggedDate);
@@ -279,10 +303,10 @@ function buildRowHtml(req) {
     const reqBufferType = isCasual ? (getHeader(reqHeaders, 'x-casual-buffer-type') || 'JSON') : null;
     const resBufferType = isCasual ? (getHeader(resHeaders, 'x-casual-buffer-type') || reqBufferType || 'JSON') : null;
     const reqBadgeLabel = isCasual
-      ? formatCasualBufferDescriptor(reqBufferType, reqFmt, reqSizeKb, reqCharset)
+      ? formatCasualBufferDescriptor(String(reqBufferType || 'JSON'), reqFmt, reqSizeKb, reqCharset)
       : formatPayloadDescriptor({ format: reqFmt, charset: reqCharset, sizeKb: reqSizeKb });
     const resBadgeLabel = isCasual
-      ? formatCasualBufferDescriptor(resBufferType, resFmt, resSizeKb, resCharset)
+      ? formatCasualBufferDescriptor(String(resBufferType || 'JSON'), resFmt, resSizeKb, resCharset)
       : formatPayloadDescriptor({ format: resFmt, charset: resCharset, sizeKb: resSizeKb });
 
     const stubId = req.stubMapping && req.stubMapping.id;
@@ -408,6 +432,7 @@ function buildRowHtml(req) {
   return html;
 }
 
+/** @returns {void} */
 function updateCountDisplay() {
   if (!elements.journalFilteredCount) return;
   const { shown, filtered: total, total: overallTotal } = requestJournal.getVisibleStats();
@@ -422,6 +447,7 @@ function updateCountDisplay() {
   }
 }
 
+/** @returns {void} */
 function appendMoreRows() {
   const nextBatch = requestJournal.nextVisibleBatch(50);
   if (nextBatch.length === 0) return;
@@ -435,6 +461,7 @@ function appendMoreRows() {
   updateCountDisplay();
 }
 
+/** @returns {void} */
 function setupLazyScroll() {
   if (scrollListenerAttached) return;
   const container = (elements.journalTable && elements.journalTable.closest('.table-container'))
@@ -449,6 +476,11 @@ function setupLazyScroll() {
   });
 }
 
+/**
+ * @param {!Object} req
+ * @param {!Object=} options
+ * @returns {!Object}
+ */
 export function buildSnapshotStubMapping(req, options = {}) {
   const project = (req.stubMapping && req.stubMapping.metadata && req.stubMapping.metadata.project) || 'Recorded Traffic';
   const status = (req.response && req.response.status) || (req.responseDefinition && req.responseDefinition.status) || 200;
@@ -513,6 +545,7 @@ export function buildSnapshotStubMapping(req, options = {}) {
   };
 }
 
+/** @returns {void} */
 function setupEventDelegation() {
   if (eventsDelegated || !elements.journalList) return;
   eventsDelegated = true;
@@ -667,9 +700,9 @@ function setupEventDelegation() {
         const isCasual = Boolean(casualService);
 
         if (isCasual) {
-          const rawBufferType = getHeader(reqHeaders, 'x-casual-buffer-type') || 'JSON';
+          const rawBufferType = String(getHeader(reqHeaders, 'x-casual-buffer-type') || 'JSON');
           populateCasualTester({
-            service: casualService,
+            service: String(casualService),
             payload: req.request.body || '',
             bufferType: rawBufferType,
             headers: req.request.headers || {},
@@ -898,6 +931,10 @@ function setupEventDelegation() {
   });
 }
 
+/**
+ * @param {boolean=} resetLimit
+ * @returns {void}
+ */
 export function renderJournal(resetLimit = true) {
   setupEventDelegation();
   setupLazyScroll();
@@ -974,10 +1011,12 @@ export function renderJournal(resetLimit = true) {
   elements.journalList.innerHTML = itemsToRender.map(req => buildRowHtml(req)).join('');
 }
 
+/** @returns {!Array<!Object>} */
 export function getFilteredProxiedRequests() {
   return requestJournal.getFilteredProxied();
 }
 
+/** @returns {void} */
 export function setupJournalAutoRefresh() {
   if (elements.journalAutoRefresh && elements.journalAutoRefresh.checked) {
     if (!journalAutoRefreshTimer) {
@@ -993,6 +1032,7 @@ export function setupJournalAutoRefresh() {
   }
 }
 
+/** @returns {void} */
 export function initJournalTab() {
   ['all', 'proxied', 'stub', 'unmatched'].forEach(verdict => {
     const btn = document.getElementById(`btn-journal-verdict-${verdict}`);
@@ -1000,7 +1040,7 @@ export function initJournalTab() {
       btn.addEventListener('click', () => {
         document.querySelectorAll('.journal-verdict-pill').forEach(p => p.classList.remove('active'));
         btn.classList.add('active');
-        state.journalVerdictFilter = verdict;
+        dispatch({ type: 'SET_JOURNAL_VERDICT_FILTER', verdict });
         const wasUnmatched = elements.filterUnmatchedOnly && elements.filterUnmatchedOnly.checked;
         const isNowUnmatched = (verdict === 'unmatched');
         if (elements.filterUnmatchedOnly) {
@@ -1019,7 +1059,7 @@ export function initJournalTab() {
       btn.addEventListener('click', () => {
         document.querySelectorAll('.journal-protocol-pill').forEach(p => p.classList.remove('active'));
         btn.classList.add('active');
-        state.journalProtocolFilter = proto;
+        dispatch({ type: 'SET_JOURNAL_PROTOCOL_FILTER', protocol: proto });
         renderJournal();
         setRoute('journal', { proto: proto !== 'all' ? proto : null }, true);
       });
@@ -1029,7 +1069,7 @@ export function initJournalTab() {
   if (elements.filterUnmatchedOnly) {
     elements.filterUnmatchedOnly.addEventListener('change', () => {
       const isChecked = elements.filterUnmatchedOnly.checked;
-      state.journalVerdictFilter = isChecked ? 'unmatched' : 'all';
+      dispatch({ type: 'SET_JOURNAL_VERDICT_FILTER', verdict: isChecked ? 'unmatched' : 'all' });
       document.querySelectorAll('.journal-verdict-pill').forEach(p => p.classList.remove('active'));
       const activeBtn = document.getElementById(isChecked ? 'btn-journal-verdict-unmatched' : 'btn-journal-verdict-all');
       if (activeBtn) activeBtn.classList.add('active');
@@ -1061,55 +1101,54 @@ export function initJournalTab() {
         return;
       }
       if (elements.journalCustomTime) elements.journalCustomTime.classList.add('hidden');
+      let since = null;
       if (range === '5m') {
-        state.journalSince = new Date(now - 5 * 60 * 1000).toISOString();
-        state.journalUntil = null;
+        since = new Date(now - 5 * 60 * 1000).toISOString();
       } else if (range === '15m') {
-        state.journalSince = new Date(now - 15 * 60 * 1000).toISOString();
-        state.journalUntil = null;
+        since = new Date(now - 15 * 60 * 1000).toISOString();
       } else if (range === '1h') {
-        state.journalSince = new Date(now - 60 * 60 * 1000).toISOString();
-        state.journalUntil = null;
+        since = new Date(now - 60 * 60 * 1000).toISOString();
       } else if (range === '24h') {
-        state.journalSince = new Date(now - 24 * 60 * 60 * 1000).toISOString();
-        state.journalUntil = null;
-      } else {
-        state.journalSince = null;
-        state.journalUntil = null;
+        since = new Date(now - 24 * 60 * 60 * 1000).toISOString();
       }
+      dispatch({ type: 'SET_JOURNAL_TIME_RANGE', since, until: null });
       renderJournal();
       loadJournal();
     });
   }
 
   if (elements.journalTimeSince) {
-    elements.journalTimeSince.addEventListener('change', () => {
-      state.journalSince = elements.journalTimeSince.value ? new Date(elements.journalTimeSince.value).toISOString() : null;
+    const applySince = () => {
+      const since = elements.journalTimeSince.value
+        ? new Date(elements.journalTimeSince.value).toISOString()
+        : null;
+      dispatch({ type: 'SET_JOURNAL_TIME_RANGE', since });
       renderJournal();
       loadJournal();
-    });
+    };
+    elements.journalTimeSince.addEventListener('change', applySince);
     elements.journalTimeSince.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') {
         e.preventDefault();
-        state.journalSince = elements.journalTimeSince.value ? new Date(elements.journalTimeSince.value).toISOString() : null;
-        renderJournal();
-        loadJournal();
+        applySince();
       }
     });
   }
 
   if (elements.journalTimeUntil) {
-    elements.journalTimeUntil.addEventListener('change', () => {
-      state.journalUntil = elements.journalTimeUntil.value ? new Date(elements.journalTimeUntil.value).toISOString() : null;
+    const applyUntil = () => {
+      const until = elements.journalTimeUntil.value
+        ? new Date(elements.journalTimeUntil.value).toISOString()
+        : null;
+      dispatch({ type: 'SET_JOURNAL_TIME_RANGE', until });
       renderJournal();
       loadJournal();
-    });
+    };
+    elements.journalTimeUntil.addEventListener('change', applyUntil);
     elements.journalTimeUntil.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') {
         e.preventDefault();
-        state.journalUntil = elements.journalTimeUntil.value ? new Date(elements.journalTimeUntil.value).toISOString() : null;
-        renderJournal();
-        loadJournal();
+        applyUntil();
       }
     });
   }
@@ -1163,7 +1202,7 @@ export function initJournalTab() {
   if (elements.journalLimitInput) {
     const handleLimitChange = () => {
       const val = parseInt(elements.journalLimitInput.value, 10);
-      state.journalLimit = (val && val > 0) ? val : 100;
+      dispatch({ type: 'SET_JOURNAL_LIMIT', limit: val });
       elements.journalLimitInput.value = state.journalLimit;
       loadJournal();
     };

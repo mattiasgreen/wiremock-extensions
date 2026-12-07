@@ -19,12 +19,20 @@ let catalogOriginResolver = () =>
     ? window.location.origin
     : '') || 'http://localhost:8080';
 
+/**
+ * @param {function(): string} fn
+ * @returns {void}
+ */
 export function setCatalogOriginResolver(fn) {
   if (typeof fn === 'function') {
     catalogOriginResolver = fn;
   }
 }
 
+/**
+ * @param {?string|undefined} origin
+ * @returns {string}
+ */
 function getCatalogOrigin(origin) {
   if (origin) return String(origin).replace(/\/+$/, '');
   try {
@@ -36,10 +44,18 @@ function getCatalogOrigin(origin) {
   return 'http://localhost:8080';
 }
 
+/**
+ * @param {?Object|undefined} stub
+ * @returns {boolean}
+ */
 export function isStubParked(stub) {
   return Boolean(stub && typeof stub.priority === 'number' && stub.priority >= PRIORITY_PARKED);
 }
 
+/**
+ * @param {?Object|undefined} stub
+ * @returns {boolean}
+ */
 export function isProxyStub(stub) {
   return Boolean(
     (stub && stub.response && stub.response.proxyBaseUrl) ||
@@ -47,10 +63,18 @@ export function isProxyStub(stub) {
   );
 }
 
+/**
+ * @param {?Object|undefined} stub
+ * @returns {boolean}
+ */
 export function isOfflineGuardStub(stub) {
   return Boolean(stub && stub.metadata && String(stub.metadata.role || '').toLowerCase() === 'offline-guard');
 }
 
+/**
+ * @param {?Object|undefined} req
+ * @returns {string}
+ */
 export function getStubUrl(req) {
   if (!req) return '/';
   return (
@@ -64,6 +88,10 @@ export function getStubUrl(req) {
   );
 }
 
+/**
+ * @param {?string|undefined} path
+ * @returns {string}
+ */
 export function extractBaseSegment(path) {
   if (!path || path === '/') return 'Root';
   const clean = path.replace(/^https?:\/\/[^/]+/, '').split('?')[0];
@@ -78,6 +106,10 @@ export function extractBaseSegment(path) {
   return parts[0].toLowerCase();
 }
 
+/**
+ * @param {?Object|undefined} stub
+ * @returns {string}
+ */
 export function getStubProject(stub) {
   if (!stub) return 'Ungrouped';
   if (stub.metadata && stub.metadata.project) {
@@ -88,6 +120,10 @@ export function getStubProject(stub) {
   return base ? `api-${base}` : 'Ungrouped';
 }
 
+/**
+ * @param {?Object|undefined} stub
+ * @returns {string}
+ */
 export function getStubApi(stub) {
   if (!stub) return 'General';
   if (stub.metadata && stub.metadata.api) {
@@ -99,6 +135,14 @@ export function getStubApi(stub) {
   return 'General';
 }
 
+/**
+ * @param {string} method
+ * @param {string} path
+ * @param {!Object<string, string>=} headers
+ * @param {string=} body
+ * @param {?string=} origin
+ * @returns {string}
+ */
 export function generateCurl(method, path, headers = {}, body = '', origin = null) {
   const base = getCatalogOrigin(origin);
   const cleanPath = path || '/';
@@ -114,6 +158,11 @@ export function generateCurl(method, path, headers = {}, body = '', origin = nul
   return parts.join(' \\\n  ');
 }
 
+/**
+ * @param {?Object} stub
+ * @param {?string=} origin
+ * @returns {string}
+ */
 export function generateCreateStubCurl(stub, origin = null) {
   if (!stub) return '';
   const base = getCatalogOrigin(origin);
@@ -129,6 +178,10 @@ export function generateCreateStubCurl(stub, origin = null) {
   ].join('\n');
 }
 
+/**
+ * @param {?Object} stub
+ * @returns {string}
+ */
 export function generateJavaStubFor(stub) {
   if (!stub) return '';
   const req = stub.request || {};
@@ -215,11 +268,18 @@ export function generateJavaStubFor(stub) {
 
 export class StubCatalog {
   constructor() {
+    /** @type {!Array<!Object>} */
     this._mappings = [];
+    /** @type {?string} */
     this._selectedStubId = null;
+    /** @type {!Set<string>} */
     this._selectedIds = new Set();
   }
 
+  /**
+   * @param {{ mappings: (!Array<!Object>|undefined), active: (!Array<!Object>|undefined), disabled: (!Array<!Object>|undefined) }=} opts
+   * @returns {void}
+   */
   setRawCollections({ mappings, active = [], disabled = [] } = {}) {
     if (Array.isArray(mappings)) {
       this._mappings = mappings;
@@ -233,10 +293,15 @@ export class StubCatalog {
     }
   }
 
+  /**
+   * @param {!Array<!Object>} mappings
+   * @returns {void}
+   */
   setMappings(mappings) {
     this._mappings = Array.isArray(mappings) ? mappings : [];
   }
 
+  /** @returns {!Array<!Object>} */
   getAll() {
     const seen = new Set();
     const result = [];
@@ -251,11 +316,19 @@ export class StubCatalog {
     return result;
   }
 
+  /**
+   * @param {?string} id
+   * @returns {?Object}
+   */
   getById(id) {
     if (!id) return null;
     return this.getAll().find(s => s.id === id) || null;
   }
 
+  /**
+   * @param {{ search: (string|undefined), status: (string|undefined), project: (string|undefined) }=} opts
+   * @returns {!Array<!Object>}
+   */
   query({ search = '', status = 'all', project = '' } = {}) {
     const filter = (search || '').trim();
     const all = this.getAll();
@@ -278,6 +351,10 @@ export class StubCatalog {
     });
   }
 
+  /**
+   * @param {?string=} projectFilter
+   * @returns {{ all: number, active: number, disabled: number }}
+   */
   getCounts(projectFilter = null) {
     let mappingList = this._mappings;
 
@@ -295,6 +372,9 @@ export class StubCatalog {
     };
   }
 
+  /**
+   * @returns {!Array<{ name: string, total: number, active: number, disabled: number }>}
+   */
   getProjects() {
     const projectsMap = new Map();
 
@@ -314,22 +394,33 @@ export class StubCatalog {
   }
 
   // Single-Stub & Bulk Selection Tracking
+  /** @returns {?string} */
   getSelectedStubId() {
     return this._selectedStubId;
   }
 
+  /**
+   * @param {?string} id
+   * @returns {void}
+   */
   setSelectedStubId(id) {
     this._selectedStubId = id || null;
   }
 
+  /** @returns {?Object} */
   getSelectedStub() {
     return this.getById(this._selectedStubId);
   }
 
+  /** @returns {!Set<string>} */
   get selectedIds() {
     return this._selectedIds;
   }
 
+  /**
+   * @param {?Iterable<string>} iterable
+   * @returns {void}
+   */
   replaceSelectedIds(iterable) {
     this._selectedIds.clear();
     if (iterable) {
@@ -339,22 +430,39 @@ export class StubCatalog {
     }
   }
 
+  /** @returns {!Set<string>} */
   getSelectedIds() {
     return new Set(this._selectedIds);
   }
 
+  /**
+   * @param {string} id
+   * @returns {boolean}
+   */
   isSelected(id) {
     return this._selectedIds.has(id);
   }
 
+  /**
+   * @param {string} id
+   * @returns {void}
+   */
   select(id) {
     if (id) this._selectedIds.add(id);
   }
 
+  /**
+   * @param {string} id
+   * @returns {void}
+   */
   deselect(id) {
     if (id) this._selectedIds.delete(id);
   }
 
+  /**
+   * @param {string} id
+   * @returns {boolean}
+   */
   toggleSelect(id) {
     if (!id) return false;
     if (this._selectedIds.has(id)) {
@@ -366,16 +474,22 @@ export class StubCatalog {
     }
   }
 
+  /**
+   * @param {!Array<string>=} ids
+   * @returns {void}
+   */
   selectAll(ids = []) {
     ids.forEach(id => {
       if (id) this._selectedIds.add(id);
     });
   }
 
+  /** @returns {void} */
   clearSelection() {
     this._selectedIds.clear();
   }
 
+  /** @returns {number} */
   getSelectedCount() {
     return this._selectedIds.size;
   }

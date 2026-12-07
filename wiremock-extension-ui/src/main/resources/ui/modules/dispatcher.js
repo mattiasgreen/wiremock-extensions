@@ -27,6 +27,11 @@ export async function dispatchRequest(options) {
   return dispatchHttp(options, startTime);
 }
 
+/**
+ * @param {!Object} options
+ * @param {number} startTime
+ * @returns {!Promise<!Object>}
+ */
 async function dispatchKafka(options, startTime) {
   const destination = options.destination || 'orders.events';
   const key = options.key || '';
@@ -99,6 +104,11 @@ async function dispatchKafka(options, startTime) {
   }
 }
 
+/**
+ * @param {!Object} options
+ * @param {number} startTime
+ * @returns {!Promise<!Object>}
+ */
 async function dispatchAmqp(options, startTime) {
   const destination = options.destination || 'orders.inbound';
   const correlationId = options.correlationId || '';
@@ -180,6 +190,11 @@ async function dispatchAmqp(options, startTime) {
   }
 }
 
+/**
+ * @param {!Object} options
+ * @param {number} startTime
+ * @returns {!Promise<!Object>}
+ */
 async function dispatchCasual(options, startTime) {
   const service = options.destination || 'echoService';
   const bufferType = options.bufferType || 'JSON';
@@ -266,6 +281,11 @@ async function dispatchCasual(options, startTime) {
   }
 }
 
+/**
+ * @param {!Object} options
+ * @param {number} startTime
+ * @returns {!Promise<!Object>}
+ */
 async function dispatchHttp(options, startTime) {
   let url = (options.destination || '/').trim();
   if (!url.startsWith('/') && !url.startsWith('http')) {

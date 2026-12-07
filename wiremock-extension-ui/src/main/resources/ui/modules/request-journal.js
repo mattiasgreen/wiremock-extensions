@@ -9,6 +9,11 @@
  */
 import { matchesJournalEntry } from './filter.js';
 
+/**
+ * @param {?Object|undefined} headers
+ * @param {string} name
+ * @returns {*}
+ */
 export function getHeader(headers, name) {
   if (!headers) return null;
   const lower = name.toLowerCase();
@@ -24,6 +29,18 @@ export function getHeader(headers, name) {
  * - 'unmatched'   (⚠️ UNMATCHED): No stub or proxy route matched (HTTP 404)
  * - 'proxied'     (🌐 PROXIED / 🔀 BRIDGED): Matched a proxyBaseUrl stub or async bridge
  * - 'stub'        (📌 STUB / 📌 STUB · TPL): Served offline by a static or templated stub
+ *
+ * @param {!Object} req
+ * @returns {{
+ *   key: string,
+ *   type: string,
+ *   label: string,
+ *   cssClass: string,
+ *   proxyUrl: (string|undefined),
+ *   isTemplated: (boolean|undefined),
+ *   stubDetail: string,
+ *   tooltip: string
+ * }}
  */
 export function getRequestVerdict(req) {
   const resHeaders = (req.response && req.response.headers) || (req.responseDefinition && req.responseDefinition.headers) || {};
@@ -99,6 +116,10 @@ export function getRequestVerdict(req) {
 
 export const getRequestResolution = getRequestVerdict;
 
+/**
+ * @param {?Object|undefined} req
+ * @returns {string}
+ */
 export function detectRequestProtocol(req) {
   const reqHeaders = (req && req.request && req.request.headers) || {};
   const url = (req && req.request && req.request.url) || '';
@@ -126,17 +147,33 @@ export function detectRequestProtocol(req) {
 
 export class RequestJournal {
   constructor() {
+    /** @type {!Array<!Object>} */
     this._requests = [];
+    /** @type {?Object} */
     this._meta = null;
+    /** @type {boolean} */
     this._serverFiltered = false;
+    /** @type {string} */
     this._serverQuery = '';
+    /** @type {!Map<string, !Object>} */
     this._hydratedById = new Map();
+    /** @type {number} */
     this._maxHydratedCache = 100;
+    /** @type {!Array<!Object>} */
     this._lastFiltered = [];
+    /** @type {number} */
     this._visibleCount = 50;
+    /** @type {number} */
     this._pageSize = 50;
   }
 
+  /**
+   * @param {!Array<!Object>=} requests
+   * @param {?Object=} meta
+   * @param {boolean=} serverFiltered
+   * @param {string=} serverQuery
+   * @returns {void}
+   */
   setRequests(requests = [], meta = null, serverFiltered = false, serverQuery = '') {
     const incoming = Array.isArray(requests) ? requests : [];
     this._requests = incoming.map(req => {
@@ -158,6 +195,11 @@ export class RequestJournal {
     this._visibleCount = this._pageSize;
   }
 
+  /**
+   * @param {string} id
+   * @param {?Object} fullEvent
+   * @returns {?Object}
+   */
   hydrateRequest(id, fullEvent) {
     if (!id || !fullEvent) return null;
     const existing = this.findById(id);
@@ -185,31 +227,51 @@ export class RequestJournal {
     return hydrated;
   }
 
+  /** @returns {void} */
   clearHydratedCache() {
     this._hydratedById.clear();
   }
 
+  /** @returns {!Array<!Object>} */
   getRequests() {
     return this._requests;
   }
 
+  /** @returns {?Object} */
   getMeta() {
     return this._meta;
   }
 
+  /** @returns {boolean} */
   isServerFiltered() {
     return this._serverFiltered;
   }
 
+  /** @returns {number} */
   getTotalCount() {
     return this._requests.length;
   }
 
+  /**
+   * @param {?string} id
+   * @returns {(!Object|undefined)}
+   */
   findById(id) {
     if (!id) return undefined;
     return this._requests.find(r => r && r.id === id);
   }
 
+  /**
+   * @param {{
+   *   search: (string|undefined),
+   *   unmatchedOnly: (boolean|undefined),
+   *   verdictFilter: (string|undefined),
+   *   protocolFilter: (string|undefined),
+   *   since: (?string|undefined),
+   *   until: (?string|undefined)
+   * }=} opts
+   * @returns {!Array<!Object>}
+   */
   query({
     search = '',
     unmatchedOnly = false,
@@ -245,23 +307,34 @@ export class RequestJournal {
     return this._lastFiltered;
   }
 
+  /** @returns {!Array<!Object>} */
   getLastFiltered() {
     return this._lastFiltered;
   }
 
+  /** @returns {!Array<!Object>} */
   getFilteredProxied() {
     return (this._lastFiltered || []).filter(r => getRequestVerdict(r).key === 'proxied');
   }
 
+  /**
+   * @param {number=} pageSize
+   * @returns {void}
+   */
   resetVisibleWindow(pageSize = 50) {
     this._pageSize = pageSize > 0 ? pageSize : 50;
     this._visibleCount = this._pageSize;
   }
 
+  /** @returns {!Array<!Object>} */
   getVisibleSlice() {
     return this._lastFiltered.slice(0, this._visibleCount);
   }
 
+  /**
+   * @param {number=} batchSize
+   * @returns {!Array<!Object>}
+   */
   nextVisibleBatch(batchSize = this._pageSize) {
     const step = batchSize > 0 ? batchSize : this._pageSize;
     if (this._visibleCount >= this._lastFiltered.length) return [];
@@ -270,6 +343,7 @@ export class RequestJournal {
     return nextBatch;
   }
 
+  /** @returns {{ shown: number, filtered: number, total: number }} */
   getVisibleStats() {
     const filtered = this._lastFiltered.length;
     const shown = Math.min(this._visibleCount, filtered);

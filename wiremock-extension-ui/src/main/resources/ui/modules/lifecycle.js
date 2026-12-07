@@ -4,7 +4,7 @@
  * and import-modal/welcome-guide entry points.
  */
 
-import { state, uiActions } from './state.js';
+import { state, dispatch, uiActions } from './state.js';
 import { elements } from './dom.js';
 import { confirmDialog, showToast } from './dialog.js';
 import { openDocumentWorkspace, closeDocumentWorkspace } from './document-workspace.js';
@@ -309,6 +309,10 @@ export const STUB_TEMPLATES = {
   }
 };
 
+/**
+ * @param {!Object} stub
+ * @returns {!Object}
+ */
 function cleanStubForWireMock(stub) {
   if (!stub || typeof stub !== 'object') return stub;
   const clean = { ...stub };
@@ -316,9 +320,14 @@ function cleanStubForWireMock(stub) {
   return clean;
 }
 
+/**
+ * @param {string} key
+ * @param {string=} project
+ * @returns {!Object}
+ */
 export function buildStubFromTemplate(key, project = '') {
   const base = STUB_TEMPLATES[key] || STUB_TEMPLATES['uri-get'];
-  const cloned = JSON.parse(JSON.stringify(base));
+  const cloned = /** @type {!Object} */ (JSON.parse(JSON.stringify(base)));
   const cleanProject = typeof project === 'string' ? project.trim() : '';
   if (cleanProject) {
     cloned.metadata = {
@@ -329,6 +338,10 @@ export function buildStubFromTemplate(key, project = '') {
   return cloned;
 }
 
+/**
+ * @param {string=} project
+ * @returns {!Array<!Object>}
+ */
 function buildWorkspaceTemplates(project = '') {
   return Object.entries(STUB_TEMPLATES).map(([key, tpl]) => ({
     key,
@@ -337,10 +350,17 @@ function buildWorkspaceTemplates(project = '') {
   }));
 }
 
+/** @returns {string} */
 function getActiveProjectFilter() {
   return '';
 }
 
+/**
+ * @param {?Object} stub
+ * @param {boolean=} clone
+ * @param {?string=} customTitle
+ * @returns {void}
+ */
 export function openStubEditor(stub, clone = false, customTitle = null) {
   const activeProj = getActiveProjectFilter();
   let initialStub;
@@ -399,8 +419,8 @@ export function openStubEditor(stub, clone = false, customTitle = null) {
         && (state.currentStubs || []).some(s => (s.id || s.uuid) === targetId);
 
       if (clone && stubPayload) {
-        delete stubPayload.id;
-        delete stubPayload.uuid;
+        delete stubPayload['id'];
+        delete stubPayload['uuid'];
       }
 
       try {
@@ -428,6 +448,10 @@ export function openStubEditor(stub, clone = false, customTitle = null) {
   });
 }
 
+/**
+ * @param {!Object} reqObj
+ * @returns {void}
+ */
 export function openStubEditorFromRequest(reqObj) {
   if (!reqObj) return;
   const method = (reqObj.method || 'GET').toUpperCase();
@@ -465,6 +489,10 @@ export function openStubEditorFromRequest(reqObj) {
   openStubEditor(syntheticStub, false, 'Create Stub from Journal Request');
 }
 
+/**
+ * @param {string} stubId
+ * @returns {!Promise<void>}
+ */
 export async function handleToggleStub(stubId) {
   if (!stubId) return;
   try {
@@ -484,6 +512,10 @@ export async function handleToggleStub(stubId) {
   }
 }
 
+/**
+ * @param {string} stubId
+ * @returns {!Promise<void>}
+ */
 export async function handleDeleteStub(stubId) {
   if (!stubId) return;
   const found = stubCatalog.getById(stubId);
@@ -501,7 +533,7 @@ export async function handleDeleteStub(stubId) {
     await deleteStubMapping(stubId);
     state.selectedStubIds.delete(stubId);
     if (state.selectedStubId === stubId) {
-      state.selectedStubId = null;
+      dispatch({ type: 'SELECT_STUB', stubId: null });
       if (elements.stubDetailView) elements.stubDetailView.classList.add('hidden');
       if (elements.stubDetailEmpty) elements.stubDetailEmpty.classList.remove('hidden');
     }
@@ -514,6 +546,7 @@ export async function handleDeleteStub(stubId) {
   }
 }
 
+/** @returns {void} */
 export function initStubLifecycleHandlers() {
   if (elements.btnCreateStub) {
     elements.btnCreateStub.addEventListener('click', () => openStubEditor(null, false));

@@ -3566,4 +3566,128 @@ public class UiModuleUnitTest {
         assertThat(liveModal.get("workspaceOpenTitle")).isEqualTo("Test Doc");
         assertThat(liveModal.get("workspaceCloseKind")).isEqualTo("closed");
     }
+
+    @Test
+    @DisplayName("app-state.js & state.js: pure reduceAppState MVU reducer and dispatch() store sync")
+    void testReduceAppStateAndDispatch() {
+        String script =
+                """
+            async () => {
+                const core = await import('./modules/core/app-state.js');
+                const { state, dispatch } = await import('./modules/state.js');
+
+                const s0 = core.createInitialAppState('http://mock.local:8080/', 'direct');
+                const s1 = core.reduceAppState(s0, { type: 'SET_DEMO_MODE', enabled: true });
+                const inputUnmutated = s0.demoMode === false && s1.demoMode === true && s0 !== s1;
+
+                const sUnknown = core.reduceAppState(s1, { type: 'NON_EXISTENT_MSG' });
+                const unknownPreservesRef = sUnknown === s1;
+
+                const sFilterInvalid = core.reduceAppState(s0, { type: 'SET_STUB_STATUS_FILTER', filter: 'bogus' });
+                const sFilterDisabled = core.reduceAppState(s0, { type: 'SET_STUB_STATUS_FILTER', filter: 'disabled' });
+
+                const sLimitNeg = core.reduceAppState(s0, { type: 'SET_JOURNAL_LIMIT', limit: -5 });
+                const sLimit250 = core.reduceAppState(s0, { type: 'SET_JOURNAL_LIMIT', limit: 250 });
+
+                const sExp1 = core.reduceAppState(s0, { type: 'TOGGLE_EXPANDED_REQUEST', reqId: 'req-42' });
+                const sExp2 = core.reduceAppState(sExp1, { type: 'TOGGLE_EXPANDED_REQUEST', reqId: 'req-42' });
+
+                const sModalNetem = core.reduceAppState(s0, { type: 'SET_MODAL', modal: core.modalNetemToxic() });
+                const sModalWrongClose = core.reduceAppState(sModalNetem, { type: 'CLOSE_MODAL', ifKind: 'settings' });
+                const sModalRightClose = core.reduceAppState(sModalNetem, { type: 'CLOSE_MODAL', ifKind: 'netem-toxic' });
+
+                let sHist = s0;
+                sHist = core.reduceAppState(sHist, { type: 'PREPEND_TESTER_HISTORY', item: { id: 1 }, maxItems: 2 });
+                sHist = core.reduceAppState(sHist, { type: 'PREPEND_TESTER_HISTORY', item: { id: 2 }, maxItems: 2 });
+                sHist = core.reduceAppState(sHist, { type: 'PREPEND_TESTER_HISTORY', item: { id: 3 }, maxItems: 2 });
+
+                const sCtx1 = core.reduceAppState(
+                    core.reduceAppState(s0, { type: 'SELECT_STUB', stubId: 'stub-9' }),
+                    { type: 'SET_TESTER_CONTEXT_STUB', stubId: 'stub-9' }
+                );
+                const sCtxCleared = core.reduceAppState(sCtx1, {
+                    type: 'SET_TESTER_CONTEXT_STUB',
+                    stubId: null,
+                    clearSelection: true
+                });
+
+                const sQueues1 = core.reduceAppState(s0, {
+                    type: 'SET_QUEUES_DESTINATIONS',
+                    destinations: [{ id: 'd1', name: 'orders' }, { id: 'd2', name: 'events' }]
+                });
+                const sQueues2 = core.reduceAppState(sQueues1, {
+                    type: 'TOGGLE_QUEUES_SELECTED_MESSAGE',
+                    messageId: 'm1'
+                });
+                const sQueues3 = core.reduceAppState(sQueues2, {
+                    type: 'SELECT_QUEUES_DESTINATION',
+                    destinationId: 'd2'
+                });
+                const sQueues4 = core.reduceAppState(sQueues3, { type: 'TOGGLE_QUEUES_AUTO_POLL' });
+
+                // Live dispatch() sync with state & stubCatalog
+                const prevStatus = state.statusFilter;
+                const prevSelected = state.selectedStubId;
+                dispatch({ type: 'SET_STUB_STATUS_FILTER', filter: 'active' });
+                dispatch({ type: 'SELECT_STUB', stubId: 'live-stub-1' });
+                const liveFilter = state.statusFilter;
+                const liveSelected = state.selectedStubId;
+                dispatch({ type: 'SET_STUB_STATUS_FILTER', filter: prevStatus });
+                dispatch({ type: 'SELECT_STUB', stubId: prevSelected });
+
+                return {
+                    initialUrl: s0.apiBaseUrl,
+                    initialStrategy: s0.connectionStrategy,
+                    inputUnmutated,
+                    unknownPreservesRef,
+                    filterInvalid: sFilterInvalid.statusFilter,
+                    filterDisabled: sFilterDisabled.statusFilter,
+                    limitNeg: sLimitNeg.journalLimit,
+                    limit250: sLimit250.journalLimit,
+                    expandedOn: sExp1.expandedRequestId,
+                    expandedOff: sExp2.expandedRequestId,
+                    modalWrongCloseKind: sModalWrongClose.modal.kind,
+                    modalRightCloseKind: sModalRightClose.modal.kind,
+                    historyLen: sHist.testerHistory.length,
+                    historyHeadId: sHist.testerHistory[0].id,
+                    ctxClearedStub: sCtxCleared.contextStubId,
+                    ctxClearedSel: sCtxCleared.selectedStubId,
+                    queuesAutoSelected: sQueues1.queuesSelectedDestinationId,
+                    queuesMsgSelected: sQueues2.queuesSelectedMessageId,
+                    queuesMsgClearedOnSwitch: sQueues3.queuesSelectedMessageId,
+                    queuesDestSwitched: sQueues3.queuesSelectedDestinationId,
+                    queuesAutoPoll: sQueues4.queuesAutoPoll,
+                    liveFilter,
+                    liveSelected
+                };
+            }
+        """;
+
+        @SuppressWarnings("unchecked")
+        java.util.Map<String, Object> r = (java.util.Map<String, Object>) evalJs(script);
+
+        assertThat(r.get("initialUrl")).isEqualTo("http://mock.local:8080");
+        assertThat(r.get("initialStrategy")).isEqualTo("direct");
+        assertThat(r.get("inputUnmutated")).isEqualTo(true);
+        assertThat(r.get("unknownPreservesRef")).isEqualTo(true);
+        assertThat(r.get("filterInvalid")).isEqualTo("all");
+        assertThat(r.get("filterDisabled")).isEqualTo("disabled");
+        assertThat(((Number) r.get("limitNeg")).intValue()).isEqualTo(100);
+        assertThat(((Number) r.get("limit250")).intValue()).isEqualTo(250);
+        assertThat(r.get("expandedOn")).isEqualTo("req-42");
+        assertThat(r.get("expandedOff")).isNull();
+        assertThat(r.get("modalWrongCloseKind")).isEqualTo("netem-toxic");
+        assertThat(r.get("modalRightCloseKind")).isEqualTo("closed");
+        assertThat(((Number) r.get("historyLen")).intValue()).isEqualTo(2);
+        assertThat(((Number) r.get("historyHeadId")).intValue()).isEqualTo(3);
+        assertThat(r.get("ctxClearedStub")).isNull();
+        assertThat(r.get("ctxClearedSel")).isNull();
+        assertThat(r.get("queuesAutoSelected")).isEqualTo("d1");
+        assertThat(r.get("queuesMsgSelected")).isEqualTo("m1");
+        assertThat(r.get("queuesMsgClearedOnSwitch")).isNull();
+        assertThat(r.get("queuesDestSwitched")).isEqualTo("d2");
+        assertThat(r.get("queuesAutoPoll")).isEqualTo(true);
+        assertThat(r.get("liveFilter")).isEqualTo("active");
+        assertThat(r.get("liveSelected")).isEqualTo("live-stub-1");
+    }
 }

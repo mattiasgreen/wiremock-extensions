@@ -2,8 +2,8 @@
  * Import & Export Hub: WireMock JSON bundle export/import and unified import modal.
  * Endpoint: POST /__admin/mappings/import
  */
-import { state, uiActions } from './state.js';
-import { modalImport, modalClosed, isModalOpen } from './core/app-state.js';
+import { state, dispatch, uiActions } from './state.js';
+import { modalImport, isModalOpen } from './core/app-state.js';
 import { elements } from './dom.js';
 import { showToast } from './dialog.js';
 import { importMappings } from './api.js';
@@ -16,6 +16,7 @@ let currentBundleText = '';
 let bundleViewer = null;
 let bundleUiBound = false;
 
+/** @returns {void} */
 function updateBundleLintPill() {
   const pill = elements.bundleContentLintPill || document.getElementById('bundle-content-lint-pill');
   if (!pill) return;
@@ -35,6 +36,10 @@ function updateBundleLintPill() {
   }
 }
 
+/**
+ * @param {boolean=} startInEditor
+ * @returns {void}
+ */
 function openBundleWorkspace(startInEditor = true) {
   openDocumentWorkspace({
     title: 'WireMock JSON Bundle',
@@ -50,6 +55,7 @@ function openBundleWorkspace(startInEditor = true) {
   });
 }
 
+/** @returns {?Object} */
 function ensureBundleViewer() {
   const host = elements.bundleContentViewer || document.getElementById('bundle-content-viewer');
   if (!host) return null;
@@ -64,6 +70,10 @@ function ensureBundleViewer() {
   return bundleViewer;
 }
 
+/**
+ * @param {string} text
+ * @returns {void}
+ */
 export function setBundleContent(text) {
   currentBundleText = typeof text === 'string' ? text : String(text ?? '');
   const viewer = ensureBundleViewer();
@@ -73,10 +83,12 @@ export function setBundleContent(text) {
   updateBundleLintPill();
 }
 
+/** @returns {string} */
 export function getBundleContent() {
   return currentBundleText;
 }
 
+/** @returns {void} */
 export function initBundleImport() {
   ensureBundleViewer();
   if (bundleUiBound) return;
@@ -132,6 +144,11 @@ export function initBundleImport() {
   }
 }
 
+/**
+ * @param {string=} scope
+ * @param {?Array<string>=} explicitIds
+ * @returns {void}
+ */
 export function exportStubs(scope = 'all', explicitIds = null) {
   let list = [];
   let filename = 'wiremock-stubs.json';
@@ -173,6 +190,7 @@ export function exportStubs(scope = 'all', explicitIds = null) {
   URL.revokeObjectURL(url);
 }
 
+/** @returns {void} */
 export function handleBundleImport() {
   const policyEl = document.getElementById('bundle-conflict-policy');
   const projectEl = document.getElementById('bundle-target-project');
@@ -265,22 +283,25 @@ export function handleBundleImport() {
     });
 }
 
+/**
+ * @param {string=} initialTab
+ * @returns {void}
+ */
 export function openImportModal(initialTab = 'openapi') {
   initBundleImport();
   const modal = document.getElementById('openapi-modal');
   if (modal) {
-    state.modal = modalImport(initialTab);
+    dispatch({ type: 'SET_MODAL', modal: modalImport(initialTab) });
     modal.classList.remove('hidden');
     switchImportTab(initialTab);
   }
 }
 
+/** @returns {void} */
 export function closeImportModal() {
   const modal = document.getElementById('openapi-modal');
   if (modal) modal.classList.add('hidden');
-  if (isModalOpen(state.modal, 'import')) {
-    state.modal = modalClosed();
-  }
+  dispatch({ type: 'CLOSE_MODAL', ifKind: 'import' });
   setBundleContent('');
   const bundleFeedback = document.getElementById('bundle-import-feedback');
   if (bundleFeedback) {
@@ -289,6 +310,10 @@ export function closeImportModal() {
   }
 }
 
+/**
+ * @param {string} tabName
+ * @returns {void}
+ */
 export function switchImportTab(tabName) {
   const tabOpenApi = document.getElementById('import-tab-openapi');
   const tabBundle = document.getElementById('import-tab-bundle');
@@ -296,7 +321,7 @@ export function switchImportTab(tabName) {
   const viewBundle = document.getElementById('import-view-bundle');
 
   if (isModalOpen(state.modal, 'import')) {
-    state.modal = modalImport(tabName);
+    dispatch({ type: 'SET_MODAL', modal: modalImport(tabName) });
   }
 
   if (tabName === 'bundle') {

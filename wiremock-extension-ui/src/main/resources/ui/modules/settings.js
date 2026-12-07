@@ -5,8 +5,8 @@
  */
 import { elements, escapeHtml } from './dom.js';
 import { showToast } from './dialog.js';
-import { state, uiActions, setTargetUrlInLocation, getWireMockUri } from './state.js';
-import { notAsked, modalSettings, modalClosed, isModalOpen, getTargetConfig } from './core/app-state.js';
+import { state, dispatch, uiActions, setTargetUrlInLocation, getWireMockUri } from './state.js';
+import { modalSettings, isModalOpen, getTargetConfig } from './core/app-state.js';
 import { renderTargetCapabilities } from './capabilities.js';
 import { enableDemoMode, disableDemoMode, isDemoModeActive } from './api.js';
 
@@ -38,6 +38,10 @@ export const DEFAULT_EXCLUDED_JSON_PATHS = [
  * @param {string} val
  * @returns {string}
  */
+/**
+ * @param {string} val
+ * @returns {string}
+ */
 export function resolveMacro(val) {
   if (!val || typeof val !== 'string') return val;
   let res = val;
@@ -65,6 +69,7 @@ export function resolveMacro(val) {
  *
  * @returns {{ headers: !Array<{ name: string, value: string, enabled: boolean }>, excludedJsonPaths: !Array<string> }}
  */
+/** @returns {!Object} */
 export function loadPreferences() {
   try {
     const saved = window.localStorage.getItem(LOCAL_SETTINGS_KEY);
@@ -98,6 +103,10 @@ export function loadPreferences() {
  *
  * @param {{ headers: (!Array<!Object>|undefined), excludedJsonPaths: (!Array<string>|undefined) }} prefs
  */
+/**
+ * @param {!Object} prefs
+ * @returns {void}
+ */
 export function savePreferences(prefs) {
   if (!prefs || typeof prefs !== 'object') return;
   const current = loadPreferences();
@@ -111,22 +120,33 @@ export function savePreferences(prefs) {
   } catch (_) {}
 }
 
+/** @returns {!Array<!Object>} */
 export function loadLocalHeaders() {
   return loadPreferences().headers;
 }
 
+/**
+ * @param {!Array<!Object>} headers
+ * @returns {void}
+ */
 export function saveLocalHeaders(headers) {
   savePreferences({ headers });
 }
 
+/** @returns {!Array<string>} */
 export function loadExcludedJsonPaths() {
   return loadPreferences().excludedJsonPaths;
 }
 
+/**
+ * @param {!Array<string>} paths
+ * @returns {void}
+ */
 export function saveExcludedJsonPaths(paths) {
   savePreferences({ excludedJsonPaths: paths });
 }
 
+/** @returns {boolean} */
 export function isLocalHeadersEnabled() {
   try {
     const saved = window.localStorage.getItem(LOCAL_HEADERS_ENABLED_KEY);
@@ -137,6 +157,10 @@ export function isLocalHeadersEnabled() {
   }
 }
 
+/**
+ * @param {boolean} enabled
+ * @returns {void}
+ */
 export function setLocalHeadersEnabled(enabled) {
   try {
     window.localStorage.setItem(LOCAL_HEADERS_ENABLED_KEY, enabled ? 'true' : 'false');
@@ -146,6 +170,12 @@ export function setLocalHeadersEnabled(enabled) {
 /**
  * Checks if a path or key matches any rule in the excludedJsonPaths list.
  *
+ * @param {string} path
+ * @param {string} key
+ * @param {!Array<string>=} excludedPaths
+ * @returns {boolean}
+ */
+/**
  * @param {string} path
  * @param {string} key
  * @param {!Array<string>=} excludedPaths
@@ -187,6 +217,18 @@ export function isJsonPathExcluded(path, key, excludedPaths = []) {
  *
  * @param {string} textareaVal
  * @param {boolean} executeMacros
+ */
+/**
+ * @param {string=} textareaVal
+ * @param {boolean=} executeMacros
+ * @returns {{
+ *   headers: !Object<string, string>,
+ *   customHeaders: !Object<string, string>,
+ *   localHeaders: !Array<!Object>,
+ *   appliedLocalHeaders: !Array<!Object>,
+ *   overriddenKeys: !Set<string>,
+ *   isEnabled: boolean
+ * }}
  */
 export function getEffectiveTesterHeaders(textareaVal = '', executeMacros = true) {
   const localHeaders = loadLocalHeaders();
@@ -247,6 +289,7 @@ export function getEffectiveTesterHeaders(textareaVal = '', executeMacros = true
  *
  * @returns {string}
  */
+/** @returns {string} */
 export function exportPreferencesJson() {
   const prefs = loadPreferences();
   return JSON.stringify(prefs, null, 2);
@@ -255,6 +298,10 @@ export function exportPreferencesJson() {
 /**
  * Validates and imports preferences from a pasted JSON string into localStorage.
  *
+ * @param {string} jsonText
+ * @returns {{ success: boolean, message: string }}
+ */
+/**
  * @param {string} jsonText
  * @returns {{ success: boolean, message: string }}
  */
@@ -284,6 +331,10 @@ export function importPreferencesJson(jsonText) {
   }
 }
 
+/**
+ * @param {string=} tab
+ * @returns {void}
+ */
 export function switchSettingsTab(tab = 'target') {
   const activeTab = ['target', 'headers', 'exclusions', 'sync'].includes(tab) ? tab : 'target';
   const tabs = [
@@ -302,7 +353,7 @@ export function switchSettingsTab(tab = 'target') {
 
   const isTarget = activeTab === 'target';
   if (isModalOpen(state.modal, 'settings')) {
-    state.modal = modalSettings(activeTab);
+    dispatch({ type: 'SET_MODAL', modal: modalSettings(activeTab) });
   }
   if (elements.btnResetTargetHost) elements.btnResetTargetHost.classList.toggle('hidden', !isTarget);
   if (elements.btnDemoTargetHost) elements.btnDemoTargetHost.classList.toggle('hidden', !isTarget);
@@ -311,6 +362,10 @@ export function switchSettingsTab(tab = 'target') {
   if (elements.btnSaveLocalHeaders) elements.btnSaveLocalHeaders.classList.toggle('hidden', isTarget);
 }
 
+/**
+ * @param {string=} initialTab
+ * @returns {void}
+ */
 export function openSettingsModal(initialTab = 'target') {
   const modal = elements.modalSettings || document.getElementById('modal-settings');
   if (!modal) return;
@@ -352,7 +407,7 @@ export function openSettingsModal(initialTab = 'target') {
     elements.settingsImportFeedback.textContent = '';
   }
 
-  state.modal = modalSettings(initialTab);
+  dispatch({ type: 'SET_MODAL', modal: modalSettings(initialTab) });
   switchSettingsTab(initialTab);
   modal.classList.remove('hidden');
 
@@ -361,24 +416,34 @@ export function openSettingsModal(initialTab = 'target') {
   }
 }
 
+/** @returns {void} */
 export function closeSettingsModal() {
   const modal = elements.modalSettings || document.getElementById('modal-settings');
   if (modal) {
     modal.classList.add('hidden');
   }
-  if (isModalOpen(state.modal, 'settings')) {
-    state.modal = modalClosed();
-  }
+  dispatch({ type: 'CLOSE_MODAL', ifKind: 'settings' });
 }
 
+/**
+ * @param {string=} initialTab
+ * @returns {void}
+ */
 export function openLocalHeadersModal(initialTab = 'headers') {
   openSettingsModal(initialTab);
 }
 
+/** @returns {void} */
 export function closeLocalHeadersModal() {
   closeSettingsModal();
 }
 
+/**
+ * @param {string=} name
+ * @param {string=} value
+ * @param {boolean=} enabled
+ * @returns {void}
+ */
 export function addLocalHeaderRow(name = '', value = '', enabled = true) {
   if (!elements.localHeadersTbody) return;
   const tr = document.createElement('tr');
@@ -404,6 +469,10 @@ export function addLocalHeaderRow(name = '', value = '', enabled = true) {
   elements.localHeadersTbody.appendChild(tr);
 }
 
+/**
+ * @param {?function(): void=} onSavedCallback
+ * @returns {void}
+ */
 export function saveSettingsFromModal(onSavedCallback = null) {
   const headers = [];
   if (elements.localHeadersTbody) {
@@ -440,6 +509,7 @@ export function saveSettingsFromModal(onSavedCallback = null) {
   showToast('Preferences saved to browser', { type: 'success' });
 }
 
+/** @returns {!Promise<void>} */
 export async function copySettingsConfigToClipboard() {
   const jsonStr = exportPreferencesJson();
   try {
@@ -464,6 +534,10 @@ export async function copySettingsConfigToClipboard() {
   }
 }
 
+/**
+ * @param {?function(): void=} onAppliedCallback
+ * @returns {void}
+ */
 export function applyPastedSettingsFromModal(onAppliedCallback = null) {
   if (!elements.settingsImportJson) return;
   const text = elements.settingsImportJson.value.trim();
@@ -491,6 +565,10 @@ export function applyPastedSettingsFromModal(onAppliedCallback = null) {
   }
 }
 
+/**
+ * @param {?function(): void=} onResetCallback
+ * @returns {void}
+ */
 export function resetDefaultSettingsInModal(onResetCallback = null) {
   if (elements.localHeadersTbody) {
     elements.localHeadersTbody.innerHTML = '';
@@ -506,6 +584,7 @@ export function resetDefaultSettingsInModal(onResetCallback = null) {
   showToast('Preferences reset to defaults', { type: 'info' });
 }
 
+/** @returns {void} */
 export function updateTargetHostDisplay() {
   const wiremockUri = getWireMockUri();
   document.title = `WMC - ${wiremockUri}`;
@@ -554,6 +633,14 @@ export function updateTargetHostDisplay() {
   }
 }
 
+/**
+ * @param {{
+ *   loadData: (function(): !Promise<void>|undefined),
+ *   loadVersionInfo: (function(): void|undefined),
+ *   onHeadersChanged: (function(): void|undefined)
+ * }=} deps
+ * @returns {void}
+ */
 export function initTargetConnectionModal({ loadData, loadVersionInfo, onHeadersChanged } = {}) {
   const notifyHeadersChanged = () => {
     if (typeof onHeadersChanged === 'function') {
@@ -633,7 +720,7 @@ export function initTargetConnectionModal({ loadData, loadVersionInfo, onHeaders
   }
 
   const applyTargetHost = (newTarget, strategy) => {
-    state.capabilitiesResource = notAsked();
+    dispatch({ type: 'CAPABILITIES_RESET' });
     if (newTarget) {
       disableDemoMode();
     }

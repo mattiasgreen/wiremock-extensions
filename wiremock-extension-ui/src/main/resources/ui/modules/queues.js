@@ -6,8 +6,8 @@
  * and safe destination purging.
  * Zero external dependencies.
  */
-import { state } from './state.js';
-import { modalQueuesBrokers, modalClosed, isModalOpen } from './core/app-state.js';
+import { state, dispatch } from './state.js';
+import { modalQueuesBrokers } from './core/app-state.js';
 import { escapeHtml, formatBytes } from './dom.js';
 import { confirmDialog, showToast } from './dialog.js';
 import { evaluateQuery, extractSearchableText } from './filter.js';
@@ -115,6 +115,10 @@ export const PROTOCOL_TEMPLATES = {
 
 /**
  * Filters destinations list by protocol filter and channel search query.
+ *
+ * @param {!Array<!Object>} destinations
+ * @param {{ protocolFilter: (string|undefined), searchQuery: (string|undefined) }=} opts
+ * @returns {!Array<!Object>}
  */
 export function filterDestinations(destinations, { protocolFilter = 'all', searchQuery = '' } = {}) {
   if (!Array.isArray(destinations)) return [];
@@ -136,6 +140,10 @@ export function filterDestinations(destinations, { protocolFilter = 'all', searc
 /**
  * Evaluates real-time multi-token boolean query against a message corpus.
  * Searches across message key, correlation ID, reply-to, transport headers, and body payload text.
+ *
+ * @param {!Array<!Object>} messages
+ * @param {string} query
+ * @returns {!Array<!Object>}
  */
 export function filterMessages(messages, query) {
   if (!Array.isArray(messages)) return [];
@@ -168,6 +176,10 @@ export function filterMessages(messages, query) {
 
 /**
  * Builds table row HTML for a single message in the queue table.
+ *
+ * @param {!Object} msg
+ * @param {boolean=} isExpanded
+ * @returns {string}
  */
 export function buildMessageRowHtml(msg, isExpanded = false) {
   const safeId = escapeHtml(msg.id);
@@ -198,6 +210,9 @@ export function buildMessageRowHtml(msg, isExpanded = false) {
 /**
  * Builds expanded inline drawer HTML for message metadata and action triggers.
  * Renders nested polyglot payloads directly inline matching screenshot specifications.
+ *
+ * @param {!Object} msg
+ * @returns {string}
  */
 export function buildMessageDrawerHtml(msg) {
   const safeId = escapeHtml(msg.id);
@@ -248,6 +263,7 @@ export function buildMessageDrawerHtml(msg) {
 /**
  * Opens the Broker Connections modal.
  */
+/** @returns {!Promise<void>} */
 export async function openBrokersModal() {
   const modal = document.getElementById('modal-queues-brokers');
   if (!modal) return;
@@ -257,25 +273,28 @@ export async function openBrokersModal() {
     feedbackEl.classList.add('hidden');
   }
   const conns = await fetchConnections();
-  state.queuesBrokerConnections = conns;
+  dispatch({ type: 'SET_QUEUES_BROKER_CONNECTIONS', connections: conns });
   renderBrokersModal(conns);
-  state.modal = modalQueuesBrokers();
+  dispatch({ type: 'SET_MODAL', modal: modalQueuesBrokers() });
   modal.classList.remove('hidden');
 }
 
 /**
  * Closes the Broker Connections modal.
  */
+/** @returns {void} */
 export function closeBrokersModal() {
   const modal = document.getElementById('modal-queues-brokers');
   if (modal) modal.classList.add('hidden');
-  if (isModalOpen(state.modal, 'queues-brokers')) {
-    state.modal = modalClosed();
-  }
+  dispatch({ type: 'CLOSE_MODAL', ifKind: 'queues-brokers' });
 }
 
 /**
  * Renders the Broker Connections modal table and live JSON configuration.
+ */
+/**
+ * @param {!Array<!Object>} connections
+ * @returns {void}
  */
 export function renderBrokersModal(connections) {
   const tbody = document.getElementById('queues-brokers-tbody');
@@ -323,6 +342,7 @@ export function renderBrokersModal(connections) {
 /**
  * Renders the destination list in the sidebar.
  */
+/** @returns {void} */
 export function renderDestinations() {
   const container = document.getElementById('queues-destination-list');
   if (!container) return;
@@ -358,6 +378,7 @@ export function renderDestinations() {
 /**
  * Renders the peeked messages table.
  */
+/** @returns {void} */
 export function renderMessages() {
   const tbody = document.getElementById('queues-messages-tbody');
   if (!tbody) return;
@@ -409,20 +430,16 @@ export function renderMessages() {
 /**
  * Refreshes current destinations and messages.
  */
+/** @returns {!Promise<void>} */
 export async function refreshQueues() {
   const destinations = await fetchDestinations();
-  state.queuesDestinations = destinations;
-
-  if (destinations.length > 0 && !state.queuesSelectedDestinationId) {
-    state.queuesSelectedDestinationId = destinations[0].id;
-  }
+  dispatch({ type: 'SET_QUEUES_DESTINATIONS', destinations });
 
   const currentDest = destinations.find(d => d.id === state.queuesSelectedDestinationId);
-  if (currentDest) {
-    state.queuesMessages = await fetchMessages(currentDest.protocol, currentDest.name);
-  } else {
-    state.queuesMessages = [];
-  }
+  const messages = currentDest
+    ? await fetchMessages(currentDest.protocol, currentDest.name)
+    : [];
+  dispatch({ type: 'SET_QUEUES_MESSAGES', messages });
 
   renderDestinations();
   renderMessages();
@@ -431,6 +448,7 @@ export async function refreshQueues() {
 /**
  * Initializes the Queues Explorer event listeners and DOM wires.
  */
+/** @returns {void} */
 export function initQueues() {
   // Destination item selection
   const destContainer = document.getElementById('queues-destination-list');
@@ -440,14 +458,12 @@ export function initQueues() {
       if (!item) return;
       const destId = item.dataset.destId;
       if (destId && destId !== state.queuesSelectedDestinationId) {
-        state.queuesSelectedDestinationId = destId;
-        state.queuesSelectedMessageId = null;
+        dispatch({ type: 'SELECT_QUEUES_DESTINATION', destinationId: destId });
         const currentDest = (state.queuesDestinations || []).find(d => d.id === destId);
-        if (currentDest) {
-          state.queuesMessages = await fetchMessages(currentDest.protocol, currentDest.name);
-        } else {
-          state.queuesMessages = [];
-        }
+        const messages = currentDest
+          ? await fetchMessages(currentDest.protocol, currentDest.name)
+          : [];
+        dispatch({ type: 'SET_QUEUES_MESSAGES', messages });
         renderDestinations();
         renderMessages();
       }
@@ -458,7 +474,7 @@ export function initQueues() {
   const channelSearch = document.getElementById('queues-channel-search');
   if (channelSearch) {
     channelSearch.addEventListener('input', () => {
-      state.queuesChannelSearchQuery = channelSearch.value;
+      dispatch({ type: 'SET_QUEUES_CHANNEL_SEARCH', query: channelSearch.value });
       renderDestinations();
     });
   }
@@ -469,7 +485,7 @@ export function initQueues() {
     pill.addEventListener('click', () => {
       filterPills.forEach(p => p.classList.remove('active'));
       pill.classList.add('active');
-      state.queuesProtocolFilter = pill.dataset.filter || 'all';
+      dispatch({ type: 'SET_QUEUES_PROTOCOL_FILTER', protocol: pill.dataset.filter || 'all' });
       renderDestinations();
     });
   });
@@ -478,7 +494,7 @@ export function initQueues() {
   const messageSearch = document.getElementById('queues-message-search');
   if (messageSearch) {
     messageSearch.addEventListener('input', () => {
-      state.queuesSearchQuery = messageSearch.value;
+      dispatch({ type: 'SET_QUEUES_SEARCH_QUERY', query: messageSearch.value });
       renderMessages();
     });
   }
@@ -493,7 +509,7 @@ export function initQueues() {
   const btnAutoPoll = document.getElementById('btn-queues-auto-poll');
   if (btnAutoPoll) {
     btnAutoPoll.addEventListener('click', () => {
-      state.queuesAutoPoll = !state.queuesAutoPoll;
+      dispatch({ type: 'TOGGLE_QUEUES_AUTO_POLL' });
       btnAutoPoll.classList.toggle('active', state.queuesAutoPoll);
       if (state.queuesAutoPoll) {
         btnAutoPoll.textContent = '⏱️ Auto (ON)';
@@ -607,7 +623,7 @@ export function initQueues() {
         const ok = await registerConnection(parsed);
         if (ok) {
           const conns = await fetchConnections();
-          state.queuesBrokerConnections = conns;
+          dispatch({ type: 'SET_QUEUES_BROKER_CONNECTIONS', connections: conns });
           renderBrokersModal(conns);
           if (feedbackEl) {
             feedbackEl.textContent = '✓ Connection(s) successfully registered!';
@@ -672,7 +688,7 @@ export function initQueues() {
         if (connId) {
           await deleteConnection(connId);
           const conns = await fetchConnections();
-          state.queuesBrokerConnections = conns;
+          dispatch({ type: 'SET_QUEUES_BROKER_CONNECTIONS', connections: conns });
           renderBrokersModal(conns);
           await refreshQueues();
         }
@@ -825,7 +841,7 @@ export function initQueues() {
       // Toggle Row Expansion
       const row = e.target.closest('.queues-message-row');
       if (row) {
-        state.queuesSelectedMessageId = (state.queuesSelectedMessageId === msgId) ? null : msgId;
+        dispatch({ type: 'TOGGLE_QUEUES_SELECTED_MESSAGE', messageId: msgId });
         renderMessages();
       }
     });

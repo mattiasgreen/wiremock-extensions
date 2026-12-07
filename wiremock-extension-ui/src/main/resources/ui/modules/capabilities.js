@@ -2,12 +2,10 @@
  * Remote WireMock capability detection and graceful degradation manager.
  * Probes available extension admin endpoints and adapts UI controls accordingly.
  */
-import { state } from './state.js';
+import { state, dispatch } from './state.js';
 import {
+  CapabilitiesMap,
   DEFAULT_CAPABILITIES,
-  loading,
-  success,
-  failure,
   getCapabilities,
   isCapabilitiesDetected,
   getBackendVersionInfo
@@ -92,15 +90,16 @@ const EXTRA_EXTENSION_METADATA = {
 /**
  * Probes the upstream target WireMock server for installed extension endpoints
  * and backend build/plugin versions.
- * @param {Function} fetchFn - The configured doFetch function.
- * @returns {Promise<Object>} The resolved capability flags.
+ *
+ * @param {function(string, !Object=): !Promise<!Response>} fetchFn
+ * @returns {!Promise<!CapabilitiesMap>}
  */
 export function detectCapabilities(fetchFn) {
   if (elements.targetCapabilitiesStatus && !isCapabilitiesDetected(state)) {
     elements.targetCapabilitiesStatus.textContent = 'Probing...';
     elements.targetCapabilitiesStatus.style.color = 'var(--text-muted)';
   }
-  state.capabilitiesResource = loading();
+  dispatch({ type: 'CAPABILITIES_LOADING' });
 
   const probePromises = CAPABILITY_METADATA.map(meta =>
     fetchFn(meta.endpoint, { method: 'GET' })
@@ -120,19 +119,20 @@ export function detectCapabilities(fetchFn) {
 
   return Promise.all([Promise.all(probePromises), versionPromise])
     .then(([results, versionData]) => {
-      const caps = Object.assign({}, DEFAULT_CAPABILITIES);
+      /** @type {!CapabilitiesMap} */
+      const caps = /** @type {!CapabilitiesMap} */ (Object.assign({}, DEFAULT_CAPABILITIES));
       results.forEach(r => {
         caps[r.key] = r.active;
       });
-      const versionInfo = versionData && typeof versionData === 'object' ? versionData : null;
-      state.capabilitiesResource = success({ capabilities: caps, versionInfo });
+      const versionInfo = versionData && typeof versionData === 'object' ? /** @type {!Object} */ (versionData) : null;
+      dispatch({ type: 'CAPABILITIES_LOADED', capabilities: caps, versionInfo });
       applyCapabilityVisibility();
       renderTargetCapabilities();
       return getCapabilities(state);
     })
     .catch(err => {
       console.warn('Capability probing encountered error, falling back to basic defaults', err);
-      state.capabilitiesResource = failure(err);
+      dispatch({ type: 'CAPABILITIES_FAILED', error: err });
       applyCapabilityVisibility();
       renderTargetCapabilities();
       return getCapabilities(state);
@@ -142,6 +142,11 @@ export function detectCapabilities(fetchFn) {
 /**
  * Applies visual degradation state to a button or control when an extension capability is missing.
  * Sets disabled attribute, visual style, and informative tooltip.
+ *
+ * @param {?Element} element
+ * @param {boolean} isAvailable
+ * @param {string} missingTooltip
+ * @returns {void}
  */
 export function applyControlState(element, isAvailable, missingTooltip) {
   if (!element) return;
@@ -165,6 +170,8 @@ export function applyControlState(element, isAvailable, missingTooltip) {
 
 /**
  * Toggles UI visual degradation state and informative tooltips depending on detected capabilities.
+ *
+ * @returns {void}
  */
 export function applyCapabilityVisibility() {
   const caps = getCapabilities(state);
@@ -232,6 +239,8 @@ export function applyCapabilityVisibility() {
 
 /**
  * Toggles Casual gateway send state and missing-extension banner inside #tab-tester.
+ *
+ * @returns {void}
  */
 export function syncCasualCapabilityBanner() {
   const caps = getCapabilities(state);
@@ -261,6 +270,11 @@ export function syncCasualCapabilityBanner() {
   }
 }
 
+/**
+ * @param {string} key
+ * @param {string|?Object|undefined} info
+ * @returns {string}
+ */
 function formatBuildVersionBadge(key, info) {
   if (!info) return '';
   if (typeof info === 'string') {
@@ -277,6 +291,8 @@ function formatBuildVersionBadge(key, info) {
 
 /**
  * Renders the capability rows inside the Target Host modal, including detected plugin versions.
+ *
+ * @returns {void}
  */
 export function renderTargetCapabilities() {
   if (!elements.targetCapabilitiesList) return;
