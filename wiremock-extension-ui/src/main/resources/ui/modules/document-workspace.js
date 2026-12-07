@@ -4,6 +4,8 @@
  * full-featured Code Editor (SECTION_EDITOR) supporting root edits and
  * span-exact nested section splicing.
  */
+import { state } from './state.js';
+import { modalClosed, modalDocumentWorkspace, isModalOpen } from './core/app-state.js';
 import { escapeHtml } from './dom.js';
 import { confirmDialog, showToast } from './dialog.js';
 import { detectCharset } from './charset-codec.js';
@@ -28,7 +30,7 @@ import {
 } from './polyglot-viewer.js';
 
 let initialized = false;
-let isOpen = false;
+let previousModal = modalClosed();
 let workspaceMode = 'DOCUMENT_VIEWER'; // 'DOCUMENT_VIEWER' | 'SECTION_EDITOR'
 
 let currentTitle = 'Document Workspace';
@@ -248,6 +250,9 @@ function highlightInitialSection(sectionPath) {
 function enterDocumentViewer(initialSectionPath = null) {
   destroyEditor();
   workspaceMode = 'DOCUMENT_VIEWER';
+  if (isModalOpen(state.modal, 'document-workspace')) {
+    state.modal = modalDocumentWorkspace(currentTitle, isEditable, workspaceMode);
+  }
   activeSectionChain = null;
   activeSectionInitialText = '';
 
@@ -309,6 +314,9 @@ function enterSectionEditor(nodeChain = null) {
   if (!isEditable) return;
   destroyViewer();
   workspaceMode = 'SECTION_EDITOR';
+  if (isModalOpen(state.modal, 'document-workspace')) {
+    state.modal = modalDocumentWorkspace(currentTitle, isEditable, workspaceMode);
+  }
   activeSectionChain = Array.isArray(nodeChain) && nodeChain.length > 0 ? nodeChain : null;
 
   let initialText;
@@ -475,7 +483,7 @@ async function handleCommitSave() {
 }
 
 async function requestCloseWorkspace() {
-  if (!isOpen) return true;
+  if (!isModalOpen(state.modal, 'document-workspace')) return true;
 
   if (workspaceMode === 'SECTION_EDITOR') {
     return requestCancelSection();
@@ -654,7 +662,7 @@ export function initDocumentWorkspace() {
   }
 
   document.addEventListener('keydown', (e) => {
-    if (!isOpen || e.key !== 'Escape') return;
+    if (!isModalOpen(state.modal, 'document-workspace') || e.key !== 'Escape') return;
     const confirmModal = el('modal-confirm');
     if (confirmModal && !confirmModal.classList.contains('hidden')) {
       return;
@@ -711,7 +719,14 @@ export function openDocumentWorkspace(opts = {}) {
     titleEl.textContent = currentTitle;
   }
 
-  isOpen = true;
+  if (!isModalOpen(state.modal, 'document-workspace')) {
+    previousModal = state.modal;
+  }
+  state.modal = modalDocumentWorkspace(
+    currentTitle,
+    isEditable,
+    (opts.startInEditor && isEditable) ? 'SECTION_EDITOR' : 'DOCUMENT_VIEWER'
+  );
   modal.classList.remove('hidden');
 
   if (opts.startInEditor && isEditable) {
@@ -732,7 +747,7 @@ export function openDocumentWorkspace(opts = {}) {
  * @returns {boolean} True if closed synchronously
  */
 export function closeDocumentWorkspace(force = false) {
-  if (!isOpen) return true;
+  if (!isModalOpen(state.modal, 'document-workspace')) return true;
   if (!force) {
     requestCloseWorkspace();
     return false;
@@ -740,7 +755,10 @@ export function closeDocumentWorkspace(force = false) {
 
   destroyEditor();
   destroyViewer();
-  isOpen = false;
+  state.modal = (previousModal && previousModal.kind !== 'document-workspace')
+    ? previousModal
+    : modalClosed();
+  previousModal = modalClosed();
   dirty = false;
   saving = false;
   activeSectionChain = null;
@@ -754,11 +772,11 @@ export function closeDocumentWorkspace(force = false) {
 }
 
 export function isWorkspaceOpen() {
-  return isOpen;
+  return isModalOpen(state.modal, 'document-workspace');
 }
 
 export function isWorkspaceDirty() {
-  if (!isOpen) return false;
+  if (!isModalOpen(state.modal, 'document-workspace')) return false;
   if (dirty) return true;
   if (workspaceMode === 'SECTION_EDITOR' && editorController) {
     return editorController.getValue() !== activeSectionInitialText;

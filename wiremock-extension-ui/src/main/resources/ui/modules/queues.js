@@ -7,6 +7,7 @@
  * Zero external dependencies.
  */
 import { state } from './state.js';
+import { modalQueuesBrokers, modalClosed, isModalOpen } from './core/app-state.js';
 import { escapeHtml, formatBytes } from './dom.js';
 import { confirmDialog, showToast } from './dialog.js';
 import { evaluateQuery, extractSearchableText } from './filter.js';
@@ -258,6 +259,7 @@ export async function openBrokersModal() {
   const conns = await fetchConnections();
   state.queuesBrokerConnections = conns;
   renderBrokersModal(conns);
+  state.modal = modalQueuesBrokers();
   modal.classList.remove('hidden');
 }
 
@@ -267,6 +269,9 @@ export async function openBrokersModal() {
 export function closeBrokersModal() {
   const modal = document.getElementById('modal-queues-brokers');
   if (modal) modal.classList.add('hidden');
+  if (isModalOpen(state.modal, 'queues-brokers')) {
+    state.modal = modalClosed();
+  }
 }
 
 /**

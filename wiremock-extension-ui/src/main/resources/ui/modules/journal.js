@@ -3,6 +3,7 @@
  * Contract: Bound to #journal-table, #journal-search, #journal-auto-refresh.
  */
 import { state, uiActions, registerUiActions } from './state.js';
+import { getCapabilities } from './core/app-state.js';
 import { elements, escapeHtml } from './dom.js';
 import { confirmDialog, showToast } from './dialog.js';
 import { highlightJson, detectFormat } from './highlighter.js';
@@ -353,7 +354,7 @@ function buildRowHtml(req) {
                   <span>${isCasual ? `Casual Response: ${escapeHtml(String(displayStatus))} (${escapeHtml(stubName)})` : `Response: Status ${status} (${escapeHtml(stubName)})`}</span>
                   <div style="display: flex; gap: 6px; flex-wrap: wrap;">
                     ${verdict.key !== 'unmatched' ? `
-                      <button class="btn btn-small btn-snapshot-req ${!state.capabilities.lifecycle ? 'cap-disabled' : ''}" data-id="${req.id}" ${!state.capabilities.lifecycle ? 'disabled title="Snapshotting into offline stubs requires wiremock-extension-ui lifecycle endpoint"' : `title="${verdict.key === 'proxied' ? 'Snapshot this live proxied response into a disabled static stub for offline simulation' : 'Save a disabled snapshot copy of this response'}"`}>📸 Snapshot Stub</button>
+                      <button class="btn btn-small btn-snapshot-req ${!getCapabilities(state).lifecycle ? 'cap-disabled' : ''}" data-id="${req.id}" ${!getCapabilities(state).lifecycle ? 'disabled title="Snapshotting into offline stubs requires wiremock-extension-ui lifecycle endpoint"' : `title="${verdict.key === 'proxied' ? 'Snapshot this live proxied response into a disabled static stub for offline simulation' : 'Save a disabled snapshot copy of this response'}"`}>📸 Snapshot Stub</button>
                     ` : ''}
                     ${verdict.key !== 'unmatched' ? `
                       <button class="btn btn-small btn-journal-copy-java" data-id="${req.id}" data-testid="btn-journal-copy-java" title="Copy WireMock Java stubFor() snippet for this request/response pair">☕ Copy Java</button>
@@ -871,7 +872,7 @@ function setupEventDelegation() {
 
       const targetProject = 'Recorded Traffic';
 
-      if (state.capabilities && state.capabilities.lifecycle) {
+      if (getCapabilities(state).lifecycle) {
         try {
           const template = await getSnapshotStubTemplate(targetId, targetProject, loadExcludedJsonPaths());
           openStubEditor(template, false, 'Snapshot Stub from Journal');
@@ -922,7 +923,7 @@ export function renderJournal(resetLimit = true) {
     elements.journalProxiedCount.textContent = proxiedFiltered.length;
   }
   if (elements.btnJournalSnapshotFiltered) {
-    if (!state.capabilities.lifecycle) {
+    if (!getCapabilities(state).lifecycle) {
       elements.btnJournalSnapshotFiltered.disabled = true;
       elements.btnJournalSnapshotFiltered.title = 'Batch snapshotting requires wiremock-extension-ui lifecycle endpoint';
     } else {
@@ -1054,7 +1055,6 @@ export function initJournalTab() {
   if (elements.journalTimeRange) {
     elements.journalTimeRange.addEventListener('change', () => {
       const range = elements.journalTimeRange.value;
-      state.journalTimeRange = range;
       const now = Date.now();
       if (range === 'custom') {
         if (elements.journalCustomTime) elements.journalCustomTime.classList.remove('hidden');
@@ -1127,7 +1127,7 @@ export function initJournalTab() {
 
       try {
         const requestIds = proxiedReqs.map(r => r.id);
-        if (state.capabilities.lifecycle) {
+        if (getCapabilities(state).lifecycle) {
           await snapshotFilteredRecordings(requestIds, targetProject, false, loadExcludedJsonPaths());
         } else {
           for (const req of proxiedReqs) {
@@ -1201,7 +1201,6 @@ export function initJournalTab() {
       if (outcome !== 'confirm') return;
       doFetch('/__admin/requests', { method: 'DELETE' })
         .then(() => {
-          state.journalCurrentPage = 1;
           loadJournal();
           showToast('Request journal cleared', { type: 'success' });
         })
@@ -1211,7 +1210,6 @@ export function initJournalTab() {
 
   if (elements.btnJournalClearStubFilter) {
     elements.btnJournalClearStubFilter.addEventListener('click', () => {
-      state.journalCurrentPage = 1;
       if (elements.journalSearch) {
         elements.journalSearch.value = '';
       }

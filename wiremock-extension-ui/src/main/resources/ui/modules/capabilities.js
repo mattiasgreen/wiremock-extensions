@@ -3,6 +3,15 @@
  * Probes available extension admin endpoints and adapts UI controls accordingly.
  */
 import { state } from './state.js';
+import {
+  DEFAULT_CAPABILITIES,
+  loading,
+  success,
+  failure,
+  getCapabilities,
+  isCapabilitiesDetected,
+  getBackendVersionInfo
+} from './core/app-state.js';
 import { elements, escapeHtml } from './dom.js';
 import { activateTab, setRoute } from './router.js';
 
@@ -87,10 +96,11 @@ const EXTRA_EXTENSION_METADATA = {
  * @returns {Promise<Object>} The resolved capability flags.
  */
 export function detectCapabilities(fetchFn) {
-  if (elements.targetCapabilitiesStatus && !state.capabilitiesDetected) {
+  if (elements.targetCapabilitiesStatus && !isCapabilitiesDetected(state)) {
     elements.targetCapabilitiesStatus.textContent = 'Probing...';
     elements.targetCapabilitiesStatus.style.color = 'var(--text-muted)';
   }
+  state.capabilitiesResource = loading();
 
   const probePromises = CAPABILITY_METADATA.map(meta =>
     fetchFn(meta.endpoint, { method: 'GET' })
@@ -110,22 +120,22 @@ export function detectCapabilities(fetchFn) {
 
   return Promise.all([Promise.all(probePromises), versionPromise])
     .then(([results, versionData]) => {
+      const caps = Object.assign({}, DEFAULT_CAPABILITIES);
       results.forEach(r => {
-        state.capabilities[r.key] = r.active;
+        caps[r.key] = r.active;
       });
-      state.backendVersionInfo = versionData && typeof versionData === 'object' ? versionData : null;
-      state.capabilitiesDetected = true;
+      const versionInfo = versionData && typeof versionData === 'object' ? versionData : null;
+      state.capabilitiesResource = success({ capabilities: caps, versionInfo });
       applyCapabilityVisibility();
       renderTargetCapabilities();
-      return state.capabilities;
+      return getCapabilities(state);
     })
     .catch(err => {
       console.warn('Capability probing encountered error, falling back to basic defaults', err);
-      state.backendVersionInfo = null;
-      state.capabilitiesDetected = true;
+      state.capabilitiesResource = failure(err);
       applyCapabilityVisibility();
       renderTargetCapabilities();
-      return state.capabilities;
+      return getCapabilities(state);
     });
 }
 
@@ -157,7 +167,7 @@ export function applyControlState(element, isAvailable, missingTooltip) {
  * Toggles UI visual degradation state and informative tooltips depending on detected capabilities.
  */
 export function applyCapabilityVisibility() {
-  const caps = state.capabilities;
+  const caps = getCapabilities(state);
 
   // 1. TCP NetEm Tab & Container Banner
   if (elements.navTabNetem) {
@@ -224,7 +234,7 @@ export function applyCapabilityVisibility() {
  * Toggles Casual gateway send state and missing-extension banner inside #tab-tester.
  */
 export function syncCasualCapabilityBanner() {
-  const caps = state.capabilities;
+  const caps = getCapabilities(state);
   const isCasualActive = (state.testerProtocol || 'http') === 'casual';
   if (elements.btnTesterSend) {
     applyControlState(
@@ -271,9 +281,9 @@ function formatBuildVersionBadge(key, info) {
 export function renderTargetCapabilities() {
   if (!elements.targetCapabilitiesList) return;
 
-  const caps = state.capabilities;
-  const isDetected = state.capabilitiesDetected;
-  const versionInfo = state.backendVersionInfo;
+  const caps = getCapabilities(state);
+  const isDetected = isCapabilitiesDetected(state);
+  const versionInfo = getBackendVersionInfo(state);
   const extVersions = (versionInfo && versionInfo.extensions) || {};
 
   if (elements.targetCapabilitiesStatus) {

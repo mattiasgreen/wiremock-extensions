@@ -2,6 +2,8 @@
  * OpenAPI Import Modal Controller (ES Module).
  * Pure Vanilla JS, zero NPM dependencies.
  */
+import { state } from './state.js';
+import { modalImport, modalClosed, isModalOpen } from './core/app-state.js';
 import { elements } from './dom.js';
 import { showToast } from './dialog.js';
 import { doFetch, inspectOpenApi } from './api.js';
@@ -94,12 +96,16 @@ export function setupOpenApiModal() {
 
   function openModal() {
     ensureSpecViewer();
+    state.modal = modalImport('openapi');
     elements.openapiModal.classList.remove('hidden');
     clearFeedback();
   }
 
   function closeModal() {
     elements.openapiModal.classList.add('hidden');
+    if (isModalOpen(state.modal, 'import')) {
+      state.modal = modalClosed();
+    }
     clearFeedback();
   }
 

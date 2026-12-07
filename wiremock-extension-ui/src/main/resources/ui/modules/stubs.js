@@ -414,7 +414,6 @@ export function initStubsTab() {
       const stub = findCatalogStubById(state.selectedStubId);
       if (!stub) return;
       const path = getStubUrl(stub.request);
-      state.journalCurrentPage = 1;
       activateTab('tab-journal', false);
       if (elements.journalSearch) {
         elements.journalSearch.value = path;

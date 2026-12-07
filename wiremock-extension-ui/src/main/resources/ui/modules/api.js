@@ -3,6 +3,7 @@
  * Zero DOM dependencies, zero XHR fallback, and lazy on-demand Demo Mode loading.
  */
 import { state } from './state.js';
+import { getTargetConfig, isTargetingRemote } from './core/app-state.js';
 import { detectCapabilities } from './capabilities.js';
 import {
   stubCatalog,
@@ -76,17 +77,19 @@ export function apiUrl(endpoint) {
     return endpoint;
   }
   const clean = endpoint.startsWith('/') ? endpoint : `/${endpoint}`;
-  if (state.connectionStrategy === 'direct' && state.targetConfig) {
-    return `${state.targetConfig.fullUrl}${clean}`;
+  const targetConfig = getTargetConfig(state);
+  if (state.connectionStrategy === 'direct' && targetConfig) {
+    return `${targetConfig.fullUrl}${clean}`;
   }
   return clean;
 }
 
 export async function doFetch(url, options = {}) {
-  const isTargetingRemote = Boolean(state.targetConfig);
+  const targetConfig = getTargetConfig(state);
+  const targetingRemote = isTargetingRemote(state);
 
   if (!demoBackendInstance) {
-    if (!isTargetingRemote && isExplicitDemoStartup()) {
+    if (!targetingRemote && isExplicitDemoStartup()) {
       if (!startupDemoPromise) {
         startupDemoPromise = enableDemoMode().finally(() => {
           startupDemoPromise = null;
@@ -102,17 +105,17 @@ export async function doFetch(url, options = {}) {
     (url.startsWith('http://') || url.startsWith('https://')) &&
     (typeof window === 'undefined' || !window.location || !url.startsWith(window.location.origin));
 
-  if (isDemoModeActive() && demoBackendInstance && !isTargetingRemote && !isAbsoluteExternal) {
+  if (isDemoModeActive() && demoBackendInstance && !targetingRemote && !isAbsoluteExternal) {
     return demoBackendInstance.handleRequest(url, options);
   }
 
   const targetUrl = apiUrl(url);
   const headers = Object.assign({}, options.headers || {});
-  if (state.connectionStrategy === 'proxy' && state.targetConfig) {
-    headers['X-Forwarded-Host'] = state.targetConfig.host;
-    headers['X-Forwarded-Proto'] = state.targetConfig.proto;
-    if (state.targetConfig.prefix) {
-      headers['X-Forwarded-Prefix'] = state.targetConfig.prefix;
+  if (state.connectionStrategy === 'proxy' && targetConfig) {
+    headers['X-Forwarded-Host'] = targetConfig.host;
+    headers['X-Forwarded-Proto'] = targetConfig.proto;
+    if (targetConfig.prefix) {
+      headers['X-Forwarded-Prefix'] = targetConfig.prefix;
     }
   }
   const fetchOptions = Object.assign({}, options, { headers });

@@ -2,6 +2,7 @@
  * Top-level UI data orchestrator coordinating Admin API fetches and console view refreshes.
  */
 import { state, uiActions, registerUiActions } from './state.js';
+import { loading, success, failure, getCapabilities } from './core/app-state.js';
 import { requestJournal } from './request-journal.js';
 import { elements } from './dom.js';
 import { apiGet, doFetch, detectCapabilities } from './api.js';
@@ -13,11 +14,15 @@ import { loadTesterHistoryFromStorage } from './tester.js';
 import { applyRouteFromUrl } from './router.js';
 
 export function loadMappings() {
+  state.stubsResource = loading();
   return apiGet('/__admin/mappings')
     .then(data => {
-      state.currentStubs = data.mappings || [];
+      const mappings = data.mappings || [];
+      state.currentStubs = mappings;
+      state.stubsResource = success(mappings);
     })
     .catch(err => {
+      state.stubsResource = failure(err);
       if (elements.stubList) {
         elements.stubList.innerHTML = `<div class="empty-state text-error">Failed to load stubs: ${err.message}</div>`;
       }
@@ -43,20 +48,22 @@ export function loadJournal() {
   if (state.journalUntil) params.set('until', state.journalUntil);
 
   const serverEndpoint = `/__admin/ui/api/requests?${params.toString()}`;
+  state.journalResource = loading();
 
   return apiGet(serverEndpoint)
     .then(data => {
       if (seq !== journalFetchSeq) return;
-      state.journalMeta = data.meta || null;
-      state.journalServerFiltered = true;
-      requestJournal.setRequests(data.requests || [], data.meta || null, true, q);
+      const requests = data.requests || [];
+      const meta = data.meta || null;
+      state.journalResource = success({ requests, meta, serverFiltered: true });
+      requestJournal.setRequests(requests, meta, true, q);
       if (elements.statRequests) {
         elements.statRequests.textContent =
-          data.meta && data.meta.total !== undefined ? data.meta.total : requestJournal.getTotalCount();
+          meta && meta.total !== undefined ? meta.total : requestJournal.getTotalCount();
       }
       if (elements.journalCount) {
         elements.journalCount.textContent =
-          data.meta && data.meta.filtered !== undefined ? data.meta.filtered : requestJournal.getTotalCount();
+          meta && meta.filtered !== undefined ? meta.filtered : requestJournal.getTotalCount();
       }
       if (uiActions.renderJournal) uiActions.renderJournal();
     })
@@ -66,20 +73,24 @@ export function loadJournal() {
         : `/__admin/requests?limit=${limit}`;
       return apiGet(fallbackEndpoint).then(data => {
         if (seq !== journalFetchSeq) return;
-        state.journalMeta = null;
-        state.journalServerFiltered = false;
-        requestJournal.setRequests(data.requests || [], null, false);
+        const requests = data.requests || [];
+        state.journalResource = success({ requests, meta: null, serverFiltered: false });
+        requestJournal.setRequests(requests, null, false);
         if (elements.statRequests) elements.statRequests.textContent = requestJournal.getTotalCount();
         if (elements.journalCount) elements.journalCount.textContent = requestJournal.getTotalCount();
         if (uiActions.renderJournal) uiActions.renderJournal();
       });
     })
     .catch(err => {
+      if (seq === journalFetchSeq) {
+        state.journalResource = failure(err);
+      }
       console.warn('Could not load journal', err);
     });
 }
 
 export function loadScenarios() {
+  state.scenariosResource = loading();
   return apiGet('/__admin/scenarios')
     .then(data => {
       const apiScenarios = data.scenarios || [];
@@ -116,11 +127,12 @@ export function loadScenarios() {
         possibleStates: Array.from(sc.possibleStates)
       }));
 
-      state.allScenarios = allScenarios;
+      state.scenariosResource = success(allScenarios);
       if (elements.statScenarios) elements.statScenarios.textContent = allScenarios.length;
       renderScenarios(allScenarios);
     })
     .catch(err => {
+      state.scenariosResource = failure(err);
       console.warn('Could not load scenarios', err);
     });
 }
@@ -140,7 +152,7 @@ export function loadData() {
       if (elements.statStubs) elements.statStubs.textContent = totalStubs;
       if (elements.stubsCountLabel) {
         const parts = [`${activeCount} active`];
-        if (disabledCount > 0 || state.capabilities.lifecycle) {
+        if (disabledCount > 0 || getCapabilities(state).lifecycle) {
           parts.push(`${disabledCount} disabled`);
         }
         elements.stubsCountLabel.textContent = parts.join(' · ');
