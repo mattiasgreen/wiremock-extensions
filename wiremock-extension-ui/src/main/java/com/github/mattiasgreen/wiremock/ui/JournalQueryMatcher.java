@@ -2,6 +2,8 @@ package com.github.mattiasgreen.wiremock.ui;
 
 import com.github.mattiasgreen.wiremock.support.BooleanQueryEvaluator;
 import com.github.mattiasgreen.wiremock.support.IndexedBodyLookup;
+import com.github.mattiasgreen.wiremock.ui.core.JournalQueryToken;
+import com.github.mattiasgreen.wiremock.ui.core.JournalVerdict;
 import com.github.tomakehurst.wiremock.http.HttpHeader;
 import com.github.tomakehurst.wiremock.http.HttpHeaders;
 import com.github.tomakehurst.wiremock.stubbing.ServeEvent;
@@ -11,15 +13,6 @@ import java.util.function.Predicate;
 
 /**
  * Evaluates search queries against WireMock {@link ServeEvent} instances with boolean AND / OR support.
- * <p>
- * Supported query grammar (matching client-side {@code filter.js}):
- * <ul>
- *   <li>Top-level {@code OR} clauses: {@code A OR B} evaluates to {@code A || B}</li>
- *   <li>{@code AND} clauses within an OR branch: {@code A AND B} evaluates to {@code A && B}</li>
- *   <li>Space-separated tokens within an AND clause default to implicit AND: {@code foo bar}</li>
- *   <li>Case-insensitive attribute checks across method, URL, status, stub name, correlation ID,
- *       Casual protocol metadata, verdict keys, headers, and deep request/response payloads.</li>
- * </ul>
  */
 public final class JournalQueryMatcher {
 
@@ -27,11 +20,6 @@ public final class JournalQueryMatcher {
 
     /**
      * Evaluates whether a {@link ServeEvent} satisfies the specified boolean query.
-     *
-     * @param event serve event to inspect
-     * @param query raw filter string with optional AND / OR operators
-     * @param verdict resolution verdict key (e.g. {@code "proxied"}, {@code "stub"}, {@code "unmatched"})
-     * @return {@code true} if matching, or if query is null/blank
      */
     public static boolean matches(ServeEvent event, String query, String verdict) {
         String sourceIp = event != null ? ClientSourceResolver.extractSourceIp(event.getRequest()) : "";
@@ -41,29 +29,28 @@ public final class JournalQueryMatcher {
     /**
      * Evaluates whether a {@link ServeEvent} satisfies the specified boolean query, including
      * resolved caller source IP and hostname.
-     *
-     * @param event serve event to inspect
-     * @param query raw filter string with optional AND / OR operators
-     * @param verdict resolution verdict key
-     * @param sourceIp extracted caller source IP
-     * @param sourceHost resolved caller hostname (may be empty)
-     * @return {@code true} if matching, or if query is null/blank
      */
     public static boolean matches(ServeEvent event, String query, String verdict, String sourceIp, String sourceHost) {
         return matches(event, query, verdict, sourceIp, sourceHost, null);
     }
 
     /**
+     * Evaluates whether a {@link ServeEvent} satisfies the specified boolean query using a typed {@link JournalVerdict}.
+     */
+    public static boolean matches(
+            ServeEvent event,
+            String query,
+            JournalVerdict verdict,
+            String sourceIp,
+            String sourceHost,
+            IndexedBodyLookup indexedBodyLookup) {
+        String verdictKey = verdict != null ? verdict.key() : null;
+        return matches(event, query, verdictKey, sourceIp, sourceHost, indexedBodyLookup);
+    }
+
+    /**
      * Evaluates whether a {@link ServeEvent} satisfies the specified boolean query, using an optional
      * {@link IndexedBodyLookup} to avoid decompressing or scanning message bodies when indexed.
-     *
-     * @param event serve event to inspect
-     * @param query raw filter string with optional AND / OR operators
-     * @param verdict resolution verdict key
-     * @param sourceIp extracted caller source IP
-     * @param sourceHost resolved caller hostname (may be empty)
-     * @param indexedBodyLookup optional indexed token lookup backed by compressed journal stores
-     * @return {@code true} if matching, or if query is null/blank
      */
     public static boolean matches(
             ServeEvent event,
@@ -75,21 +62,18 @@ public final class JournalQueryMatcher {
         if (query == null || query.isBlank()) {
             return true;
         }
-
-        // Lazy deep text representation for multi-token queries
+        String safeIp = toLowerOrEmpty(sourceIp);
+        String safeHost = toLowerOrEmpty(sourceHost);
+        String safeVerdict = toLowerOrEmpty(verdict);
         String[] deepCache = new String[1];
 
         return evaluateExpression(
                 query,
-                token -> matchesToken(event, token, verdict, sourceIp, sourceHost, indexedBodyLookup, deepCache));
+                token -> matchesToken(event, token, safeVerdict, safeIp, safeHost, indexedBodyLookup, deepCache));
     }
 
     /**
      * Core boolean expression evaluator.
-     *
-     * @param query raw boolean query string
-     * @param matcherFn token predicate receiving lowercased query tokens
-     * @return {@code true} when satisfied
      */
     public static boolean evaluateExpression(String query, Predicate<String> matcherFn) {
         return BooleanQueryEvaluator.evaluate(query, matcherFn);
@@ -98,89 +82,94 @@ public final class JournalQueryMatcher {
     private static boolean matchesToken(
             ServeEvent event,
             String token,
-            String verdict,
-            String sourceIp,
-            String sourceHost,
+            String safeVerdict,
+            String safeIp,
+            String safeHost,
             IndexedBodyLookup indexedBodyLookup,
             String[] deepCache) {
         if (event == null || event.getRequest() == null) {
             return false;
         }
+        return switch (JournalQueryToken.parse(token)) {
+            case JournalQueryToken.SourceAny src -> !src.value().isEmpty()
+                    && (safeIp.contains(src.value()) || safeHost.contains(src.value()));
+            case JournalQueryToken.SourceIp ip -> !ip.value().isEmpty() && safeIp.contains(ip.value());
+            case JournalQueryToken.SourceHost host -> !host.value().isEmpty() && safeHost.contains(host.value());
+            case JournalQueryToken.FreeText free -> matchesFreeText(
+                    event, free.value(), safeVerdict, safeIp, safeHost, indexedBodyLookup, deepCache);
+        };
+    }
 
-        String safeIp = sourceIp != null ? sourceIp.toLowerCase(Locale.ROOT) : "";
-        String safeHost = sourceHost != null ? sourceHost.toLowerCase(Locale.ROOT) : "";
-
-        // 0. Key-prefixed source filters: src:, src=, source:, source=, ip:, ip=, host:, host=
-        String prefixedVal = extractPrefixedValue(token, "src:", "src=", "source:", "source=");
-        if (prefixedVal != null) {
-            return !prefixedVal.isEmpty() && (safeIp.contains(prefixedVal) || safeHost.contains(prefixedVal));
+    private static boolean matchesFreeText(
+            ServeEvent event,
+            String token,
+            String safeVerdict,
+            String safeIp,
+            String safeHost,
+            IndexedBodyLookup indexedBodyLookup,
+            String[] deepCache) {
+        if (matchesShallowFields(event, token, safeVerdict, safeIp, safeHost)) {
+            return true;
         }
-        String ipVal = extractPrefixedValue(token, "ip:", "ip=");
-        if (ipVal != null) {
-            return !ipVal.isEmpty() && safeIp.contains(ipVal);
+        if (matchesEventHeaders(event, token)) {
+            return true;
         }
-        String hostVal = extractPrefixedValue(token, "host:", "host=");
-        if (hostVal != null) {
-            return !hostVal.isEmpty() && safeHost.contains(hostVal);
+        return matchesEventBody(event, token, indexedBodyLookup, deepCache);
+    }
+
+    private static boolean matchesShallowFields(
+            ServeEvent event, String token, String safeVerdict, String safeIp, String safeHost) {
+        if (containsNonEmpty(safeIp, token) || containsNonEmpty(safeHost, token)) {
+            return true;
         }
-
-        // 1. Fast shallow check: source IP/host, method, url, status
-        if (!safeIp.isEmpty() && safeIp.contains(token)) return true;
-        if (!safeHost.isEmpty() && safeHost.contains(token)) return true;
-
         String method = event.getRequest().getMethod() != null
                 ? event.getRequest().getMethod().getName().toLowerCase(Locale.ROOT)
                 : "";
-        if (method.contains(token)) return true;
-
-        String url = event.getRequest().getUrl() != null
-                ? event.getRequest().getUrl().toLowerCase(Locale.ROOT)
-                : "";
-        if (url.contains(token)) return true;
-
-        int status = event.getResponse() != null
-                ? event.getResponse().getStatus()
-                : (event.getResponseDefinition() != null
-                        ? event.getResponseDefinition().getStatus()
-                        : (event.getWasMatched() ? 200 : 404));
-        if (String.valueOf(status).contains(token)) return true;
-
-        // 2. Verdict check
-        if (verdict != null && verdict.toLowerCase(Locale.ROOT).contains(token)) {
+        String url = toLowerOrEmpty(event.getRequest().getUrl());
+        if (method.contains(token)
+                || url.contains(token)
+                || String.valueOf(resolveStatus(event)).contains(token)) {
             return true;
         }
-
-        // 3. Stub name
-        if (event.getStubMapping() != null && event.getStubMapping().getName() != null) {
-            if (event.getStubMapping().getName().toLowerCase(Locale.ROOT).contains(token)) {
-                return true;
-            }
-        }
-
-        // 4. Casual protocol URL marker
-        if (url.startsWith("/__casual/services/") && "casual".contains(token)) {
+        if (safeVerdict.contains(token) || (url.startsWith("/__casual/services/") && "casual".contains(token))) {
             return true;
         }
+        return matchesStubName(event, token);
+    }
 
-        // 5. Shallow metadata: request and response headers (uncompressed even in CompressedServeEvent)
+    private static boolean matchesStubName(ServeEvent event, String token) {
+        return event.getStubMapping() != null
+                && event.getStubMapping().getName() != null
+                && event.getStubMapping().getName().toLowerCase(Locale.ROOT).contains(token);
+    }
+
+    private static int resolveStatus(ServeEvent event) {
+        if (event.getResponse() != null) {
+            return event.getResponse().getStatus();
+        }
+        if (event.getResponseDefinition() != null) {
+            return event.getResponseDefinition().getStatus();
+        }
+        return event.getWasMatched() ? 200 : 404;
+    }
+
+    private static boolean matchesEventHeaders(ServeEvent event, String token) {
         if (headersContainToken(event.getRequest().getHeaders(), token)) {
             return true;
         }
         HttpHeaders resHeaders =
                 event.getResponse() != null ? event.getResponse().getHeaders() : null;
-        if (headersContainToken(resHeaders, token)) {
-            return true;
-        }
+        return headersContainToken(resHeaders, token);
+    }
 
-        // 6. Indexed body lookup short-circuit (avoids decompressing stored bodies)
+    private static boolean matchesEventBody(
+            ServeEvent event, String token, IndexedBodyLookup indexedBodyLookup, String[] deepCache) {
         if (indexedBodyLookup != null && event.getId() != null) {
             Optional<Boolean> indexed = indexedBodyLookup.containsEventToken(event.getId(), token);
             if (indexed.isPresent()) {
                 return indexed.get();
             }
         }
-
-        // 7. Deep body scan fallback
         if (deepCache[0] == null) {
             deepCache[0] = buildDeepBodyText(event);
         }
@@ -191,24 +180,37 @@ public final class JournalQueryMatcher {
         if (headers == null) {
             return false;
         }
-        for (HttpHeader h : headers.all()) {
-            String key = h.key() != null ? h.key().toLowerCase(Locale.ROOT) : "";
-            if (key.contains(token)) {
+        for (HttpHeader header : headers.all()) {
+            if (headerMatchesToken(header, token)) {
                 return true;
             }
-            String joinedValues = h.values() != null ? h.values().toString().toLowerCase(Locale.ROOT) : "";
-            if (!key.isEmpty() && (key + ":" + joinedValues).contains(token)) {
-                return true;
+        }
+        return false;
+    }
+
+    private static boolean headerMatchesToken(HttpHeader header, String token) {
+        String key = toLowerOrEmpty(header.key());
+        if (key.contains(token)) {
+            return true;
+        }
+        if (header.values() == null) {
+            return false;
+        }
+        String joinedValues = header.values().toString().toLowerCase(Locale.ROOT);
+        if (!key.isEmpty() && (key + ":" + joinedValues).contains(token)) {
+            return true;
+        }
+        return headerValuesContainToken(key, header.values(), token);
+    }
+
+    private static boolean headerValuesContainToken(String lowerKey, Iterable<String> values, String token) {
+        for (String value : values) {
+            if (value == null) {
+                continue;
             }
-            if (h.values() != null) {
-                for (String value : h.values()) {
-                    if (value != null) {
-                        String lowerVal = value.toLowerCase(Locale.ROOT);
-                        if (lowerVal.contains(token) || (!key.isEmpty() && (key + ":" + lowerVal).contains(token))) {
-                            return true;
-                        }
-                    }
-                }
+            String lowerVal = value.toLowerCase(Locale.ROOT);
+            if (lowerVal.contains(token) || (!lowerKey.isEmpty() && (lowerKey + ":" + lowerVal).contains(token))) {
+                return true;
             }
         }
         return false;
@@ -216,27 +218,22 @@ public final class JournalQueryMatcher {
 
     private static String buildDeepBodyText(ServeEvent event) {
         StringBuilder sb = new StringBuilder();
-        if (event.getRequest() != null) {
-            String reqBody = event.getRequest().getBodyAsString();
-            if (reqBody != null) {
-                sb.append(reqBody.toLowerCase(Locale.ROOT)).append(' ');
-            }
-        }
-        if (event.getResponse() != null) {
-            String resBody = event.getResponse().getBodyAsString();
-            if (resBody != null) {
-                sb.append(resBody.toLowerCase(Locale.ROOT)).append(' ');
-            }
-        }
+        appendBodyLower(sb, event.getRequest() != null ? event.getRequest().getBodyAsString() : null);
+        appendBodyLower(sb, event.getResponse() != null ? event.getResponse().getBodyAsString() : null);
         return sb.toString();
     }
 
-    private static String extractPrefixedValue(String token, String... prefixes) {
-        for (String prefix : prefixes) {
-            if (token.startsWith(prefix)) {
-                return token.substring(prefix.length()).trim();
-            }
+    private static void appendBodyLower(StringBuilder sb, String body) {
+        if (body != null) {
+            sb.append(body.toLowerCase(Locale.ROOT)).append(' ');
         }
-        return null;
+    }
+
+    private static boolean containsNonEmpty(String value, String token) {
+        return !value.isEmpty() && value.contains(token);
+    }
+
+    private static String toLowerOrEmpty(String value) {
+        return value != null ? value.toLowerCase(Locale.ROOT) : "";
     }
 }

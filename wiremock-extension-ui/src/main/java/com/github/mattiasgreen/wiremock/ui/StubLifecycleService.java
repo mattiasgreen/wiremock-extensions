@@ -1,39 +1,43 @@
 package com.github.mattiasgreen.wiremock.ui;
 
+import com.github.mattiasgreen.wiremock.ui.core.ProjectScope;
+import com.github.mattiasgreen.wiremock.ui.core.SnapshotSelection;
+import com.github.mattiasgreen.wiremock.ui.core.StubLifecycleRules;
 import com.github.tomakehurst.wiremock.common.Json;
 import com.github.tomakehurst.wiremock.core.Admin;
 import com.github.tomakehurst.wiremock.matching.RequestPattern;
 import com.github.tomakehurst.wiremock.stubbing.ServeEvent;
 import com.github.tomakehurst.wiremock.stubbing.StubMapping;
-import java.util.*;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
 
 /**
  * Canonical domain service managing native priority-tier stub lifecycle operations
  * and deduplicated ServeEvent snapshot conversions.
- *
- * <p>Uses WireMock's native stub priority ordering directly:
- * <ul>
- *   <li>{@link #PRIORITY_ACTIVE_STUB} (5): active static/mock stubs</li>
- *   <li>{@link #PRIORITY_ACTIVE_PROXY} (10): active live service proxy catch-all rules</li>
- *   <li>{@link #PRIORITY_OFFLINE_GUARD} (50): optional {@code ANY .*} 501 offline guard ({@code metadata.role = "offline-guard"})</li>
- *   <li>{@link #PRIORITY_PARKED} (100+): parked (disabled) stubs that sit below active stubs/proxies</li>
- * </ul>
  */
 public class StubLifecycleService {
 
-    public static final int PRIORITY_ACTIVE_STUB = 5;
-    public static final int PRIORITY_ACTIVE_PROXY = 10;
-    public static final int PRIORITY_OFFLINE_GUARD = 50;
-    public static final int PRIORITY_PARKED = 100;
+    public static final int PRIORITY_ACTIVE_STUB = StubLifecycleRules.PRIORITY_ACTIVE_STUB;
+    public static final int PRIORITY_ACTIVE_PROXY = StubLifecycleRules.PRIORITY_ACTIVE_PROXY;
+    public static final int PRIORITY_OFFLINE_GUARD = StubLifecycleRules.PRIORITY_OFFLINE_GUARD;
+    public static final int PRIORITY_PARKED = StubLifecycleRules.PRIORITY_PARKED;
 
     public record SnapshotCommand(
-            Set<String> requestIds,
-            String targetProject,
-            boolean allProjects,
-            boolean filterByProject,
-            boolean onlyProxied,
-            boolean activate,
-            RecordedStubConverter.SnapshotOptions options) {
+            SnapshotSelection selection, boolean activate, RecordedStubConverter.SnapshotOptions options) {
+
+        public SnapshotCommand {
+            Objects.requireNonNull(selection, "selection must not be null");
+            options = options != null ? options : RecordedStubConverter.SnapshotOptions.defaults();
+        }
+
+        public static SnapshotCommand forScope(
+                ProjectScope scope, boolean activate, RecordedStubConverter.SnapshotOptions options) {
+            return new SnapshotCommand(new SnapshotSelection.ByProject(scope), activate, options);
+        }
 
         public static SnapshotCommand forProject(String targetProject, RecordedStubConverter.SnapshotOptions options) {
             return forProject(targetProject, false, options);
@@ -41,15 +45,7 @@ public class StubLifecycleService {
 
         public static SnapshotCommand forProject(
                 String targetProject, boolean activate, RecordedStubConverter.SnapshotOptions options) {
-            boolean all = isAllProjectsToken(targetProject);
-            return new SnapshotCommand(
-                    null,
-                    targetProject != null ? targetProject : "",
-                    all,
-                    true,
-                    true,
-                    activate,
-                    options != null ? options : RecordedStubConverter.SnapshotOptions.defaults());
+            return forScope(ProjectScope.parse(targetProject), activate, options);
         }
 
         public static SnapshotCommand forRequests(
@@ -58,14 +54,11 @@ public class StubLifecycleService {
                 boolean activate,
                 boolean onlyProxied,
                 RecordedStubConverter.SnapshotOptions options) {
+            Set<String> safeIds = requestIds != null ? requestIds : Set.of();
             return new SnapshotCommand(
-                    requestIds,
-                    targetProject != null && !targetProject.isBlank() ? targetProject : "Recorded Traffic",
-                    false,
-                    false,
-                    onlyProxied,
+                    new SnapshotSelection.ByRequests(safeIds, ProjectScope.parse(targetProject), onlyProxied),
                     activate,
-                    options != null ? options : RecordedStubConverter.SnapshotOptions.defaults());
+                    options);
         }
     }
 
@@ -90,19 +83,16 @@ public class StubLifecycleService {
      * Returns {@code true} if the stub is parked at priority {@value #PRIORITY_PARKED} or higher.
      */
     public static boolean isParked(StubMapping stub) {
-        return stub != null && stub.getPriority() != null && stub.getPriority() >= PRIORITY_PARKED;
+        return stub != null && StubLifecycleRules.isParkedPriority(stub.getPriority());
     }
 
     /**
      * Returns {@code true} if the stub declares {@code metadata.role = "offline-guard"}.
      */
     public static boolean isOfflineGuard(StubMapping stub) {
-        if (stub == null || stub.getMetadata() == null) {
-            return false;
-        }
-        Object roleObj = stub.getMetadata().get("role");
-        return roleObj instanceof String role
-                && "offline-guard".equals(role.trim().toLowerCase(Locale.ROOT));
+        return stub != null
+                && stub.getMetadata() != null
+                && StubLifecycleRules.isOfflineGuardRole(stub.getMetadata().get("role"));
     }
 
     /**
@@ -113,15 +103,19 @@ public class StubLifecycleService {
         if (stub == null) {
             return false;
         }
-        if (stub.getResponse() != null
-                && (stub.getResponse().isProxyResponse()
-                        || (stub.getResponse().getProxyBaseUrl() != null
-                                && !stub.getResponse().getProxyBaseUrl().isBlank()))) {
+        if (hasProxyResponse(stub)) {
             return true;
         }
         return stub.getMetadata() != null
-                && stub.getMetadata().get("mode") instanceof String mode
-                && "proxy".equals(mode.trim().toLowerCase(Locale.ROOT));
+                && StubLifecycleRules.isProxyMode(stub.getMetadata().get("mode"));
+    }
+
+    private static boolean hasProxyResponse(StubMapping stub) {
+        if (stub.getResponse() == null) {
+            return false;
+        }
+        String baseUrl = stub.getResponse().getProxyBaseUrl();
+        return stub.getResponse().isProxyResponse() || (baseUrl != null && !baseUrl.isBlank());
     }
 
     /**
@@ -134,8 +128,7 @@ public class StubLifecycleService {
         if (stub.getMetadata() != null && stub.getMetadata().get("project") instanceof String p && !p.isBlank()) {
             return p.trim();
         }
-        String url = extractStubUrl(stub.getRequest());
-        return deriveProjectFromUrl(url);
+        return StubLifecycleRules.deriveProjectFromUrl(extractStubUrl(stub.getRequest()));
     }
 
     public List<StubMapping> snapshotRecordings(SnapshotCommand cmd) {
@@ -146,94 +139,97 @@ public class StubLifecycleService {
         Objects.requireNonNull(targetAdmin, "admin must not be null");
         Objects.requireNonNull(cmd, "SnapshotCommand must not be null");
 
-        List<StubMapping> existingMappings = targetAdmin.listAllStubMappings().getMappings();
+        Set<String> seenSignatures = collectExistingStaticSignatures(targetAdmin);
+        List<StubMapping> created = new ArrayList<>();
+        int targetPriority = StubLifecycleRules.priorityForActivation(cmd.activate());
+
+        for (ServeEvent event : targetAdmin.getServeEvents().getServeEvents()) {
+            Optional<StubMapping> converted = convertMatchingEvent(event, cmd, targetPriority);
+            if (converted.isPresent() && seenSignatures.add(buildRequestSignature(converted.get()))) {
+                targetAdmin.addStubMapping(converted.get());
+                created.add(converted.get());
+            }
+        }
+        return created;
+    }
+
+    private static Set<String> collectExistingStaticSignatures(Admin targetAdmin) {
         Set<String> seenSignatures = new HashSet<>();
-        for (StubMapping existing : existingMappings) {
+        for (StubMapping existing : targetAdmin.listAllStubMappings().getMappings()) {
             if (!isProxyStub(existing)) {
                 seenSignatures.add(buildRequestSignature(existing));
             }
         }
+        return seenSignatures;
+    }
 
-        RecordedStubConverter.SnapshotOptions opts =
-                cmd.options() != null ? cmd.options() : RecordedStubConverter.SnapshotOptions.defaults();
-        List<ServeEvent> serveEvents = targetAdmin.getServeEvents().getServeEvents();
-        List<StubMapping> created = new ArrayList<>();
-
-        for (ServeEvent event : serveEvents) {
-            if (event == null || !event.getWasMatched()) {
-                continue;
-            }
-            if (cmd.requestIds() != null
-                    && !cmd.requestIds().contains(event.getId().toString())) {
-                continue;
-            }
-            if (cmd.onlyProxied() && !isProxiedEvent(event)) {
-                continue;
-            }
-
-            String eventProject = deriveEventProject(event);
-            if (cmd.filterByProject()
-                    && !cmd.allProjects()
-                    && !cmd.targetProject().equals(eventProject)) {
-                continue;
-            }
-
-            String resolvedProject = (cmd.allProjects()
-                            || cmd.targetProject() == null
-                            || cmd.targetProject().isBlank())
-                    ? eventProject
-                    : cmd.targetProject();
-
-            StubMapping converted = RecordedStubConverter.convert(event, resolvedProject, opts);
-            if (converted == null) {
-                continue;
-            }
-
-            converted.setPriority(cmd.activate() ? PRIORITY_ACTIVE_STUB : PRIORITY_PARKED);
-
-            String sig = buildRequestSignature(converted);
-            if (seenSignatures.add(sig)) {
-                targetAdmin.addStubMapping(converted);
-                created.add(converted);
-            }
+    private static Optional<StubMapping> convertMatchingEvent(
+            ServeEvent event, SnapshotCommand cmd, int targetPriority) {
+        if (event == null || !event.getWasMatched()) {
+            return Optional.empty();
         }
-
-        return created;
+        String eventId = event.getId().toString();
+        String eventProject = deriveEventProject(event);
+        if (!cmd.selection().matchesEvent(eventId, isProxiedEvent(event), eventProject)) {
+            return Optional.empty();
+        }
+        String resolvedProject = cmd.selection().resolveProjectForEvent(eventProject);
+        StubMapping converted = RecordedStubConverter.convert(event, resolvedProject, cmd.options());
+        if (converted == null) {
+            return Optional.empty();
+        }
+        converted.setPriority(targetPriority);
+        return Optional.of(converted);
     }
 
     public Optional<StubMapping> generateSnapshotTemplate(
             String requestId, String targetProject, RecordedStubConverter.SnapshotOptions options) {
-        return generateSnapshotTemplate(requireAdmin(), requestId, targetProject, options);
+        return generateSnapshotTemplate(requireAdmin(), requestId, ProjectScope.parse(targetProject), options);
+    }
+
+    public Optional<StubMapping> generateSnapshotTemplate(
+            String requestId, ProjectScope projectScope, RecordedStubConverter.SnapshotOptions options) {
+        return generateSnapshotTemplate(requireAdmin(), requestId, projectScope, options);
     }
 
     public Optional<StubMapping> generateSnapshotTemplate(
             Admin targetAdmin, String requestId, String targetProject, RecordedStubConverter.SnapshotOptions options) {
+        return generateSnapshotTemplate(targetAdmin, requestId, ProjectScope.parse(targetProject), options);
+    }
+
+    public Optional<StubMapping> generateSnapshotTemplate(
+            Admin targetAdmin,
+            String requestId,
+            ProjectScope projectScope,
+            RecordedStubConverter.SnapshotOptions options) {
         Objects.requireNonNull(targetAdmin, "admin must not be null");
         if (requestId == null || requestId.isBlank()) {
             return Optional.empty();
         }
-
-        ServeEvent foundEvent = null;
-        for (ServeEvent event : targetAdmin.getServeEvents().getServeEvents()) {
-            if (requestId.equals(event.getId().toString())) {
-                foundEvent = event;
-                break;
-            }
-        }
-
-        if (foundEvent == null) {
+        Optional<ServeEvent> foundEvent = findServeEventById(targetAdmin, requestId);
+        if (foundEvent.isEmpty()) {
             return Optional.empty();
         }
 
-        String project = !isAllProjectsToken(targetProject) ? targetProject : "Recorded Traffic";
+        ProjectScope effectiveScope = projectScope != null ? projectScope : new ProjectScope.All();
+        String project = effectiveScope.resolveOrDefault(ProjectScope.DEFAULT_RECORDED_PROJECT);
         RecordedStubConverter.SnapshotOptions opts =
                 options != null ? options : RecordedStubConverter.SnapshotOptions.defaults();
 
-        StubMapping stub = RecordedStubConverter.convert(foundEvent, project, opts);
+        StubMapping stub = RecordedStubConverter.convert(foundEvent.get(), project, opts);
         if (stub != null) {
             stub.setPriority(PRIORITY_PARKED);
         }
         return Optional.ofNullable(stub);
+    }
+
+    private static Optional<ServeEvent> findServeEventById(Admin targetAdmin, String requestId) {
+        for (ServeEvent event : targetAdmin.getServeEvents().getServeEvents()) {
+            if (requestId.equals(event.getId().toString())) {
+                return Optional.of(event);
+            }
+        }
+        return Optional.empty();
     }
 
     private Admin requireAdmin() {
@@ -244,26 +240,22 @@ public class StubLifecycleService {
         return this.admin;
     }
 
-    private static boolean isAllProjectsToken(String targetProject) {
-        return targetProject == null
-                || targetProject.isBlank()
-                || "*".equals(targetProject)
-                || "_all".equalsIgnoreCase(targetProject);
-    }
-
     private static boolean isProxiedEvent(ServeEvent event) {
         if (event == null) {
             return false;
         }
-        if (event.getResponseDefinition() != null
-                && (event.getResponseDefinition().isProxyResponse()
-                        || (event.getResponseDefinition().getProxyBaseUrl() != null
-                                && !event.getResponseDefinition()
-                                        .getProxyBaseUrl()
-                                        .isBlank()))) {
+        if (hasProxyResponseDefinition(event)) {
             return true;
         }
         return event.getStubMapping() != null && isProxyStub(event.getStubMapping());
+    }
+
+    private static boolean hasProxyResponseDefinition(ServeEvent event) {
+        if (event.getResponseDefinition() == null) {
+            return false;
+        }
+        String baseUrl = event.getResponseDefinition().getProxyBaseUrl();
+        return event.getResponseDefinition().isProxyResponse() || (baseUrl != null && !baseUrl.isBlank());
     }
 
     private static String deriveEventProject(ServeEvent event) {
@@ -271,37 +263,9 @@ public class StubLifecycleService {
             return getStubProject(event.getStubMapping());
         }
         if (event.getRequest() != null) {
-            return deriveProjectFromUrl(event.getRequest().getUrl());
+            return StubLifecycleRules.deriveProjectFromUrl(event.getRequest().getUrl());
         }
         return "Ungrouped";
-    }
-
-    private static String deriveProjectFromUrl(String url) {
-        if (url == null || url.isBlank() || "/".equals(url)) {
-            return "api-Root";
-        }
-        String clean = url.replaceFirst("^https?://[^/]+", "");
-        int qIdx = clean.indexOf('?');
-        if (qIdx >= 0) {
-            clean = clean.substring(0, qIdx);
-        }
-        String[] rawParts = clean.split("/");
-        List<String> parts = new ArrayList<>();
-        for (String p : rawParts) {
-            if (!p.isBlank()) {
-                parts.add(p);
-            }
-        }
-        if (parts.isEmpty()) {
-            return "api-Root";
-        }
-        if ("api".equalsIgnoreCase(parts.get(0)) && parts.size() > 1) {
-            if (parts.get(1).matches("(?i)^v\\d+$") && parts.size() > 2) {
-                return "api-" + parts.get(2).toLowerCase(Locale.ROOT);
-            }
-            return "api-" + parts.get(1).toLowerCase(Locale.ROOT);
-        }
-        return "api-" + parts.get(0).toLowerCase(Locale.ROOT);
     }
 
     private static String extractStubUrl(RequestPattern req) {

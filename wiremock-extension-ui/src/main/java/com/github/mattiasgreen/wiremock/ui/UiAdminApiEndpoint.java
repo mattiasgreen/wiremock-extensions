@@ -1,6 +1,8 @@
 package com.github.mattiasgreen.wiremock.ui;
 
 import com.fasterxml.jackson.annotation.JsonUnwrapped;
+import com.github.mattiasgreen.wiremock.ui.core.JournalFilterCriteria;
+import com.github.mattiasgreen.wiremock.ui.core.JournalVerdict;
 import com.github.tomakehurst.wiremock.WireMockServer;
 import com.github.tomakehurst.wiremock.admin.Router;
 import com.github.tomakehurst.wiremock.admin.model.SingleServedStubResult;
@@ -12,6 +14,7 @@ import com.github.tomakehurst.wiremock.http.HttpHeader;
 import com.github.tomakehurst.wiremock.http.HttpHeaders;
 import com.github.tomakehurst.wiremock.http.LoggedResponse;
 import com.github.tomakehurst.wiremock.http.QueryParameter;
+import com.github.tomakehurst.wiremock.http.Request;
 import com.github.tomakehurst.wiremock.http.RequestMethod;
 import com.github.tomakehurst.wiremock.http.ResponseDefinition;
 import com.github.tomakehurst.wiremock.stubbing.ServeEvent;
@@ -20,13 +23,12 @@ import com.github.tomakehurst.wiremock.verification.LoggedRequest;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
-import java.time.Instant;
-import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -34,6 +36,24 @@ import java.util.regex.Pattern;
 public class UiAdminApiEndpoint implements AdminApiExtension {
 
     public static final String EXTENSION_NAME = "ui-admin-endpoint";
+
+    private static final String JSON_UTF8 = "application/json; charset=utf-8";
+    private static final String NO_CACHE = "no-cache, no-store, must-revalidate";
+
+    private static final List<String> EXTENSION_MODULES = List.of(
+            "wiremock-extension-ui",
+            "wiremock-extension-common",
+            "wiremock-extension-tcp-netem",
+            "wiremock-extension-otel",
+            "wiremock-extension-openapi",
+            "wiremock-extension-json-logging",
+            "wiremock-extension-casual",
+            "wiremock-extension-async",
+            "wiremock-extension-journal",
+            "wiremock-extension-bundle");
+
+    private static final Pattern COMMIT_PATTERN = Pattern.compile("\"commit\"\\s*:\\s*\"([^\"]+)\"");
+    private static final Pattern TIMESTAMP_PATTERN = Pattern.compile("\"buildTimestamp\"\\s*:\\s*\"([^\"]+)\"");
 
     private final JournalFilterService journalFilterService;
 
@@ -59,7 +79,6 @@ public class UiAdminApiEndpoint implements AdminApiExtension {
                 RequestMethod.GET,
                 "/ui/index.html",
                 (admin, serveEvent, pathParams) -> serveResource("/ui/index.html"));
-
         router.add(RequestMethod.GET, "/ui/version", (admin, serveEvent, pathParams) -> serveVersionInfo());
         router.add(
                 RequestMethod.GET,
@@ -84,115 +103,90 @@ public class UiAdminApiEndpoint implements AdminApiExtension {
     }
 
     private ResponseDefinition serveJournalRequests(Admin admin, ServeEvent serveEvent) {
-        QueryParameter qParam = serveEvent.getRequest().queryParameter("q");
-        String q = (qParam != null && qParam.isPresent()) ? qParam.firstValue() : "";
-
-        QueryParameter verdictParam = serveEvent.getRequest().queryParameter("verdict");
-        String verdict = (verdictParam != null && verdictParam.isPresent()) ? verdictParam.firstValue() : "all";
-
-        QueryParameter unmatchedParam = serveEvent.getRequest().queryParameter("unmatched");
-        boolean unmatchedOnly = unmatchedParam != null
-                && unmatchedParam.isPresent()
-                && Boolean.parseBoolean(unmatchedParam.firstValue());
-
-        QueryParameter statusParam = serveEvent.getRequest().queryParameter("status");
-        Integer status = null;
-        if (statusParam != null
-                && statusParam.isPresent()
-                && !statusParam.firstValue().isBlank()) {
-            try {
-                status = Integer.parseInt(statusParam.firstValue());
-            } catch (NumberFormatException ignored) {
-            }
-        }
-
-        QueryParameter limitParam = serveEvent.getRequest().queryParameter("limit");
-        int limit = 100;
-        if (limitParam != null && limitParam.isPresent()) {
-            try {
-                limit = Math.max(1, Math.min(1000, Integer.parseInt(limitParam.firstValue())));
-            } catch (NumberFormatException ignored) {
-            }
-        }
-
-        QueryParameter sinceParam = serveEvent.getRequest().queryParameter("since");
-        Instant since = parseInstant(sinceParam);
-
-        QueryParameter untilParam = serveEvent.getRequest().queryParameter("until");
-        Instant until = parseInstant(untilParam);
-
-        QueryParameter summaryParam = serveEvent.getRequest().queryParameter("summary");
-        boolean summaryOnly =
-                summaryParam != null && summaryParam.isPresent() && Boolean.parseBoolean(summaryParam.firstValue());
+        Request request = serveEvent.getRequest();
+        JournalFilterCriteria criteria = parseFilterCriteria(request);
+        boolean summaryOnly = Boolean.parseBoolean(firstQueryParam(request, "summary"));
 
         List<ServeEvent> allEvents = admin.getServeEvents().getServeEvents();
         JournalFilterService.EnrichedJournalFilterResult result =
-                journalFilterService.filterEnriched(allEvents, q, verdict, unmatchedOnly, status, since, until, limit);
+                journalFilterService.filterEnriched(allEvents, criteria);
 
-        List<Object> enrichedRequests = new ArrayList<>(result.requests().size());
-        for (ServeEvent ev : result.requests()) {
-            String srcIp = ClientSourceResolver.extractSourceIp(ev.getRequest());
-            String srcHost = srcIp.isEmpty() ? "" : result.resolvedHosts().getOrDefault(srcIp, "");
-            if (summaryOnly) {
-                enrichedRequests.add(toSummaryMap(ev, srcIp, srcHost));
-            } else {
-                enrichedRequests.add(new EnrichedServeEventView(ev, srcIp, srcHost));
-            }
-        }
-
+        List<Object> enrichedRequests = projectJournalViews(result, summaryOnly);
         Map<String, Object> respMap = Map.of(
                 "requests",
                 enrichedRequests,
                 "meta",
-                Map.of("total", result.total(), "filtered", result.filtered(), "limit", limit, "summary", summaryOnly),
+                Map.of(
+                        "total",
+                        result.total(),
+                        "filtered",
+                        result.filtered(),
+                        "limit",
+                        criteria.limit(),
+                        "summary",
+                        summaryOnly),
                 "requestJournalDisabled",
                 false);
+        return noCacheJsonOk(respMap);
+    }
 
-        return ResponseDefinitionBuilder.responseDefinition()
-                .withStatus(200)
-                .withHeader("Content-Type", "application/json; charset=utf-8")
-                .withHeader("Cache-Control", "no-cache, no-store, must-revalidate")
-                .withBody(Json.write(respMap))
-                .build();
+    private static JournalFilterCriteria parseFilterCriteria(Request request) {
+        String query = firstQueryParam(request, "q");
+        boolean unmatchedOnly = Boolean.parseBoolean(firstQueryParam(request, "unmatched"));
+        JournalVerdict verdict = JournalVerdict.resolveFilter(firstQueryParam(request, "verdict"), unmatchedOnly)
+                .orElse(null);
+        Integer status = JournalFilterCriteria.parseOptionalInt(firstQueryParam(request, "status"))
+                .orElse(null);
+        var since = JournalFilterCriteria.parseInstant(firstQueryParam(request, "since"))
+                .orElse(null);
+        var until = JournalFilterCriteria.parseInstant(firstQueryParam(request, "until"))
+                .orElse(null);
+        int limit = JournalFilterCriteria.parseLimit(firstQueryParam(request, "limit"));
+        return JournalFilterCriteria.of(query, verdict, status, since, until, limit);
+    }
+
+    private static String firstQueryParam(Request request, String name) {
+        QueryParameter param = request.queryParameter(name);
+        return (param != null && param.isPresent()) ? param.firstValue() : "";
+    }
+
+    private static List<Object> projectJournalViews(
+            JournalFilterService.EnrichedJournalFilterResult result, boolean summaryOnly) {
+        List<Object> views = new ArrayList<>(result.requests().size());
+        for (ServeEvent ev : result.requests()) {
+            String srcIp = ClientSourceResolver.extractSourceIp(ev.getRequest());
+            String srcHost = srcIp.isEmpty() ? "" : result.resolvedHosts().getOrDefault(srcIp, "");
+            views.add(summaryOnly ? toSummaryMap(ev, srcIp, srcHost) : new EnrichedServeEventView(ev, srcIp, srcHost));
+        }
+        return views;
     }
 
     private ResponseDefinition serveJournalRequestDetail(Admin admin, String rawId) {
         if (rawId == null || rawId.isBlank()) {
-            return ResponseDefinitionBuilder.responseDefinition()
-                    .withStatus(400)
-                    .withHeader("Content-Type", "application/json; charset=utf-8")
-                    .withBody("{\"error\":\"Missing request id\"}")
-                    .build();
+            return jsonError(400, "{\"error\":\"Missing request id\"}");
         }
-        UUID uuid;
-        try {
-            uuid = UUID.fromString(rawId.trim());
-        } catch (IllegalArgumentException e) {
-            return ResponseDefinitionBuilder.responseDefinition()
-                    .withStatus(400)
-                    .withHeader("Content-Type", "application/json; charset=utf-8")
-                    .withBody("{\"error\":\"Invalid request UUID\"}")
-                    .build();
+        Optional<UUID> uuid = parseUuid(rawId);
+        if (uuid.isEmpty()) {
+            return jsonError(400, "{\"error\":\"Invalid request UUID\"}");
         }
 
-        SingleServedStubResult result = admin.getServedStub(uuid);
+        SingleServedStubResult result = admin.getServedStub(uuid.get());
         if (result == null || !result.isPresent() || result.getItem() == null) {
-            return ResponseDefinitionBuilder.responseDefinition()
-                    .withStatus(404)
-                    .withHeader("Content-Type", "application/json; charset=utf-8")
-                    .withBody("{\"error\":\"Request not found\"}")
-                    .build();
+            return jsonError(404, "{\"error\":\"Request not found\"}");
         }
 
         ServeEvent ev = result.getItem();
         String srcIp = ClientSourceResolver.extractSourceIp(ev.getRequest());
         String srcHost = journalFilterService.resolveSourceHost(srcIp);
-        return ResponseDefinitionBuilder.responseDefinition()
-                .withStatus(200)
-                .withHeader("Content-Type", "application/json; charset=utf-8")
-                .withHeader("Cache-Control", "no-cache, no-store, must-revalidate")
-                .withBody(Json.write(new EnrichedServeEventView(ev, srcIp, srcHost)))
-                .build();
+        return noCacheJsonOk(new EnrichedServeEventView(ev, srcIp, srcHost));
+    }
+
+    private static Optional<UUID> parseUuid(String rawId) {
+        try {
+            return Optional.of(UUID.fromString(rawId.trim()));
+        } catch (IllegalArgumentException e) {
+            return Optional.empty();
+        }
     }
 
     static Map<String, Object> toSummaryMap(ServeEvent ev, String srcIp, String srcHost) {
@@ -205,78 +199,103 @@ public class UiAdminApiEndpoint implements AdminApiExtension {
         if (ev.getTiming() != null) {
             map.put("timing", ev.getTiming());
         }
-
-        LoggedRequest req = ev.getRequest();
-        if (req != null) {
-            Map<String, Object> reqMap = new LinkedHashMap<>();
-            reqMap.put("url", req.getUrl());
-            reqMap.put("absoluteUrl", req.getAbsoluteUrl());
-            reqMap.put("method", req.getMethod() != null ? req.getMethod().getName() : null);
-            reqMap.put("clientIp", req.getClientIp());
-            reqMap.put("headers", toHeaderMap(req.getHeaders()));
-            if (req.getLoggedDate() != null) {
-                reqMap.put("loggedDate", req.getLoggedDate().getTime());
-            }
-            reqMap.put("loggedDateString", req.getLoggedDateString());
-            map.put("request", reqMap);
-        }
-
-        LoggedResponse res = ev.getResponse();
-        if (res != null) {
-            Map<String, Object> resMap = new LinkedHashMap<>();
-            resMap.put("status", res.getStatus());
-            resMap.put("headers", toHeaderMap(res.getHeaders()));
-            map.put("response", resMap);
-        }
-
-        ResponseDefinition rd = ev.getResponseDefinition();
-        if (rd != null) {
-            Map<String, Object> rdMap = new LinkedHashMap<>();
-            rdMap.put("status", rd.getStatus());
-            rdMap.put("headers", toHeaderMap(rd.getHeaders()));
-            if (rd.getProxyBaseUrl() != null) {
-                rdMap.put("proxyBaseUrl", rd.getProxyBaseUrl());
-            }
-            if (rd.getTransformers() != null && !rd.getTransformers().isEmpty()) {
-                rdMap.put("transformers", rd.getTransformers());
-            }
-            map.put("responseDefinition", rdMap);
-        }
-
-        StubMapping stub = ev.getStubMapping();
-        if (stub != null) {
-            Map<String, Object> stubMap = new LinkedHashMap<>();
-            stubMap.put("id", stub.getId() != null ? stub.getId().toString() : null);
-            stubMap.put("name", stub.getName());
-            if (stub.getPriority() != null) {
-                stubMap.put("priority", stub.getPriority());
-            }
-            if (stub.getMetadata() != null) {
-                stubMap.put("metadata", stub.getMetadata());
-            }
-            ResponseDefinition stubResp = stub.getResponse();
-            if (stubResp != null) {
-                Map<String, Object> stubRespMap = new LinkedHashMap<>();
-                if (stubResp.getProxyBaseUrl() != null) {
-                    stubRespMap.put("proxyBaseUrl", stubResp.getProxyBaseUrl());
-                }
-                List<String> transformers = stubResp.getTransformers();
-                if (transformers != null && !transformers.isEmpty()) {
-                    stubRespMap.put("transformers", transformers);
-                }
-                boolean isTemplated = (transformers != null && transformers.contains("response-template"))
-                        || (stubResp.getBody() != null && stubResp.getBody().contains("{{"));
-                if (isTemplated) {
-                    stubRespMap.put("isTemplated", true);
-                }
-                if (!stubRespMap.isEmpty()) {
-                    stubMap.put("response", stubRespMap);
-                }
-            }
-            map.put("stubMapping", stubMap);
-        }
-
+        putIfPresent(map, "request", buildRequestSummary(ev.getRequest()));
+        putIfPresent(map, "response", buildResponseSummary(ev.getResponse()));
+        putIfPresent(map, "responseDefinition", buildResponseDefinitionSummary(ev.getResponseDefinition()));
+        putIfPresent(map, "stubMapping", buildStubMappingSummary(ev.getStubMapping()));
         return map;
+    }
+
+    private static void putIfPresent(Map<String, Object> target, String key, Map<String, Object> value) {
+        if (value != null) {
+            target.put(key, value);
+        }
+    }
+
+    private static Map<String, Object> buildRequestSummary(LoggedRequest req) {
+        if (req == null) {
+            return null;
+        }
+        Map<String, Object> reqMap = new LinkedHashMap<>();
+        reqMap.put("url", req.getUrl());
+        reqMap.put("absoluteUrl", req.getAbsoluteUrl());
+        reqMap.put("method", req.getMethod() != null ? req.getMethod().getName() : null);
+        reqMap.put("clientIp", req.getClientIp());
+        reqMap.put("headers", toHeaderMap(req.getHeaders()));
+        if (req.getLoggedDate() != null) {
+            reqMap.put("loggedDate", req.getLoggedDate().getTime());
+        }
+        reqMap.put("loggedDateString", req.getLoggedDateString());
+        return reqMap;
+    }
+
+    private static Map<String, Object> buildResponseSummary(LoggedResponse res) {
+        if (res == null) {
+            return null;
+        }
+        Map<String, Object> resMap = new LinkedHashMap<>();
+        resMap.put("status", res.getStatus());
+        resMap.put("headers", toHeaderMap(res.getHeaders()));
+        return resMap;
+    }
+
+    private static Map<String, Object> buildResponseDefinitionSummary(ResponseDefinition rd) {
+        if (rd == null) {
+            return null;
+        }
+        Map<String, Object> rdMap = new LinkedHashMap<>();
+        rdMap.put("status", rd.getStatus());
+        rdMap.put("headers", toHeaderMap(rd.getHeaders()));
+        if (rd.getProxyBaseUrl() != null) {
+            rdMap.put("proxyBaseUrl", rd.getProxyBaseUrl());
+        }
+        if (rd.getTransformers() != null && !rd.getTransformers().isEmpty()) {
+            rdMap.put("transformers", rd.getTransformers());
+        }
+        return rdMap;
+    }
+
+    private static Map<String, Object> buildStubMappingSummary(StubMapping stub) {
+        if (stub == null) {
+            return null;
+        }
+        Map<String, Object> stubMap = new LinkedHashMap<>();
+        stubMap.put("id", stub.getId() != null ? stub.getId().toString() : null);
+        stubMap.put("name", stub.getName());
+        if (stub.getPriority() != null) {
+            stubMap.put("priority", stub.getPriority());
+        }
+        if (stub.getMetadata() != null) {
+            stubMap.put("metadata", stub.getMetadata());
+        }
+        Map<String, Object> stubRespMap = buildStubResponseSummary(stub.getResponse());
+        if (!stubRespMap.isEmpty()) {
+            stubMap.put("response", stubRespMap);
+        }
+        return stubMap;
+    }
+
+    private static Map<String, Object> buildStubResponseSummary(ResponseDefinition stubResp) {
+        if (stubResp == null) {
+            return Map.of();
+        }
+        Map<String, Object> stubRespMap = new LinkedHashMap<>();
+        if (stubResp.getProxyBaseUrl() != null) {
+            stubRespMap.put("proxyBaseUrl", stubResp.getProxyBaseUrl());
+        }
+        List<String> transformers = stubResp.getTransformers();
+        if (transformers != null && !transformers.isEmpty()) {
+            stubRespMap.put("transformers", transformers);
+        }
+        if (isTemplatedResponse(stubResp, transformers)) {
+            stubRespMap.put("isTemplated", true);
+        }
+        return stubRespMap;
+    }
+
+    private static boolean isTemplatedResponse(ResponseDefinition stubResp, List<String> transformers) {
+        return (transformers != null && transformers.contains("response-template"))
+                || (stubResp.getBody() != null && stubResp.getBody().contains("{{"));
     }
 
     private static Map<String, Object> toHeaderMap(HttpHeaders headers) {
@@ -285,44 +304,12 @@ public class UiAdminApiEndpoint implements AdminApiExtension {
         }
         Map<String, Object> out = new LinkedHashMap<>();
         for (HttpHeader header : headers.all()) {
-            if (header == null || header.key() == null) {
-                continue;
+            if (header != null && header.key() != null) {
+                out.put(header.key(), header.isSingleValued() ? header.firstValue() : header.values());
             }
-            out.put(header.key(), header.isSingleValued() ? header.firstValue() : header.values());
         }
         return out;
     }
-
-    private Instant parseInstant(QueryParameter param) {
-        if (param == null || !param.isPresent() || param.firstValue().isBlank()) {
-            return null;
-        }
-        String val = param.firstValue().trim();
-        try {
-            return Instant.parse(val);
-        } catch (DateTimeParseException e) {
-            try {
-                return Instant.ofEpochMilli(Long.parseLong(val));
-            } catch (NumberFormatException ignored) {
-                return null;
-            }
-        }
-    }
-
-    private static final List<String> EXTENSION_MODULES = List.of(
-            "wiremock-extension-ui",
-            "wiremock-extension-common",
-            "wiremock-extension-tcp-netem",
-            "wiremock-extension-otel",
-            "wiremock-extension-openapi",
-            "wiremock-extension-json-logging",
-            "wiremock-extension-casual",
-            "wiremock-extension-async",
-            "wiremock-extension-journal",
-            "wiremock-extension-bundle");
-
-    private static final Pattern COMMIT_PATTERN = Pattern.compile("\"commit\"\\s*:\\s*\"([^\"]+)\"");
-    private static final Pattern TIMESTAMP_PATTERN = Pattern.compile("\"buildTimestamp\"\\s*:\\s*\"([^\"]+)\"");
 
     private ResponseDefinition serveVersionInfo() {
         Map<String, Map<String, String>> extensions = loadExtensionBuildInfos();
@@ -337,13 +324,7 @@ public class UiAdminApiEndpoint implements AdminApiExtension {
             payload.put("wiremockVersion", wiremockVersion);
         }
         payload.put("extensions", extensions);
-
-        return ResponseDefinitionBuilder.responseDefinition()
-                .withStatus(200)
-                .withHeader("Content-Type", "application/json; charset=utf-8")
-                .withHeader("Cache-Control", "no-cache, no-store, must-revalidate")
-                .withBody(Json.write(payload))
-                .build();
+        return noCacheJsonOk(payload);
     }
 
     private Map<String, Map<String, String>> loadExtensionBuildInfos() {
@@ -391,7 +372,7 @@ public class UiAdminApiEndpoint implements AdminApiExtension {
         ResponseDefinitionBuilder builder = ResponseDefinitionBuilder.responseDefinition()
                 .withStatus(200)
                 .withHeader("Content-Type", asset.mimeType())
-                .withHeader("Cache-Control", "no-cache, no-store, must-revalidate")
+                .withHeader("Cache-Control", NO_CACHE)
                 .withHeader("X-Content-Type-Options", "nosniff")
                 .withHeader("Referrer-Policy", "no-referrer")
                 .withBody(asset.content());
@@ -401,6 +382,23 @@ public class UiAdminApiEndpoint implements AdminApiExtension {
                     "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' http: https:");
         }
         return builder.build();
+    }
+
+    private static ResponseDefinition noCacheJsonOk(Object payload) {
+        return ResponseDefinitionBuilder.responseDefinition()
+                .withStatus(200)
+                .withHeader("Content-Type", JSON_UTF8)
+                .withHeader("Cache-Control", NO_CACHE)
+                .withBody(Json.write(payload))
+                .build();
+    }
+
+    private static ResponseDefinition jsonError(int status, String jsonBody) {
+        return ResponseDefinitionBuilder.responseDefinition()
+                .withStatus(status)
+                .withHeader("Content-Type", JSON_UTF8)
+                .withBody(jsonBody)
+                .build();
     }
 
     static final class EnrichedServeEventView {

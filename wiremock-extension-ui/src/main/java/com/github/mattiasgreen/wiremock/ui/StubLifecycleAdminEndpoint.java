@@ -2,21 +2,29 @@ package com.github.mattiasgreen.wiremock.ui;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.github.mattiasgreen.wiremock.ui.core.ProjectScope;
+import com.github.mattiasgreen.wiremock.ui.core.SnapshotSelection;
+import com.github.mattiasgreen.wiremock.ui.core.StubLifecycleRules;
 import com.github.tomakehurst.wiremock.admin.Router;
 import com.github.tomakehurst.wiremock.client.ResponseDefinitionBuilder;
 import com.github.tomakehurst.wiremock.common.Json;
+import com.github.tomakehurst.wiremock.core.Admin;
 import com.github.tomakehurst.wiremock.extension.AdminApiExtension;
 import com.github.tomakehurst.wiremock.http.RequestMethod;
+import com.github.tomakehurst.wiremock.http.ResponseDefinition;
+import com.github.tomakehurst.wiremock.stubbing.ServeEvent;
 import com.github.tomakehurst.wiremock.stubbing.StubMapping;
 import java.io.IOException;
-import java.util.*;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
 
 /**
  * Admin API Extension providing priority-tier stub lifecycle extensions:
  * capability status probe and serve event snapshot conversions.
- *
- * <p>Individual stub parking/activation and bulk updates use WireMock's native {@code /__admin/mappings/{id}} API.
- * Acts as a thin HTTP adapter mapping Admin API routes to {@link StubLifecycleService}.
  */
 public class StubLifecycleAdminEndpoint implements AdminApiExtension {
 
@@ -35,141 +43,138 @@ public class StubLifecycleAdminEndpoint implements AdminApiExtension {
 
     @Override
     public void contributeAdminApiRoutes(Router router) {
-        // Capability health probe used by the Web UI to detect lifecycle extension availability
         router.add(
                 RequestMethod.GET, "/lifecycle/status", (admin, serveEvent, pathParams) -> ok(Map.of("status", "UP")));
+        router.add(
+                RequestMethod.POST,
+                "/lifecycle/snapshots",
+                (admin, serveEvent, pathParams) -> handleSnapshots(admin, serveEvent));
+        router.add(
+                RequestMethod.POST,
+                "/lifecycle/snapshot-template",
+                (admin, serveEvent, pathParams) -> handleSnapshotTemplate(admin, serveEvent));
+    }
 
-        // Unified Recording Snapshot: converts journal traffic (by requestIds or project scope) into stubs
-        router.add(RequestMethod.POST, "/lifecycle/snapshots", (admin, serveEvent, pathParams) -> {
-            String body = serveEvent.getRequest().getBodyAsString();
-            if (body == null || body.isBlank()) {
-                StubLifecycleService.SnapshotCommand cmd = StubLifecycleService.SnapshotCommand.forProject(
-                        "_all", RecordedStubConverter.SnapshotOptions.defaults());
-                List<StubMapping> createdStubs = service.withAdmin(admin).snapshotRecordings(cmd);
-                return ok(Map.of(
-                        "project",
-                        "_all",
-                        "totalRecorded",
-                        createdStubs.size(),
-                        "status",
-                        "disabled",
-                        "mappings",
-                        createdStubs));
-            }
+    private ResponseDefinition handleSnapshots(Admin admin, ServeEvent serveEvent) {
+        String body = serveEvent.getRequest().getBodyAsString();
+        if (body == null || body.isBlank()) {
+            StubLifecycleService.SnapshotCommand defaultCmd = StubLifecycleService.SnapshotCommand.forScope(
+                    new ProjectScope.All(), false, RecordedStubConverter.SnapshotOptions.defaults());
+            return executeSnapshotCommand(admin, defaultCmd);
+        }
+        try {
+            JsonNode root = objectMapper.readTree(body);
+            return executeSnapshotCommand(admin, parseSnapshotCommand(root));
+        } catch (IOException e) {
+            return badRequest("Failed to parse request JSON: " + e.getMessage());
+        }
+    }
 
-            try {
-                JsonNode root = objectMapper.readTree(body);
-                boolean activate = root.has("activate") && root.get("activate").asBoolean(false);
-                RecordedStubConverter.SnapshotOptions options = parseSnapshotOptions(root);
+    private ResponseDefinition executeSnapshotCommand(Admin admin, StubLifecycleService.SnapshotCommand cmd) {
+        List<StubMapping> createdStubs = service.withAdmin(admin).snapshotRecordings(cmd);
+        return ok(Map.of(
+                "project",
+                cmd.selection().responseProjectLabel(),
+                "totalRecorded",
+                createdStubs.size(),
+                "status",
+                StubLifecycleRules.statusLabel(cmd.activate()),
+                "mappings",
+                createdStubs));
+    }
 
-                String targetProject;
-                StubLifecycleService.SnapshotCommand cmd;
-                if (root.hasNonNull("requestIds") && root.get("requestIds").isArray()) {
-                    Set<String> targetIds = new HashSet<>();
-                    for (JsonNode idNode : root.get("requestIds")) {
-                        targetIds.add(idNode.asText());
-                    }
-                    targetProject = "Recorded Traffic";
-                    if (root.hasNonNull("project")
-                            && !root.get("project").asText().isBlank()) {
-                        String p = root.get("project").asText().trim();
-                        if (!"*".equals(p) && !"_all".equalsIgnoreCase(p)) {
-                            targetProject = p;
-                        }
-                    }
-                    boolean onlyProxied =
-                            !root.has("onlyProxied") || root.get("onlyProxied").asBoolean(true);
-                    cmd = StubLifecycleService.SnapshotCommand.forRequests(
-                            targetIds, targetProject, activate, onlyProxied, options);
-                } else {
-                    String rawProject =
-                            root.hasNonNull("project") ? root.get("project").asText("") : "";
-                    targetProject = rawProject.isBlank() ? "_all" : rawProject.trim();
-                    cmd = StubLifecycleService.SnapshotCommand.forProject(targetProject, activate, options);
-                }
+    private StubLifecycleService.SnapshotCommand parseSnapshotCommand(JsonNode root) {
+        boolean activate = root.has("activate") && root.get("activate").asBoolean(false);
+        RecordedStubConverter.SnapshotOptions options = parseSnapshotOptions(root);
+        ProjectScope scope = parseProjectScope(root);
 
-                List<StubMapping> createdStubs = service.withAdmin(admin).snapshotRecordings(cmd);
-                return ok(Map.of(
-                        "project",
-                        targetProject,
-                        "totalRecorded",
-                        createdStubs.size(),
-                        "status",
-                        activate ? "active" : "disabled",
-                        "mappings",
-                        createdStubs));
-            } catch (IOException e) {
-                return badRequest("Failed to parse request JSON: " + e.getMessage());
-            }
-        });
+        if (root.hasNonNull("requestIds") && root.get("requestIds").isArray()) {
+            Set<String> targetIds = extractStringSet(root.get("requestIds"));
+            boolean onlyProxied =
+                    !root.has("onlyProxied") || root.get("onlyProxied").asBoolean(true);
+            return new StubLifecycleService.SnapshotCommand(
+                    new SnapshotSelection.ByRequests(targetIds, scope, onlyProxied), activate, options);
+        }
+        return StubLifecycleService.SnapshotCommand.forScope(scope, activate, options);
+    }
 
-        // Generate Snapshot Stub Template: converts a single ServeEvent into an editable StubMapping definition
-        router.add(RequestMethod.POST, "/lifecycle/snapshot-template", (admin, serveEvent, pathParams) -> {
-            String body = serveEvent.getRequest().getBodyAsString();
-            if (body == null || body.isBlank()) return badRequest("Missing request body with requestId");
+    private ResponseDefinition handleSnapshotTemplate(Admin admin, ServeEvent serveEvent) {
+        String body = serveEvent.getRequest().getBodyAsString();
+        if (body == null || body.isBlank()) {
+            return badRequest("Missing request body with requestId");
+        }
+        JsonNode root;
+        try {
+            root = objectMapper.readTree(body);
+        } catch (IOException e) {
+            return badRequest("Failed to parse request JSON: " + e.getMessage());
+        }
 
-            String targetId = null;
-            String targetProject = "Recorded Traffic";
-            RecordedStubConverter.SnapshotOptions options = RecordedStubConverter.SnapshotOptions.defaults();
+        String targetId = root.has("requestId") ? root.get("requestId").asText() : null;
+        if (targetId == null || targetId.isBlank()) {
+            return badRequest("requestId is required");
+        }
 
-            try {
-                JsonNode root = objectMapper.readTree(body);
-                if (root.has("requestId")) targetId = root.get("requestId").asText();
-                if (root.has("project") && !root.get("project").asText().isBlank()) {
-                    String p = root.get("project").asText();
-                    if (!"*".equals(p) && !"_all".equalsIgnoreCase(p)) targetProject = p;
-                }
-                options = parseSnapshotOptions(root);
-            } catch (IOException e) {
-                return badRequest("Failed to parse request JSON: " + e.getMessage());
-            }
+        ProjectScope scope = parseProjectScope(root);
+        RecordedStubConverter.SnapshotOptions options = parseSnapshotOptions(root);
+        Optional<StubMapping> stub = service.withAdmin(admin).generateSnapshotTemplate(targetId, scope, options);
+        if (stub.isEmpty()) {
+            return notFound("Recorded request not found in journal for id: " + targetId);
+        }
+        return ok(stub.get());
+    }
 
-            if (targetId == null || targetId.isBlank()) return badRequest("requestId is required");
+    private static ProjectScope parseProjectScope(JsonNode root) {
+        String rawProject = root.hasNonNull("project") ? root.get("project").asText("") : "";
+        return ProjectScope.parse(rawProject);
+    }
 
-            Optional<StubMapping> stub =
-                    service.withAdmin(admin).generateSnapshotTemplate(targetId, targetProject, options);
-            if (stub.isEmpty()) return notFound("Recorded request not found in journal for id: " + targetId);
-
-            return ok(stub.get());
-        });
+    private static Set<String> extractStringSet(JsonNode arrayNode) {
+        Set<String> values = new HashSet<>();
+        for (JsonNode node : arrayNode) {
+            values.add(node.asText());
+        }
+        return values;
     }
 
     private RecordedStubConverter.SnapshotOptions parseSnapshotOptions(JsonNode root) {
-        if (root == null) return RecordedStubConverter.SnapshotOptions.defaults();
+        if (root == null) {
+            return RecordedStubConverter.SnapshotOptions.defaults();
+        }
         Set<String> excluded = new HashSet<>(RecordedStubConverter.DEFAULT_EXCLUDED_JSON_PATHS);
         if (root.has("excludedJsonPaths") && root.get("excludedJsonPaths").isArray()) {
-            for (JsonNode n : root.get("excludedJsonPaths")) {
-                if (n.isTextual() && !n.asText().isBlank()) {
-                    excluded.add(n.asText().trim());
-                }
-            }
+            addNonBlankStrings(root.get("excludedJsonPaths"), excluded);
         }
         boolean useEqualToJson =
                 root.has("useEqualToJson") && root.get("useEqualToJson").asBoolean(false);
         return new RecordedStubConverter.SnapshotOptions(excluded, useEqualToJson);
     }
 
-    private static com.github.tomakehurst.wiremock.http.ResponseDefinition ok(Object body) {
-        return ResponseDefinitionBuilder.responseDefinition()
-                .withStatus(200)
-                .withHeader("Content-Type", "application/json")
-                .withBody(Json.write(body))
-                .build();
+    private static void addNonBlankStrings(JsonNode arrayNode, Set<String> target) {
+        for (JsonNode node : arrayNode) {
+            if (node.isTextual() && !node.asText().isBlank()) {
+                target.add(node.asText().trim());
+            }
+        }
     }
 
-    private static com.github.tomakehurst.wiremock.http.ResponseDefinition badRequest(String message) {
-        return ResponseDefinitionBuilder.responseDefinition()
-                .withStatus(400)
-                .withHeader("Content-Type", "application/json")
-                .withBody(Json.write(Map.of("error", message)))
-                .build();
+    private static ResponseDefinition ok(Object body) {
+        return jsonResponse(200, Json.write(body));
     }
 
-    private static com.github.tomakehurst.wiremock.http.ResponseDefinition notFound(String message) {
+    private static ResponseDefinition badRequest(String message) {
+        return jsonResponse(400, Json.write(Map.of("error", message)));
+    }
+
+    private static ResponseDefinition notFound(String message) {
+        return jsonResponse(404, Json.write(Map.of("error", message)));
+    }
+
+    private static ResponseDefinition jsonResponse(int status, String body) {
         return ResponseDefinitionBuilder.responseDefinition()
-                .withStatus(404)
+                .withStatus(status)
                 .withHeader("Content-Type", "application/json")
-                .withBody(Json.write(Map.of("error", message)))
+                .withBody(body)
                 .build();
     }
 }
