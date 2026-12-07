@@ -9,6 +9,7 @@ import { bulkStubs } from './api.js';
 import { stubCatalog } from './stub-catalog.js';
 import { exportStubs } from './import-export.js';
 
+/** @returns {!Array<!Object>} */
 export function getCurrentlyVisibleStubs() {
   const search = (elements.searchBox && elements.searchBox.value) || '';
   return stubCatalog.query({
@@ -17,11 +18,13 @@ export function getCurrentlyVisibleStubs() {
   });
 }
 
+/** @returns {!Array<string>} */
 export function getVisibleSelectedStubIds() {
   const visible = getCurrentlyVisibleStubs();
   return visible.filter(s => state.selectedStubIds.has(s.id)).map(s => s.id);
 }
 
+/** @returns {void} */
 export function updateBulkToolbar() {
   const bar = document.getElementById('bulk-actions-bar');
   const countEl = document.getElementById('bulk-selected-count');
@@ -53,6 +56,10 @@ export function updateBulkToolbar() {
   }
 }
 
+/**
+ * @param {boolean} checked
+ * @returns {void}
+ */
 export function handleSelectAllToggle(checked) {
   const visible = getCurrentlyVisibleStubs();
   if (checked) {
@@ -64,6 +71,11 @@ export function handleSelectAllToggle(checked) {
   updateBulkToolbar();
 }
 
+/**
+ * @param {string} stubId
+ * @param {boolean} isChecked
+ * @returns {void}
+ */
 export function handleStubCheckboxClick(stubId, isChecked) {
   if (isChecked) {
     state.selectedStubIds.add(stubId);
@@ -73,6 +85,10 @@ export function handleStubCheckboxClick(stubId, isChecked) {
   updateBulkToolbar();
 }
 
+/**
+ * @param {string} action
+ * @returns {!Promise<void>}
+ */
 export async function executeBulkAction(action) {
   const ids = getVisibleSelectedStubIds();
   if (ids.length === 0) return;

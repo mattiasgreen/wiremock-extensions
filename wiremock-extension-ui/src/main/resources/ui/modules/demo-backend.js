@@ -15,7 +15,7 @@ import {
   getStubProject
 } from './stub-catalog.js';
 import { matchesJournalEntry } from './filter.js';
-import { state } from './state.js';
+import { dispatch } from './state.js';
 
 const uuid = () => (typeof crypto !== 'undefined' && crypto.randomUUID)
   ? crypto.randomUUID()
@@ -72,7 +72,7 @@ class InMemoryDemoBackend {
   isDemoMode() { return this.enabled; }
   setDemoMode(val) {
     this.enabled = Boolean(val);
-    state.demoMode = this.enabled;
+    dispatch({ type: 'SET_DEMO_MODE', enabled: this.enabled });
   }
 
   reset() {

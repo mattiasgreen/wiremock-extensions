@@ -2,8 +2,8 @@
  * OpenAPI Import Modal Controller (ES Module).
  * Pure Vanilla JS, zero NPM dependencies.
  */
-import { state } from './state.js';
-import { modalImport, modalClosed, isModalOpen } from './core/app-state.js';
+import { dispatch } from './state.js';
+import { modalImport } from './core/app-state.js';
 import { elements } from './dom.js';
 import { showToast } from './dialog.js';
 import { doFetch, inspectOpenApi } from './api.js';
@@ -15,13 +15,16 @@ import { openDocumentWorkspace } from './document-workspace.js';
 let currentSpecText = '';
 let specViewer = null;
 
+/** @returns {string} */
 export function getOpenApiSpecText() {
   return currentSpecText;
 }
 
+/** @returns {void} */
 export function setupOpenApiModal() {
   if (!elements.btnOpenOpenApiModal || !elements.openapiModal) return;
 
+  /** @returns {void} */
   function updateSpecLintPill() {
     const pill = elements.openapiSpecLintPill || document.getElementById('openapi-spec-lint-pill');
     if (!pill) return;
@@ -44,6 +47,10 @@ export function setupOpenApiModal() {
     pill.classList.add('hidden');
   }
 
+  /**
+   * @param {boolean=} startInEditor
+   * @returns {void}
+   */
   function openSpecWorkspace(startInEditor = true) {
     const trimmed = currentSpecText.trim();
     const fmt = (detectFormat(trimmed) === 'json' || trimmed.startsWith('{') || trimmed.startsWith('['))
@@ -63,6 +70,7 @@ export function setupOpenApiModal() {
     });
   }
 
+  /** @returns {?Object} */
   function ensureSpecViewer() {
     const host = elements.openapiSpecViewer || document.getElementById('openapi-spec-viewer');
     if (!host) return null;
@@ -77,6 +85,10 @@ export function setupOpenApiModal() {
     return specViewer;
   }
 
+  /**
+   * @param {string} text
+   * @returns {void}
+   */
   function setSpecText(text) {
     currentSpecText = typeof text === 'string' ? text : String(text ?? '');
     const viewer = ensureSpecViewer();
@@ -94,21 +106,22 @@ export function setupOpenApiModal() {
     editSpecBtn.addEventListener('click', () => openSpecWorkspace(true));
   }
 
+  /** @returns {void} */
   function openModal() {
     ensureSpecViewer();
-    state.modal = modalImport('openapi');
+    dispatch({ type: 'SET_MODAL', modal: modalImport('openapi') });
     elements.openapiModal.classList.remove('hidden');
     clearFeedback();
   }
 
+  /** @returns {void} */
   function closeModal() {
     elements.openapiModal.classList.add('hidden');
-    if (isModalOpen(state.modal, 'import')) {
-      state.modal = modalClosed();
-    }
+    dispatch({ type: 'CLOSE_MODAL', ifKind: 'import' });
     clearFeedback();
   }
 
+  /** @returns {void} */
   function clearFeedback() {
     if (elements.openapiImportFeedback) {
       elements.openapiImportFeedback.className = 'modal-feedback hidden';
@@ -116,6 +129,11 @@ export function setupOpenApiModal() {
     }
   }
 
+  /**
+   * @param {string} msg
+   * @param {boolean=} isError
+   * @returns {void}
+   */
   function showFeedback(msg, isError) {
     if (elements.openapiImportFeedback) {
       elements.openapiImportFeedback.className = `modal-feedback ${isError ? 'error' : 'success'}`;
@@ -123,6 +141,7 @@ export function setupOpenApiModal() {
     }
   }
 
+  /** @returns {void} */
   function updateModeUi() {
     const isProxy = elements.optOpenApiModeProxy && elements.optOpenApiModeProxy.checked;
     if (elements.openapiProxyConfig) {
@@ -137,6 +156,7 @@ export function setupOpenApiModal() {
     elements.optOpenApiModeProxy.addEventListener('change', updateModeUi);
   }
 
+  /** @returns {!Promise<void>} */
   async function triggerSpecInspection() {
     const spec = currentSpecText.trim();
     if (!spec || spec.length < 20) return;
@@ -227,6 +247,10 @@ export function setupOpenApiModal() {
     });
   }
 
+  /**
+   * @param {!File} file
+   * @returns {void}
+   */
   function readFileIntoSpec(file) {
     const reader = new FileReader();
     reader.onload = (event) => {

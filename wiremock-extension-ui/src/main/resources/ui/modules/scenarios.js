@@ -11,11 +11,19 @@ import { sendStubToTester } from './tester.js';
 let doFetchFn = null;
 let loadScenariosFn = null;
 
+/**
+ * @param {{ doFetch: function(string, !Object=): !Promise<!Response>, loadScenarios: function(): !Promise<void> }} deps
+ * @returns {void}
+ */
 export function registerScenarioFetchers({ doFetch, loadScenarios }) {
   doFetchFn = doFetch;
   loadScenariosFn = loadScenarios;
 }
 
+/**
+ * @param {!Array<!Object>} scenarios
+ * @returns {void}
+ */
 export function renderScenarios(scenarios) {
   if (!scenarios || scenarios.length === 0) {
     elements.scenariosContainer.innerHTML = '<div class="empty-state">No active scenarios defined.</div>';
@@ -189,6 +197,7 @@ export function renderScenarios(scenarios) {
   attachScenarioEventListeners();
 }
 
+/** @returns {void} */
 export function attachScenarioEventListeners() {
   document.querySelectorAll('.btn-set-scenario-state').forEach(btn => {
     btn.addEventListener('click', () => {
@@ -244,6 +253,7 @@ export function attachScenarioEventListeners() {
   });
 }
 
+/** @returns {void} */
 export function initScenariosTab() {
   if (elements.btnRefreshScenarios) {
     elements.btnRefreshScenarios.addEventListener('click', () => {

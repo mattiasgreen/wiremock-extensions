@@ -3,9 +3,10 @@
  * Route contract: #<route>?<queryParams>
  * Supported routes: #stubs, #journal, #tester, #scenarios
  */
-import { state } from './state.js';
+import { state, dispatch } from './state.js';
 import { elements } from './dom.js';
 
+/** @const {!Object<string, string>} */
 export const TAB_ROUTES = {
   'stubs': 'tab-stub-detail',
   'journal': 'tab-journal',
@@ -19,6 +20,7 @@ export const TAB_ROUTES = {
   'tab-queues': 'tab-queues'
 };
 
+/** @const {!Object<string, string>} */
 export const ROUTE_FOR_TAB = {
   'tab-stub-detail': 'stubs',
   'tab-journal': 'journal',
@@ -28,6 +30,10 @@ export const ROUTE_FOR_TAB = {
   'tab-queues': 'queues'
 };
 
+/**
+ * @param {string} str
+ * @returns {string}
+ */
 export function toBase64(str) {
   if (!str) return '';
   try {
@@ -40,6 +46,10 @@ export function toBase64(str) {
   }
 }
 
+/**
+ * @param {string} b64
+ * @returns {string}
+ */
 export function fromBase64(b64) {
   if (!b64) return '';
   try {
@@ -55,6 +65,9 @@ export function fromBase64(b64) {
   }
 }
 
+/**
+ * @returns {{ route: string, params: !URLSearchParams }}
+ */
 export function parseHash() {
   const raw = (window.location.hash || '').replace(/^#\/?/, '');
   if (!raw) return { route: 'stubs', params: new URLSearchParams() };
@@ -68,16 +81,23 @@ export function parseHash() {
   };
 }
 
+/**
+ * @param {string=} route
+ * @param {!Object<string, ?string>=} newParams
+ * @param {boolean=} replace
+ * @returns {void}
+ */
 export function setRoute(route, newParams = {}, replace = false) {
   if (state.isSyncingRoute) return;
   const current = parseHash();
   const targetRoute = route !== undefined ? route : current.route;
   const params = new URLSearchParams(current.params);
   for (const [k, v] of Object.entries(newParams)) {
+    const key = String(k);
     if (v === null || v === undefined || v === '') {
-      params.delete(k);
+      params.delete(key);
     } else {
-      params.set(k, v);
+      params.set(key, String(v));
     }
   }
   const q = params.toString();
@@ -91,8 +111,13 @@ export function setRoute(route, newParams = {}, replace = false) {
   }
 }
 
+/**
+ * @param {string} tabId
+ * @param {boolean=} updateRoute
+ * @returns {void}
+ */
 export function activateTab(tabId, updateRoute = true) {
-  state.activeTab = tabId;
+  dispatch({ type: 'SET_ACTIVE_TAB', tabId });
   const main = document.querySelector('.main-container');
   if (main) {
     main.setAttribute('data-active-tab', tabId);
@@ -119,13 +144,27 @@ export function activateTab(tabId, updateRoute = true) {
   }
 }
 
-// Injected callbacks to avoid circular dependencies
+/** @type {?function(!URLSearchParams): void} */
 let onApplyStubsRoute = null;
+/** @type {?function(!URLSearchParams): void} */
 let onApplyJournalRoute = null;
+/** @type {?function(!URLSearchParams, ?string=): void} */
 let onApplyTesterRoute = null;
+/** @type {?function(!URLSearchParams): void} */
 let onApplyNetEmRoute = null;
+/** @type {?function(!URLSearchParams): void} */
 let onApplyQueuesRoute = null;
 
+/**
+ * @param {{
+ *   applyStubs: ?function(!URLSearchParams): void,
+ *   applyJournal: ?function(!URLSearchParams): void,
+ *   applyTester: ?function(!URLSearchParams, ?string=): void,
+ *   applyNetEm: ?function(!URLSearchParams): void,
+ *   applyQueues: ?function(!URLSearchParams): void
+ * }} handlers
+ * @returns {void}
+ */
 export function registerRouteHandlers({ applyStubs, applyJournal, applyTester, applyNetEm, applyQueues }) {
   onApplyStubsRoute = applyStubs;
   onApplyJournalRoute = applyJournal;
@@ -134,8 +173,11 @@ export function registerRouteHandlers({ applyStubs, applyJournal, applyTester, a
   onApplyQueuesRoute = applyQueues;
 }
 
+/**
+ * @returns {void}
+ */
 export function applyRouteFromUrl() {
-  state.isSyncingRoute = true;
+  dispatch({ type: 'SET_SYNCING_ROUTE', syncing: true });
   let normalizeLegacyCasual = false;
   try {
     const { route, params } = parseHash();
@@ -157,7 +199,7 @@ export function applyRouteFromUrl() {
       if (onApplyQueuesRoute) onApplyQueuesRoute(params);
     }
   } finally {
-    state.isSyncingRoute = false;
+    dispatch({ type: 'SET_SYNCING_ROUTE', syncing: false });
   }
   if (normalizeLegacyCasual) {
     setRoute('tester', { proto: 'casual' }, true);

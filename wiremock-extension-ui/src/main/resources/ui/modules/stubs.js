@@ -2,7 +2,7 @@
  * Stubs master-detail viewer, filtering, project grouping, and cURL generator.
  * Handles search filtering, detail card rendering, and transfer to HTTP tester.
  */
-import { state, uiActions, registerUiActions } from './state.js';
+import { state, dispatch, uiActions, registerUiActions } from './state.js';
 import { elements, escapeHtml } from './dom.js';
 import { showToast } from './dialog.js';
 import { detectFormat } from './highlighter.js';
@@ -30,6 +30,7 @@ import { sendStubToTester } from './tester.js';
 
 export { getStubUrl, generateCurl, generateCreateStubCurl, generateJavaStubFor, sendStubToTester };
 
+/** @returns {void} */
 export function updateFilterCounts() {
   const counts = stubCatalog.getCounts();
   const elAll = document.getElementById('count-filter-all');
@@ -40,12 +41,18 @@ export function updateFilterCounts() {
   if (elDis) elDis.textContent = counts.disabled;
 }
 
+/** @type {string} */
 let currentStubViewMode = 'rich';
+/** @type {string} */
 let currentRawStubJson = '';
+/** @type {!Object} */
 let currentStubHeaders = {};
+/** @type {string} */
 let currentStubTitle = '';
+/** @type {?Object} */
 let stubViewerController = null;
 
+/** @returns {void} */
 function closeStubDropdowns() {
   const pairs = [
     ['btn-stub-copy-menu', 'stub-copy-menu']
@@ -58,14 +65,23 @@ function closeStubDropdowns() {
   });
 }
 
+/** @returns {!Array<!Object>} */
 export function getAllCatalogStubs() {
   return stubCatalog.getAll();
 }
 
+/**
+ * @param {?string} id
+ * @returns {?Object}
+ */
 export function findCatalogStubById(id) {
   return stubCatalog.getById(id);
 }
 
+/**
+ * @param {string=} searchQuery
+ * @returns {!Array<!Object>}
+ */
 export function getVisibleCatalogStubs(searchQuery = undefined) {
   const filter = (searchQuery !== undefined ? searchQuery : (elements.searchBox && elements.searchBox.value || '')).trim();
   return stubCatalog.query({
@@ -74,10 +90,15 @@ export function getVisibleCatalogStubs(searchQuery = undefined) {
   });
 }
 
+/**
+ * @param {?string=} projectFilter
+ * @returns {{ all: number, active: number, disabled: number }}
+ */
 export function getCatalogCounts(projectFilter = null) {
   return stubCatalog.getCounts(projectFilter);
 }
 
+/** @returns {void} */
 export function renderStubList() {
   const allStubs = getAllCatalogStubs();
   const filtered = getVisibleCatalogStubs();
@@ -110,7 +131,7 @@ export function renderStubList() {
     if (elements.stubDetailEmptyDefault) elements.stubDetailEmptyDefault.classList.add('hidden');
     if (elements.stubDetailEmptyWelcome) elements.stubDetailEmptyWelcome.classList.remove('hidden');
     if (elements.stubDetailView) elements.stubDetailView.classList.add('hidden');
-    state.selectedStubId = null;
+    dispatch({ type: 'SELECT_STUB', stubId: null });
     return;
   }
 
@@ -120,7 +141,7 @@ export function renderStubList() {
     if (elements.stubDetailEmptyDefault) elements.stubDetailEmptyDefault.classList.remove('hidden');
     if (elements.stubDetailEmptyWelcome) elements.stubDetailEmptyWelcome.classList.add('hidden');
     if (elements.stubDetailView) elements.stubDetailView.classList.add('hidden');
-    state.selectedStubId = null;
+    dispatch({ type: 'SELECT_STUB', stubId: null });
     return;
   }
 
@@ -201,15 +222,20 @@ export function renderStubList() {
     if (selected) {
       selectStub(selected, false);
     } else {
-      state.selectedStubId = null;
+      dispatch({ type: 'SELECT_STUB', stubId: null });
       if (elements.stubDetailEmpty) elements.stubDetailEmpty.classList.remove('hidden');
       if (elements.stubDetailView) elements.stubDetailView.classList.add('hidden');
     }
   }
 }
 
+/**
+ * @param {!Object} stub
+ * @param {boolean=} updateRoute
+ * @returns {void}
+ */
 export function selectStub(stub, updateRoute = true) {
-  state.selectedStubId = stub.id;
+  dispatch({ type: 'SELECT_STUB', stubId: stub.id });
 
   document.querySelectorAll('.stub-card').forEach(el => {
     const id = el.getAttribute('data-stub-id') || (el.dataset && el.dataset.stubId);
@@ -287,7 +313,7 @@ export function selectStub(stub, updateRoute = true) {
   if (btnClone) btnClone.style.display = '';
 
   closeStubDropdowns();
-  const rawStubJson = typeof stub === 'string' ? stub : JSON.stringify(stub, null, 2);
+  const rawStubJson = typeof stub === 'string' ? String(stub) : (JSON.stringify(stub, null, 2) || '');
 
   const resBody = (stub.response && stub.response.body) || '';
   const bodyFormat = resBody ? detectFormat(resBody).toUpperCase() : 'JSON';
@@ -355,6 +381,7 @@ export function selectStub(stub, updateRoute = true) {
   }
 }
 
+/** @returns {void} */
 export function initStubsTab() {
   if (elements.searchBox) {
     elements.searchBox.addEventListener('input', () => {
@@ -369,7 +396,7 @@ export function initStubsTab() {
       btn.addEventListener('click', () => {
         document.querySelectorAll('.filter-pill').forEach(p => p.classList.remove('active'));
         btn.classList.add('active');
-        state.statusFilter = filter;
+        dispatch({ type: 'SET_STUB_STATUS_FILTER', filter });
         renderStubList();
         updateBulkToolbar();
       });

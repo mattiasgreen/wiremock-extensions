@@ -5,7 +5,7 @@
  * Composition root wiring route handlers, feature initializers, and test exports.
  */
 
-import { state, getWireMockUri } from './modules/state.js';
+import { dispatch, getWireMockUri } from './modules/state.js';
 import { elements } from './modules/dom.js';
 import { initDialogSystem, showToast } from './modules/dialog.js';
 import {
@@ -123,6 +123,7 @@ import {
   applyCapabilityVisibility
 } from './modules/capabilities.js';
 
+/** @returns {!Array<!Object>} */
 export function getAllStubs() {
   return getAllCatalogStubs();
 }
@@ -230,7 +231,7 @@ registerRouteHandlers({
     if (elements.filterUnmatchedOnly) {
       elements.filterUnmatchedOnly.checked = unmatched;
     }
-    state.expandedRequestId = params.get('reqId') || null;
+    dispatch({ type: 'SET_EXPANDED_REQUEST', reqId: params.get('reqId') || null });
     if (unmatched !== prevUnmatched) {
       renderJournal();
       loadJournal();
@@ -252,10 +253,19 @@ registerRouteHandlers({
 let diagnosticState = createDiagnosticState(50, 20);
 let buildProvenance = { commit: 'unknown', buildTimestamp: '' };
 
+/**
+ * @param {string} type
+ * @param {string=} detail
+ * @returns {void}
+ */
 function recordDiagnosticEvent(type, detail = '') {
   diagnosticState = recordEvent(diagnosticState, type, detail, new Date().toISOString());
 }
 
+/**
+ * @param {string} message
+ * @returns {void}
+ */
 function showGlobalErrorBanner(message) {
   const banner = document.getElementById('global-error-banner');
   const msgEl = document.getElementById('global-error-message');
@@ -267,6 +277,7 @@ function showGlobalErrorBanner(message) {
   }
 }
 
+/** @returns {!Object} */
 function getAnonymizedDiagnosticReport() {
   return buildAnonymizedReport(diagnosticState, {
     commit: buildProvenance.commit,
@@ -278,6 +289,7 @@ function getAnonymizedDiagnosticReport() {
   });
 }
 
+/** @returns {!Promise<void>} */
 async function copyDiagnosticsReport() {
   recordDiagnosticEvent('copy-diagnostics', window.location.hash || '#stubs');
   const json = JSON.stringify(getAnonymizedDiagnosticReport(), null, 2);
@@ -307,6 +319,7 @@ async function copyDiagnosticsReport() {
   }
 }
 
+/** @returns {void} */
 function initDiagnosticsBoundary() {
   window.addEventListener('error', (event) => {
     const errObj = event && event.error;
@@ -367,6 +380,7 @@ elements.tabs.forEach(tab => {
 window.addEventListener('hashchange', applyRouteFromUrl);
 
 // UI Build Version Badge Loader (always reads the UI's own build-info.json)
+/** @returns {void} */
 function loadVersionInfo() {
   const badge = document.getElementById('app-version-badge');
   if (!badge) return;
@@ -385,6 +399,7 @@ function loadVersionInfo() {
     .catch(() => {});
 }
 
+/** @returns {void} */
 function boot() {
   initDiagnosticsBoundary();
   recordDiagnosticEvent('boot', window.location.hash || '#stubs');

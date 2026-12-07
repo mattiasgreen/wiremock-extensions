@@ -2,7 +2,7 @@
  * Unified Multi-Protocol Tester controller (HTTP, Kafka, AMQP 1.0, Casual XATMI)
  * and execution history manager.
  */
-import { state, uiActions, registerUiActions } from './state.js';
+import { state, dispatch, uiActions, registerUiActions } from './state.js';
 import { getCapabilities, getContextStub } from './core/app-state.js';
 import { elements, escapeHtml, formatBytes } from './dom.js';
 import { normalizeJsonPayload } from './base64.js';
@@ -144,6 +144,11 @@ let boundTabEl = null;
 
 const getActiveHeadersText = () => getEl('testerHeaders', 'tester-headers')?.value ?? (headerDrafts[state.testerProtocol || 'http'] || '');
 
+/**
+ * @param {string} proto
+ * @param {string} text
+ * @returns {void}
+ */
 function setActiveHeadersText(proto, text) {
   const val = text == null ? '' : String(text);
   headerDrafts[proto] = val;
@@ -153,6 +158,12 @@ function setActiveHeadersText(proto, text) {
   }
 }
 
+/**
+ * @param {?Object} slot
+ * @param {?Element} containerEl
+ * @param {!Object} options
+ * @returns {?Object}
+ */
 function mountOrUpdateViewer(slot, containerEl, options) {
   if (!containerEl) return null;
   if (slot && slot.el === containerEl) {
@@ -163,6 +174,10 @@ function mountOrUpdateViewer(slot, containerEl, options) {
   return { el: containerEl, ctrl: mountPolyglotViewer(containerEl, options) };
 }
 
+/**
+ * @param {?Object} slot
+ * @returns {null}
+ */
 function destroyViewer(slot) {
   if (slot) slot.ctrl.destroy();
   return null;
@@ -170,6 +185,12 @@ function destroyViewer(slot) {
 
 const leafSectionPath = (chain) => (Array.isArray(chain) && chain.length > 0 ? chain[chain.length - 1]?.path || null : null);
 
+/**
+ * @param {string} rawText
+ * @param {string|!Array<string>|!Object} headers
+ * @param {?string=} casualBufferType
+ * @returns {string}
+ */
 function formatTopPillText(rawText, headers, casualBufferType = null) {
   const raw = rawText || '';
   const fmt = detectFormat(raw);
@@ -180,6 +201,11 @@ function formatTopPillText(rawText, headers, casualBufferType = null) {
     : formatPayloadDescriptor({ format: fmt, charset, sizeKb });
 }
 
+/**
+ * @param {?Element} toggleEl
+ * @param {string} activeMode
+ * @returns {void}
+ */
 function syncModeToggle(toggleEl, activeMode) {
   if (!toggleEl) return;
   const norm = activeMode === 'raw' ? 'raw' : 'rich';
@@ -189,6 +215,13 @@ function syncModeToggle(toggleEl, activeMode) {
   });
 }
 
+/**
+ * @param {string} text
+ * @param {?Element} btn
+ * @param {string} toastMsg
+ * @param {string=} feedbackText
+ * @returns {void}
+ */
 function copyWithFeedback(text, btn, toastMsg, feedbackText = '✅ Copied!') {
   if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) navigator.clipboard.writeText(text).catch(() => {});
   if (btn) {
@@ -201,6 +234,7 @@ function copyWithFeedback(text, btn, toastMsg, feedbackText = '✅ Copied!') {
   if (toastMsg) showToast(toastMsg, { type: 'success' });
 }
 
+/** @returns {!Promise<void>} */
 function fetchCasualConfig() {
   return doFetch('/__admin/casual/config', { method: 'GET' })
     .then(res => (res.status >= 200 && res.status < 300 ? res.json() : null))
@@ -213,6 +247,7 @@ function fetchCasualConfig() {
     .catch(() => {});
 }
 
+/** @returns {void} */
 function syncDefaultCasualHeaders() {
   const current = (headerDrafts.casual || '').trim();
   const service = valOf('testerCasualService', 'tester-casual-service') || 'echoService';
@@ -223,6 +258,10 @@ function syncDefaultCasualHeaders() {
   }
 }
 
+/**
+ * @param {string} proto
+ * @returns {void}
+ */
 function syncProtocolSendCapability(proto) {
   const sendBtn = getEl('btnTesterSend', 'btn-tester-send');
   const adapter = PROTOCOL_ADAPTERS[proto] || PROTOCOL_ADAPTERS.http;
@@ -241,6 +280,7 @@ function syncProtocolSendCapability(proto) {
   syncCasualCapabilityBanner();
 }
 
+/** @returns {void} */
 function renderTesterRequestViewer() {
   const viewerEl = getEl('testerRequestViewer', 'tester-request-viewer');
   const bufType = (state.testerProtocol || 'http') === 'casual' ? (getEl('testerCasualBuffer', 'tester-casual-buffer')?.value || 'JSON') : undefined;
@@ -262,8 +302,14 @@ function renderTesterRequestViewer() {
   });
 }
 
+/** @returns {string} */
 export function getTesterBody() { return currentRequestBody; }
 
+/**
+ * @param {string} text
+ * @param {!Object=} opts
+ * @returns {void}
+ */
 export function setTesterBody(text, opts = {}) {
   const render = opts && opts['render'] !== undefined ? opts['render'] : true;
   currentRequestBody = text == null ? '' : String(text);
@@ -271,6 +317,7 @@ export function setTesterBody(text, opts = {}) {
   if (render) renderTesterRequestViewer();
 }
 
+/** @returns {void} */
 export function updateTesterRequestPill() {
   const topPill = getEl('testerRequestTopPill', 'tester-request-top-pill');
   if (!topPill) return;
@@ -280,6 +327,16 @@ export function updateTesterRequestPill() {
   if (topPillGroup?.style.display === 'none') topPillGroup.style.display = '';
 }
 
+/**
+ * @param {{
+ *   service: (string|undefined),
+ *   payload: (string|undefined),
+ *   bufferType: (string|undefined),
+ *   headers: (?Object|undefined),
+ *   switchTab: (boolean|undefined)
+ * }=} opts
+ * @returns {void}
+ */
 export function populateCasualTester({ service, payload, bufferType = 'JSON', headers = null, switchTab = true } = {}) {
   switchTesterProtocol('casual', false);
   let normBuf = String(bufferType).toUpperCase();
@@ -295,6 +352,10 @@ export function populateCasualTester({ service, payload, bufferType = 'JSON', he
   if (switchTab) { activateTab('tab-tester', false); updateTesterRoute(false); }
 }
 
+/**
+ * @param {!Event} event
+ * @returns {void}
+ */
 function handleCasualFileUpload(event) {
   const file = event?.target?.files?.[0];
   if (!file) return;
@@ -312,6 +373,7 @@ function handleCasualFileUpload(event) {
   event.target.value = '';
 }
 
+/** @returns {void} */
 function downloadCasualBinaryResponse() {
   if (!lastCasualResponseData?.payload) return;
   const svc = lastCasualResponseData.service || 'casual-response';
@@ -330,8 +392,12 @@ function downloadCasualBinaryResponse() {
   document.body.appendChild(a); a.click(); document.body.removeChild(a); URL.revokeObjectURL(url);
 }
 
+/**
+ * @param {string} mode
+ * @returns {void}
+ */
 export function setTesterViewMode(mode) {
-  state.testerViewMode = mode;
+  dispatch({ type: 'SET_TESTER_VIEW_MODE', mode });
   getEl('btnViewHighlighted', 'btn-view-highlighted')?.classList.toggle('active', mode === 'highlighted');
   getEl('btnViewRaw', 'btn-view-raw')?.classList.toggle('active', mode === 'raw');
   getEl('btnViewHex', 'btn-view-hex')?.classList.toggle('active', mode === 'hex');
@@ -340,6 +406,11 @@ export function setTesterViewMode(mode) {
   renderTesterResponse(state.lastRawResponseBody);
 }
 
+/**
+ * @param {string} text
+ * @param {string=} cssClass
+ * @returns {void}
+ */
 export function showSettlementBanner(text, cssClass = 'status-settled') {
   const banner = getEl('testerSettlementBanner', 'tester-settlement-banner');
   if (!banner) return;
@@ -355,13 +426,18 @@ export function showSettlementBanner(text, cssClass = 'status-settled') {
   banner.classList.remove('hidden');
 }
 
+/**
+ * @param {string} protocol
+ * @param {boolean=} updateRoute
+ * @returns {void}
+ */
 export function switchTesterProtocol(protocol, updateRoute = true) {
   const nextProto = PROTOCOL_ADAPTERS[protocol] ? protocol : 'http';
   const prevProto = state.testerProtocol || 'http';
   const headersEl = getEl('testerHeaders', 'tester-headers');
 
   if (headersEl && prevProto !== nextProto) headerDrafts[prevProto] = headersEl.value;
-  state.testerProtocol = nextProto;
+  dispatch({ type: 'SET_TESTER_PROTOCOL', protocol: nextProto });
   if (headersEl && prevProto !== nextProto) headersEl.value = headerDrafts[nextProto] || '';
 
   const adapter = PROTOCOL_ADAPTERS[nextProto];
@@ -408,6 +484,10 @@ export function switchTesterProtocol(protocol, updateRoute = true) {
   if (updateRoute) updateTesterRoute(true);
 }
 
+/**
+ * @param {string} templateId
+ * @returns {void}
+ */
 export function applyQuickTemplate(templateId) {
   const tpl = QUICK_TEMPLATES[templateId];
   if (!tpl) return;
@@ -419,6 +499,11 @@ export function applyQuickTemplate(templateId) {
   updateTesterRoute(true);
 }
 
+/**
+ * @param {string} name
+ * @param {string} value
+ * @returns {void}
+ */
 export function appendHeader(name, value) {
   const headersEl = getEl('testerHeaders', 'tester-headers');
   if (!headersEl) return;
@@ -429,6 +514,10 @@ export function appendHeader(name, value) {
   updateTesterRequestPill();
 }
 
+/**
+ * @param {string} text
+ * @returns {!Object<string, string>}
+ */
 export function parseHeadersInput(text) {
   const headers = {};
   if (!text) return headers;
@@ -444,6 +533,10 @@ export function parseHeadersInput(text) {
   return headers;
 }
 
+/**
+ * @param {boolean=} replace
+ * @returns {void}
+ */
 export function updateTesterRoute(replace = true) {
   const proto = state.testerProtocol || 'http';
   setRoute('tester', {
@@ -452,6 +545,7 @@ export function updateTesterRoute(replace = true) {
   }, replace);
 }
 
+/** @returns {string} */
 export function buildTesterShareLink() {
   const proto = (state.testerProtocol || 'http').toLowerCase();
   const params = new URLSearchParams();
@@ -466,6 +560,11 @@ export function buildTesterShareLink() {
   return `${base}#tester${q ? `?${q}` : ''}`;
 }
 
+/**
+ * @param {?URLSearchParams} params
+ * @param {?string=} forcedProto
+ * @returns {void}
+ */
 export function applyTesterRouteParams(params, forcedProto = null) {
   if (!params) return;
   const rawProto = forcedProto || params.get('proto');
@@ -495,36 +594,59 @@ export function applyTesterRouteParams(params, forcedProto = null) {
   }
 }
 
+/** @returns {void} */
 export function initTesterHistoryCollapse() {
   try { if (window.localStorage.getItem(TESTER_COLLAPSED_KEY) === 'true') setTesterHistoryCollapsed(true); } catch { /* ignore */ }
 }
 
+/**
+ * @param {boolean} collapsed
+ * @returns {void}
+ */
 export function setTesterHistoryCollapsed(collapsed) {
-  state.testerHistoryCollapsed = Boolean(collapsed);
+  dispatch({ type: 'SET_TESTER_HISTORY_COLLAPSED', collapsed: Boolean(collapsed) });
   elements.testerHistoryPanel?.classList.toggle('collapsed', state.testerHistoryCollapsed);
   try { window.localStorage.setItem(TESTER_COLLAPSED_KEY, state.testerHistoryCollapsed ? 'true' : 'false'); } catch { /* ignore */ }
 }
 
+/** @returns {void} */
 export function toggleTesterHistory() { setTesterHistoryCollapsed(!state.testerHistoryCollapsed); }
 
+/** @returns {void} */
 export function loadTesterHistoryFromStorage() {
-  try { const saved = window.localStorage.getItem(TESTER_HISTORY_KEY); if (saved) state.testerHistory = JSON.parse(saved); } catch { state.testerHistory = []; }
+  try {
+    const saved = window.localStorage.getItem(TESTER_HISTORY_KEY);
+    if (saved) {
+      const parsed = JSON.parse(saved);
+      dispatch({ type: 'SET_TESTER_HISTORY', items: Array.isArray(parsed) ? parsed : [] });
+    }
+  } catch {
+    dispatch({ type: 'CLEAR_TESTER_HISTORY' });
+  }
   renderTesterHistory();
 }
 
+/**
+ * @param {!Object} item
+ * @returns {void}
+ */
 export function saveTesterHistoryItem(item) {
-  state.testerHistory.unshift(item);
-  if (state.testerHistory.length > 50) state.testerHistory.pop();
+  dispatch({ type: 'PREPEND_TESTER_HISTORY', item, maxItems: 50 });
   try { window.localStorage.setItem(TESTER_HISTORY_KEY, JSON.stringify(state.testerHistory)); } catch { /* ignore */ }
   renderTesterHistory();
 }
 
+/** @returns {void} */
 export function clearTesterHistory() {
-  state.testerHistory = [];
+  dispatch({ type: 'CLEAR_TESTER_HISTORY' });
   try { window.localStorage.removeItem(TESTER_HISTORY_KEY); } catch { /* ignore */ }
   renderTesterHistory();
 }
 
+/**
+ * @param {number|string|null|undefined} ts
+ * @returns {string}
+ */
 function formatTesterTime(ts) {
   if (!ts) return '';
   const d = new Date(ts);
@@ -536,6 +658,7 @@ let testerHistoryDelegated = false;
 let renderedHistoryItems = [];
 let lastTesterHistoryKey = '';
 
+/** @returns {void} */
 function ensureTesterHistoryDelegation() {
   if (testerHistoryDelegated || !elements.testerHistoryList) return;
   testerHistoryDelegated = true;
@@ -551,6 +674,7 @@ function ensureTesterHistoryDelegation() {
   });
 }
 
+/** @returns {void} */
 export function renderTesterHistory() {
   if (!elements.testerHistoryList) return;
   ensureTesterHistoryDelegation();
@@ -592,6 +716,10 @@ export function renderTesterHistory() {
   elements.testerHistoryList.innerHTML = html;
 }
 
+/**
+ * @param {!Object} item
+ * @returns {void}
+ */
 export function restoreHistoryItem(item) {
   const proto = (item.protocol || 'http').toLowerCase();
   switchTesterProtocol(proto, false);
@@ -614,6 +742,10 @@ export function restoreHistoryItem(item) {
   updateTesterRoute(true);
 }
 
+/**
+ * @param {string} tab
+ * @returns {void}
+ */
 export function setInspectorTab(tab) {
   [elements.btnTesterTabResponse, elements.btnTesterTabRequest, elements.btnTesterTabBoth].forEach(b => b?.classList.remove('active'));
   const container = document.getElementById('tester-inspector-content');
@@ -632,6 +764,13 @@ export function setInspectorTab(tab) {
   container.classList.toggle('both-mode', tab === 'both');
 }
 
+/**
+ * @param {string} method
+ * @param {string} url
+ * @param {string} headersText
+ * @param {string} bodyText
+ * @returns {void}
+ */
 export function displaySentRequest(method, url, headersText, bodyText) {
   if (elements.testerSentMethod) {
     elements.testerSentMethod.textContent = method;
@@ -658,6 +797,15 @@ export function displaySentRequest(method, url, headersText, bodyText) {
   });
 }
 
+/**
+ * @param {number|string} status
+ * @param {string} statusText
+ * @param {number} elapsed
+ * @param {!Array<string>} headerLines
+ * @param {string} responseBody
+ * @param {?Object=} extra
+ * @returns {void}
+ */
 export function displayResponseResult(status, statusText, elapsed, headerLines, responseBody, extra = null) {
   const isCasual = Boolean(extra && extra.errorState !== undefined);
   lastHexResponseBody = (extra && extra.payloadHex) || '';
@@ -697,18 +845,22 @@ export function displayResponseResult(status, statusText, elapsed, headerLines, 
 
   if (elements.testerResponseHeaderCount) elements.testerResponseHeaderCount.textContent = headerLines.length;
   if (elements.testerResponseHeaders) elements.testerResponseHeaders.textContent = headerLines.join('\n') || '(no headers)';
-  state.lastResponseHeaders = headerLines;
+  dispatch({ type: 'SET_TESTER_RESPONSE', headers: headerLines });
 
   if (isCasual && extra.isBinary && state.testerViewMode === 'highlighted') {
-    state.lastRawResponseBody = responseBody;
+    dispatch({ type: 'SET_TESTER_RESPONSE', body: responseBody });
     setTesterViewMode('hex');
   } else {
     renderTesterResponse(responseBody);
   }
 }
 
+/**
+ * @param {*} bodyText
+ * @returns {void}
+ */
 export function renderTesterResponse(bodyText) {
-  state.lastRawResponseBody = bodyText == null ? '' : String(bodyText);
+  dispatch({ type: 'SET_TESTER_RESPONSE', body: bodyText == null ? '' : String(bodyText) });
   const respEl = getEl('testerResponseBody', 'tester-response-body');
   if (!respEl) return;
 
@@ -747,6 +899,7 @@ export function renderTesterResponse(bodyText) {
   });
 }
 
+/** @returns {void} */
 export function renderLocalHeaderChips() {
   if (!elements.testerLocalHeadersChips) return;
   const localHeaders = loadLocalHeaders();
@@ -781,6 +934,7 @@ export function renderLocalHeaderChips() {
   }
 }
 
+/** @returns {!Promise<void>} */
 export async function executeTesterRequest() {
   const proto = (state.testerProtocol || 'http').toLowerCase();
   const adapter = PROTOCOL_ADAPTERS[proto] || PROTOCOL_ADAPTERS.http;
@@ -861,9 +1015,14 @@ export async function executeTesterRequest() {
   }
 }
 
+/**
+ * @param {?Object} stub
+ * @param {boolean=} switchTab
+ * @returns {void}
+ */
 export function sendStubToTester(stub, switchTab = true) {
   if (!stub) return;
-  state.selectedStubId = stub.id;
+  dispatch({ type: 'SELECT_STUB', stubId: stub.id });
   document.querySelectorAll('.stub-card').forEach(el => {
     const id = el.getAttribute('data-stub-id') || el.dataset?.stubId;
     el.classList.toggle('selected', id === stub.id);
@@ -925,7 +1084,7 @@ export function sendStubToTester(stub, switchTab = true) {
   renderLocalHeaderChips();
   setTesterBody(body);
 
-  state.contextStubId = stub.id || stub.uuid || null;
+  dispatch({ type: 'SET_TESTER_CONTEXT_STUB', stubId: stub.id || stub.uuid || null });
   if (elements.testerContextBanner) {
     elements.testerContextBanner.classList.remove('hidden');
     if (elements.testerContextTitle) elements.testerContextTitle.textContent = `Pre-filled from stub: ${stub.name ? `"${stub.name}" (${method} ${path})` : `${method} ${path}`}`;
@@ -934,6 +1093,7 @@ export function sendStubToTester(stub, switchTab = true) {
   updateTesterRoute(false);
 }
 
+/** @returns {void} */
 export function initTesterTab() {
   const tabTesterEl = document.getElementById('tab-tester');
   if (boundTabEl === tabTesterEl && tabTesterEl) return;
@@ -953,7 +1113,10 @@ export function initTesterTab() {
     pill.addEventListener('click', () => {
       filterContainer.querySelectorAll('.filter-pill').forEach(p => p.classList.remove('active'));
       pill.classList.add('active');
-      state.testerHistoryProtocolFilter = pill.getAttribute('data-filter') || 'all';
+      dispatch({
+        type: 'SET_TESTER_HISTORY_PROTOCOL_FILTER',
+        protocol: pill.getAttribute('data-filter') || 'all'
+      });
       renderTesterHistory();
     });
   });
@@ -1086,8 +1249,7 @@ export function initTesterTab() {
     if (ctxStub) sendStubToTester(ctxStub);
   });
   elements.btnTesterClearContext?.addEventListener('click', () => {
-    state.contextStubId = null;
-    state.selectedStubId = null;
+    dispatch({ type: 'SET_TESTER_CONTEXT_STUB', stubId: null, clearSelection: true });
     document.querySelectorAll('.stub-card').forEach(el => el.classList.remove('selected'));
     elements.testerContextBanner?.classList.add('hidden');
     switchTesterProtocol('http', false);

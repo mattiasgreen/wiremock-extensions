@@ -4,7 +4,7 @@
  * full-featured Code Editor (SECTION_EDITOR) supporting root edits and
  * span-exact nested section splicing.
  */
-import { state } from './state.js';
+import { state, dispatch } from './state.js';
 import { modalClosed, modalDocumentWorkspace, isModalOpen } from './core/app-state.js';
 import { escapeHtml } from './dom.js';
 import { confirmDialog, showToast } from './dialog.js';
@@ -56,10 +56,18 @@ let activeSectionChain = null;
 let activeSectionInitialText = '';
 let activeSectionFormat = 'text';
 
+/**
+ * @param {string} id
+ * @returns {?HTMLElement}
+ */
 function el(id) {
-  return document.getElementById(id);
+  return /** @type {?HTMLElement} */ (document.getElementById(id));
 }
 
+/**
+ * @param {string} str
+ * @returns {number}
+ */
 function utf8ByteLength(str) {
   if (!str) return 0;
   if (typeof TextEncoder !== 'undefined') {
@@ -71,6 +79,11 @@ function utf8ByteLength(str) {
   return str.length;
 }
 
+/**
+ * @param {string} text
+ * @param {?string|undefined} hint
+ * @returns {string}
+ */
 function resolveDocumentFormat(text, hint) {
   const detected = detectFormat(text);
   if (hint === 'yaml' && detected === 'text') {
@@ -82,6 +95,10 @@ function resolveDocumentFormat(text, hint) {
   return hint || 'text';
 }
 
+/**
+ * @param {?Array<!Object>|undefined} templates
+ * @returns {!Array<!Object>}
+ */
 function normalizeTemplateList(templates) {
   if (!templates) return [];
   if (Array.isArray(templates)) {
@@ -107,6 +124,7 @@ function normalizeTemplateList(templates) {
   return [];
 }
 
+/** @returns {void} */
 function syncDirtyBadge() {
   const badge = el('workspace-dirty-badge');
   if (!badge) return;
@@ -118,6 +136,7 @@ function syncDirtyBadge() {
   badge.classList.toggle('hidden', !hasUnsaved);
 }
 
+/** @returns {void} */
 function updateDescriptorPill() {
   const pill = el('workspace-desc-pill');
   if (!pill) return;
@@ -136,6 +155,7 @@ function updateDescriptorPill() {
   }
 }
 
+/** @returns {void} */
 function syncEngineToggleButtons() {
   const current = editorController ? editorController.getEngine() : getEditorEngine();
   const betaBtn = el('btn-editor-engine-beta');
@@ -144,6 +164,7 @@ function syncEngineToggleButtons() {
   if (legacyBtn) legacyBtn.classList.toggle('active', current === 'legacy-duallayer');
 }
 
+/** @returns {void} */
 function syncViewModeButtons() {
   const toggle = el('workspace-view-mode-toggle');
   if (!toggle) return;
@@ -153,6 +174,10 @@ function syncViewModeButtons() {
   if (rawBtn) rawBtn.classList.toggle('active', viewerDisplayMode === 'raw');
 }
 
+/**
+ * @param {string} value
+ * @returns {{ valid: boolean, errorMessage: (string|undefined) }}
+ */
 function updateValidationUi(value) {
   const lintPill = el('workspace-lint-pill');
   const banner = el('workspace-validation-banner');
@@ -194,6 +219,7 @@ function updateValidationUi(value) {
   return result;
 }
 
+/** @returns {void} */
 function renderBreadcrumbs() {
   const bcEl = el('workspace-breadcrumbs');
   if (!bcEl) return;
@@ -214,6 +240,7 @@ function renderBreadcrumbs() {
   bcEl.innerHTML = parts.join('');
 }
 
+/** @returns {void} */
 function destroyEditor() {
   if (editorController) {
     editorController.destroy();
@@ -223,6 +250,7 @@ function destroyEditor() {
   if (host) host.innerHTML = '';
 }
 
+/** @returns {void} */
 function destroyViewer() {
   if (viewerController) {
     viewerController.destroy();
@@ -232,6 +260,10 @@ function destroyViewer() {
   if (pane) pane.innerHTML = '';
 }
 
+/**
+ * @param {string} sectionPath
+ * @returns {void}
+ */
 function highlightInitialSection(sectionPath) {
   if (!sectionPath) return;
   const pane = el('workspace-viewer-pane');
@@ -247,11 +279,15 @@ function highlightInitialSection(sectionPath) {
   }
 }
 
+/**
+ * @param {?string=} initialSectionPath
+ * @returns {void}
+ */
 function enterDocumentViewer(initialSectionPath = null) {
   destroyEditor();
   workspaceMode = 'DOCUMENT_VIEWER';
   if (isModalOpen(state.modal, 'document-workspace')) {
-    state.modal = modalDocumentWorkspace(currentTitle, isEditable, workspaceMode);
+    dispatch({ type: 'SET_MODAL', modal: modalDocumentWorkspace(currentTitle, isEditable, workspaceMode) });
   }
   activeSectionChain = null;
   activeSectionInitialText = '';
@@ -310,12 +346,16 @@ function enterDocumentViewer(initialSectionPath = null) {
   }
 }
 
+/**
+ * @param {?Array<!Object>=} nodeChain
+ * @returns {void}
+ */
 function enterSectionEditor(nodeChain = null) {
   if (!isEditable) return;
   destroyViewer();
   workspaceMode = 'SECTION_EDITOR';
   if (isModalOpen(state.modal, 'document-workspace')) {
-    state.modal = modalDocumentWorkspace(currentTitle, isEditable, workspaceMode);
+    dispatch({ type: 'SET_MODAL', modal: modalDocumentWorkspace(currentTitle, isEditable, workspaceMode) });
   }
   activeSectionChain = Array.isArray(nodeChain) && nodeChain.length > 0 ? nodeChain : null;
 
@@ -394,6 +434,10 @@ function enterSectionEditor(nodeChain = null) {
   updateDescriptorPill();
 }
 
+/**
+ * @param {boolean=} forceApply
+ * @returns {boolean}
+ */
 function handleApplySection(forceApply = false) {
   if (!editorController) return false;
   const editedText = editorController.getValue();
@@ -423,6 +467,7 @@ function handleApplySection(forceApply = false) {
   return true;
 }
 
+/** @returns {!Promise<boolean>} */
 async function requestCancelSection() {
   if (workspaceMode !== 'SECTION_EDITOR') return true;
   const currentVal = editorController ? editorController.getValue() : activeSectionInitialText;
@@ -442,6 +487,7 @@ async function requestCancelSection() {
   return true;
 }
 
+/** @returns {!Promise<boolean>} */
 async function handleCommitSave() {
   if (!isEditable || saving) return false;
   if (workspaceMode === 'SECTION_EDITOR') {
@@ -482,6 +528,7 @@ async function handleCommitSave() {
   }
 }
 
+/** @returns {!Promise<boolean>} */
 async function requestCloseWorkspace() {
   if (!isModalOpen(state.modal, 'document-workspace')) return true;
 
@@ -511,6 +558,12 @@ async function requestCloseWorkspace() {
   return true;
 }
 
+/**
+ * @param {string} text
+ * @param {string} targetPath
+ * @param {!Object} headers
+ * @returns {?Array<!Object>}
+ */
 function findNodeChainByPath(text, targetPath, headers) {
   if (!targetPath) return null;
   const collected = collectSegmentsAndNodes(text, 5, headers);
@@ -527,6 +580,7 @@ function findNodeChainByPath(text, targetPath, headers) {
  * Initializes event listeners for `#modal-document-workspace`.
  * Idempotent: safe to call multiple times.
  */
+/** @returns {void} */
 export function initDocumentWorkspace() {
   if (initialized) return;
   const modal = el('modal-document-workspace');
@@ -722,11 +776,14 @@ export function openDocumentWorkspace(opts = {}) {
   if (!isModalOpen(state.modal, 'document-workspace')) {
     previousModal = state.modal;
   }
-  state.modal = modalDocumentWorkspace(
-    currentTitle,
-    isEditable,
-    (opts.startInEditor && isEditable) ? 'SECTION_EDITOR' : 'DOCUMENT_VIEWER'
-  );
+  dispatch({
+    type: 'SET_MODAL',
+    modal: modalDocumentWorkspace(
+      currentTitle,
+      isEditable,
+      (opts.startInEditor && isEditable) ? 'SECTION_EDITOR' : 'DOCUMENT_VIEWER'
+    )
+  });
   modal.classList.remove('hidden');
 
   if (opts.startInEditor && isEditable) {
@@ -755,9 +812,12 @@ export function closeDocumentWorkspace(force = false) {
 
   destroyEditor();
   destroyViewer();
-  state.modal = (previousModal && previousModal.kind !== 'document-workspace')
-    ? previousModal
-    : modalClosed();
+  dispatch({
+    type: 'SET_MODAL',
+    modal: (previousModal && previousModal.kind !== 'document-workspace')
+      ? previousModal
+      : modalClosed()
+  });
   previousModal = modalClosed();
   dirty = false;
   saving = false;
@@ -771,10 +831,12 @@ export function closeDocumentWorkspace(force = false) {
   return true;
 }
 
+/** @returns {boolean} */
 export function isWorkspaceOpen() {
   return isModalOpen(state.modal, 'document-workspace');
 }
 
+/** @returns {boolean} */
 export function isWorkspaceDirty() {
   if (!isModalOpen(state.modal, 'document-workspace')) return false;
   if (dirty) return true;
@@ -784,6 +846,7 @@ export function isWorkspaceDirty() {
   return false;
 }
 
+/** @returns {string} */
 export function getWorkspaceRootText() {
   return rootText;
 }
