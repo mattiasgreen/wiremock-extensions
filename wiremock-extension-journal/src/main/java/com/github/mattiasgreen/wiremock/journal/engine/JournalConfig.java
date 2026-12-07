@@ -2,7 +2,6 @@ package com.github.mattiasgreen.wiremock.journal.engine;
 
 import com.github.mattiasgreen.wiremock.journal.core.GovernancePolicy;
 import com.github.mattiasgreen.wiremock.journal.core.JournalConfigParser;
-import java.util.Optional;
 
 /**
  * Global configuration options for the adaptive request journal extension.
@@ -81,11 +80,13 @@ public record JournalConfig(
                 minHeadroom);
     }
 
-    private static Optional<String> env(String key) {
-        return Optional.ofNullable(System.getenv(key));
+    private static String env(String key) {
+        String val = System.getenv(key);
+        return val != null ? val : "";
     }
 
-    private static Optional<String> prop(String key) {
-        return Optional.ofNullable(System.getProperty(key));
+    private static String prop(String key) {
+        String val = System.getProperty(key);
+        return val != null ? val : "";
     }
 }

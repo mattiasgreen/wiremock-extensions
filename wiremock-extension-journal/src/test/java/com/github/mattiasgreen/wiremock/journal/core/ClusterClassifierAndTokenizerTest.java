@@ -68,11 +68,9 @@ class ClusterClassifierAndTokenizerTest {
 
     @Test
     void configParserAndJournalConfigEnforceInvariants() {
-        assertThat(JournalConfigParser.parseBoolean(Optional.of("false"), Optional.of("true"), true))
-                .isFalse();
-        assertThat(JournalConfigParser.parsePositiveInt(Optional.of("invalid"), Optional.of("12"), 64))
-                .isEqualTo(12);
-        assertThat(JournalConfigParser.parseNonNegativeMbToBytes(Optional.of("-5"), Optional.empty(), 256L))
+        assertThat(JournalConfigParser.parseBoolean("false", "true", true)).isFalse();
+        assertThat(JournalConfigParser.parsePositiveInt("invalid", "12", 64)).isEqualTo(12);
+        assertThat(JournalConfigParser.parseNonNegativeMbToBytes("-5", "", 256L))
                 .isEqualTo(256L * 1024L * 1024L);
         assertThat(JournalConfigParser.sanitizeLogMessage("line1\r\nline2")).isEqualTo("line1  line2");
 

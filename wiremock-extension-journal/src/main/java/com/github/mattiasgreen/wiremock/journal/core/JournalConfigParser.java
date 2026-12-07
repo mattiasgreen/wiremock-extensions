@@ -16,23 +16,22 @@ public final class JournalConfigParser {
 
     private JournalConfigParser() {}
 
-    public static boolean parseBoolean(
-            Optional<String> envValue, Optional<String> propertyValue, boolean defaultValue) {
-        Optional<String> candidate = firstNonBlank(envValue, propertyValue);
-        return candidate
-                .map(value -> Boolean.parseBoolean(value.trim().toLowerCase(Locale.ROOT)))
-                .orElse(defaultValue);
+    public static boolean parseBoolean(String envValue, String propertyValue, boolean defaultValue) {
+        String candidate = firstNonBlank(envValue, propertyValue);
+        if (candidate.isEmpty()) {
+            return defaultValue;
+        }
+        return Boolean.parseBoolean(candidate.trim().toLowerCase(Locale.ROOT));
     }
 
-    public static int parsePositiveInt(Optional<String> envValue, Optional<String> propertyValue, int defaultValue) {
+    public static int parsePositiveInt(String envValue, String propertyValue, int defaultValue) {
         return parseIntCandidate(envValue)
                 .filter(v -> v >= 1)
                 .or(() -> parseIntCandidate(propertyValue).filter(v -> v >= 1))
                 .orElse(defaultValue);
     }
 
-    public static long parseNonNegativeMbToBytes(
-            Optional<String> envValue, Optional<String> propertyValue, long defaultMb) {
+    public static long parseNonNegativeMbToBytes(String envValue, String propertyValue, long defaultMb) {
         return parseLongCandidate(envValue)
                 .filter(v -> v >= 0L)
                 .or(() -> parseLongCandidate(propertyValue).filter(v -> v >= 0L))
@@ -64,33 +63,33 @@ public final class JournalConfigParser {
         return message.replace('\r', ' ').replace('\n', ' ');
     }
 
-    private static Optional<String> firstNonBlank(Optional<String> first, Optional<String> second) {
-        if (first.isPresent() && !first.get().isBlank()) {
+    private static String firstNonBlank(String first, String second) {
+        if (!first.isBlank()) {
             return first;
         }
-        if (second.isPresent() && !second.get().isBlank()) {
+        if (!second.isBlank()) {
             return second;
         }
-        return Optional.empty();
+        return "";
     }
 
-    private static Optional<Integer> parseIntCandidate(Optional<String> raw) {
-        if (raw.isEmpty() || raw.get().isBlank()) {
+    private static Optional<Integer> parseIntCandidate(String raw) {
+        if (raw.isBlank()) {
             return Optional.empty();
         }
         try {
-            return Optional.of(Integer.parseInt(raw.get().trim()));
+            return Optional.of(Integer.parseInt(raw.trim()));
         } catch (NumberFormatException ignored) {
             return Optional.empty();
         }
     }
 
-    private static Optional<Long> parseLongCandidate(Optional<String> raw) {
-        if (raw.isEmpty() || raw.get().isBlank()) {
+    private static Optional<Long> parseLongCandidate(String raw) {
+        if (raw.isBlank()) {
             return Optional.empty();
         }
         try {
-            return Optional.of(Long.parseLong(raw.get().trim()));
+            return Optional.of(Long.parseLong(raw.trim()));
         } catch (NumberFormatException ignored) {
             return Optional.empty();
         }

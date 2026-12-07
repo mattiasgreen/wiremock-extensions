@@ -1,8 +1,8 @@
 package com.github.mattiasgreen.wiremock.async.core;
 
-import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
@@ -16,6 +16,7 @@ import java.util.Set;
 public final class BrokerConfigRules {
 
     public static final String MASKED_SECRET = "******";
+    private static final HexFormat UPPER_HEX = HexFormat.of().withUpperCase();
     private static final Set<String> SENSITIVE_KEYS =
             Set.of("password", "secret", "sasl.jaas.config", "key", "token", "credential");
 
@@ -32,11 +33,37 @@ public final class BrokerConfigRules {
         String user = properties.getOrDefault("username", "");
         String pass = properties.getOrDefault("password", "");
         if (!user.isBlank()) {
-            String encUser = URLEncoder.encode(user, StandardCharsets.UTF_8);
-            String auth = !pass.isEmpty() ? encUser + ":" + URLEncoder.encode(pass, StandardCharsets.UTF_8) : encUser;
+            String encUser = encodeFormUtf8(user);
+            String auth = !pass.isEmpty() ? encUser + ":" + encodeFormUtf8(pass) : encUser;
             return "amqp://" + auth + "@" + endpoint;
         }
         return "amqp://" + endpoint;
+    }
+
+    private static String encodeFormUtf8(String value) {
+        byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
+        StringBuilder out = new StringBuilder(bytes.length);
+        for (byte b : bytes) {
+            int unsigned = b & 0xFF;
+            if (isUnreservedFormChar(unsigned)) {
+                out.append((char) unsigned);
+            } else if (unsigned == ' ') {
+                out.append('+');
+            } else {
+                out.append('%').append(UPPER_HEX.toHexDigits(b));
+            }
+        }
+        return out.toString();
+    }
+
+    private static boolean isUnreservedFormChar(int ch) {
+        return (ch >= 'a' && ch <= 'z')
+                || (ch >= 'A' && ch <= 'Z')
+                || (ch >= '0' && ch <= '9')
+                || ch == '-'
+                || ch == '_'
+                || ch == '.'
+                || ch == '*';
     }
 
     public static Map<String, String> maskSensitiveProperties(Map<String, String> properties) {
