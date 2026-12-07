@@ -5,6 +5,11 @@ import com.github.mattiasgreen.wiremock.async.bridge.InMemoryMessageBroker;
 import com.github.mattiasgreen.wiremock.async.bridge.MessageBroker;
 import com.github.mattiasgreen.wiremock.async.connection.AsyncBrokerRegistry;
 import com.github.mattiasgreen.wiremock.async.connection.BrokerConnection;
+import com.github.mattiasgreen.wiremock.async.core.InboundRoutingRules;
+import com.github.mattiasgreen.wiremock.async.core.MediationOutcome;
+import com.github.mattiasgreen.wiremock.async.core.SyntheticMediationEnvelope;
+import com.github.mattiasgreen.wiremock.async.core.SyntheticRequestSpec;
+import com.github.mattiasgreen.wiremock.async.core.UpstreamForwardPlan;
 import com.github.mattiasgreen.wiremock.async.destination.AmqpServerDestinationAdapter;
 import com.github.mattiasgreen.wiremock.async.destination.AsyncDestination;
 import com.github.mattiasgreen.wiremock.async.destination.BrokerRegistryDestinationAdapter;
@@ -48,7 +53,6 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
-import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -61,7 +65,6 @@ import org.slf4j.LoggerFactory;
 public class AsyncEngine implements AutoCloseable {
 
     private static final Logger LOG = LoggerFactory.getLogger(AsyncEngine.class);
-
     private static final List<String> BUILT_IN_PROTOCOLS = List.of("in-memory", "kafka", "amqp", "ibmmq");
 
     private final AtomicLong messagesConsumed = new AtomicLong(0);
@@ -143,15 +146,16 @@ public class AsyncEngine implements AutoCloseable {
     }
 
     private void recordServeEvent(ServeEvent event) {
-        if (event != null && journalConsumer != null) {
-            try {
-                journalConsumer.accept(event);
-            } catch (Exception e) {
-                LOG.error(
-                        "[ASYNC-ENGINE] Failed to record ServeEvent in journal consumer: {}",
-                        sanitizeForLog(e.getMessage()),
-                        e);
-            }
+        if (event == null || journalConsumer == null) {
+            return;
+        }
+        try {
+            journalConsumer.accept(event);
+        } catch (Exception e) {
+            LOG.error(
+                    "[ASYNC-ENGINE] Failed to record ServeEvent in journal consumer: {}",
+                    sanitizeForLog(e.getMessage()),
+                    e);
         }
     }
 
@@ -160,40 +164,32 @@ public class AsyncEngine implements AutoCloseable {
             if (kafkaSink != null && kafkaSink.isRunning()) {
                 kafkaSink.close();
             }
-            KafkaWireSink sink = new KafkaWireSink(port, record -> {
-                String correlationId = "";
-                String replyTo = "";
-                for (Map.Entry<String, String> header : record.headers().entrySet()) {
-                    if ("x-correlation-id".equalsIgnoreCase(header.getKey())
-                            || "correlationId".equalsIgnoreCase(header.getKey())) {
-                        correlationId = header.getValue();
-                    } else if ("x-reply-to".equalsIgnoreCase(header.getKey())
-                            || "replyTo".equalsIgnoreCase(header.getKey())) {
-                        replyTo = header.getValue();
-                    }
-                }
-                AsyncMessage inbound = AsyncMessage.builder()
-                        .id(record.recordId())
-                        .protocol("kafka")
-                        .destination(record.topic())
-                        .key(record.key())
-                        .correlationId(correlationId)
-                        .replyTo(replyTo)
-                        .payload(record.value())
-                        .headers(record.headers())
-                        .partition(record.partition())
-                        .offset(record.offset())
-                        .build();
-                if (recordConsumer != null) {
-                    recordConsumer.accept(record);
-                }
-                Thread.ofVirtual()
-                        .name("async-kafka-inbound-", 0)
-                        .start(() -> mediateInboundMessage(inbound, false, "ACKNOWLEDGED"));
-            });
+            KafkaWireSink sink = new KafkaWireSink(port, record -> handleKafkaInboundRecord(record, recordConsumer));
             sink.start();
             kafkaSink = sink;
         }
+    }
+
+    private void handleKafkaInboundRecord(KafkaProduceRecord record, Consumer<KafkaProduceRecord> recordConsumer) {
+        InboundRoutingRules.CorrelationContext ctx = InboundRoutingRules.extractCorrelationContext(record.headers());
+        AsyncMessage inbound = AsyncMessage.builder()
+                .id(record.recordId())
+                .protocol("kafka")
+                .destination(record.topic())
+                .key(record.key())
+                .correlationId(ctx.correlationId())
+                .replyTo(ctx.replyTo())
+                .payload(record.value())
+                .headers(record.headers())
+                .partition(record.partition())
+                .offset(record.offset())
+                .build();
+        if (recordConsumer != null) {
+            recordConsumer.accept(record);
+        }
+        Thread.ofVirtual()
+                .name("async-kafka-inbound-", 0)
+                .start(() -> mediateInboundMessage(inbound, false, "ACKNOWLEDGED"));
     }
 
     public void stopKafkaSink() {
@@ -231,20 +227,22 @@ public class AsyncEngine implements AutoCloseable {
             if (amqpServer != null && amqpServer.isRunning()) {
                 amqpServer.close();
             }
-            AmqpServer server = new AmqpServer(
-                    port,
-                    msg -> Thread.ofVirtual().name("async-amqp-inbound-", 0).start(() -> {
-                        boolean mediated = mediateInboundMessage(msg, false, "SETTLED");
-                        if (!mediated) {
-                            testBroker.send(msg.destination(), msg);
-                        }
-                        if (messageConsumer != null) {
-                            messageConsumer.accept(msg);
-                        }
-                    }));
+            AmqpServer server = new AmqpServer(port, msg -> handleAmqpInboundMessage(msg, messageConsumer));
             server.start();
             amqpServer = server;
         }
+    }
+
+    private void handleAmqpInboundMessage(AsyncMessage msg, Consumer<AsyncMessage> messageConsumer) {
+        Thread.ofVirtual().name("async-amqp-inbound-", 0).start(() -> {
+            boolean mediated = mediateInboundMessage(msg, false, "SETTLED");
+            if (!mediated) {
+                testBroker.send(msg.destination(), msg);
+            }
+            if (messageConsumer != null) {
+                messageConsumer.accept(msg);
+            }
+        });
     }
 
     public void stopAmqpServer() {
@@ -279,7 +277,7 @@ public class AsyncEngine implements AutoCloseable {
         if (!destinationProviders.contains(provider)) {
             destinationProviders.add(provider);
         }
-        String proto = provider.getProtocol().toLowerCase(Locale.ROOT).replaceAll("[\r\n]", "");
+        String proto = sanitizeForLog(provider.getProtocol().toLowerCase(Locale.ROOT));
         LOG.info("[ASYNC-ENGINE] Registered destination provider for protocol [{}]", proto);
     }
 
@@ -304,43 +302,47 @@ public class AsyncEngine implements AutoCloseable {
     private List<DestinationProvider> resolveAdapters(String protocol) {
         String proto = protocol.toLowerCase(Locale.ROOT);
         List<DestinationProvider> adapters = new ArrayList<>();
-        for (DestinationProvider builtIn : builtInAdapters) {
-            if (proto.equals(builtIn.getProtocol().toLowerCase(Locale.ROOT))) {
-                adapters.add(builtIn);
-            }
-        }
+        addMatchingAdapters(adapters, builtInAdapters, proto);
         adapters.add(registryAdapters.computeIfAbsent(
                 proto, p -> new BrokerRegistryDestinationAdapter(p, () -> this.brokerRegistry)));
-        for (DestinationProvider external : discoveredExtensionProviders()) {
-            if (proto.equals(external.getProtocol().toLowerCase(Locale.ROOT)) && !adapters.contains(external)) {
-                adapters.add(external);
-            }
-        }
-        for (DestinationProvider registered : destinationProviders) {
-            if (proto.equals(registered.getProtocol().toLowerCase(Locale.ROOT)) && !adapters.contains(registered)) {
-                adapters.add(registered);
-            }
-        }
+        addMatchingAdapters(adapters, discoveredExtensionProviders(), proto);
+        addMatchingAdapters(adapters, destinationProviders, proto);
         return adapters;
+    }
+
+    private static void addMatchingAdapters(
+            List<DestinationProvider> target, Collection<DestinationProvider> source, String proto) {
+        for (DestinationProvider candidate : source) {
+            if (proto.equals(candidate.getProtocol().toLowerCase(Locale.ROOT)) && !target.contains(candidate)) {
+                target.add(candidate);
+            }
+        }
     }
 
     private Set<String> allKnownProtocols() {
         Set<String> protocols = new LinkedHashSet<>(BUILT_IN_PROTOCOLS);
+        addRegistryProtocols(protocols);
+        addProviderProtocols(protocols, discoveredExtensionProviders());
+        addProviderProtocols(protocols, destinationProviders);
+        return protocols;
+    }
+
+    private void addRegistryProtocols(Set<String> protocols) {
         AsyncBrokerRegistry registry = brokerRegistry;
-        if (registry != null) {
-            for (BrokerConnection conn : registry.listConnections()) {
-                if (conn.protocol() != null && !conn.protocol().isBlank()) {
-                    protocols.add(conn.protocol().toLowerCase(Locale.ROOT));
-                }
+        if (registry == null) {
+            return;
+        }
+        for (BrokerConnection conn : registry.listConnections()) {
+            if (conn.protocol() != null && !conn.protocol().isBlank()) {
+                protocols.add(conn.protocol().toLowerCase(Locale.ROOT));
             }
         }
-        for (DestinationProvider external : discoveredExtensionProviders()) {
-            protocols.add(external.getProtocol().toLowerCase(Locale.ROOT));
+    }
+
+    private static void addProviderProtocols(Set<String> protocols, Collection<DestinationProvider> providers) {
+        for (DestinationProvider provider : providers) {
+            protocols.add(provider.getProtocol().toLowerCase(Locale.ROOT));
         }
-        for (DestinationProvider registered : destinationProviders) {
-            protocols.add(registered.getProtocol().toLowerCase(Locale.ROOT));
-        }
-        return protocols;
     }
 
     public Optional<DestinationProvider> getDestinationProvider(String protocol) {
@@ -354,25 +356,26 @@ public class AsyncEngine implements AutoCloseable {
                 return Optional.of(provider);
             }
         }
-        for (DestinationProvider provider : discoveredExtensionProviders()) {
-            if (target.equals(provider.getProtocol().toLowerCase(Locale.ROOT))) {
-                return Optional.of(provider);
-            }
-        }
-        return Optional.empty();
+        return discoveredExtensionProviders().stream()
+                .filter(p -> target.equals(p.getProtocol().toLowerCase(Locale.ROOT)))
+                .findFirst();
     }
 
     public List<AsyncDestination> listAllDestinations() {
         List<AsyncDestination> result = new ArrayList<>();
         for (String proto : allKnownProtocols()) {
-            for (DestinationProvider adapter : resolveAdapters(proto)) {
-                List<AsyncDestination> discovered = adapter.listDestinations();
-                if (discovered != null && !discovered.isEmpty()) {
-                    result.addAll(discovered);
-                }
-            }
+            collectDestinationsForProtocol(result, proto);
         }
         return Collections.unmodifiableList(result);
+    }
+
+    private void collectDestinationsForProtocol(List<AsyncDestination> result, String protocol) {
+        for (DestinationProvider adapter : resolveAdapters(protocol)) {
+            List<AsyncDestination> discovered = adapter.listDestinations();
+            if (discovered != null && !discovered.isEmpty()) {
+                result.addAll(discovered);
+            }
+        }
     }
 
     public List<AsyncMessage> peekMessages(String protocol, String destination, int limit) {
@@ -382,28 +385,29 @@ public class AsyncEngine implements AutoCloseable {
         String proto = protocol.toLowerCase(Locale.ROOT);
         List<AsyncMessage> result = new ArrayList<>();
         for (DestinationProvider adapter : resolveAdapters(proto)) {
-            int remaining = limit > 0 ? Math.max(0, limit - result.size()) : 0;
-            if (limit > 0 && remaining == 0) {
+            if (limit > 0 && result.size() >= limit) {
                 break;
             }
-            List<AsyncMessage> peeked = adapter.peekMessages(destination, remaining);
-            if (peeked != null && !peeked.isEmpty()) {
-                if (limit > 0 && peeked.size() > remaining) {
-                    result.addAll(peeked.subList(0, remaining));
-                } else {
-                    result.addAll(peeked);
-                }
-            }
+            int remaining = limit > 0 ? limit - result.size() : 0;
+            appendBounded(result, adapter.peekMessages(destination, remaining), remaining, limit > 0);
         }
         return Collections.unmodifiableList(result);
     }
 
+    private static void appendBounded(
+            List<AsyncMessage> target, List<AsyncMessage> source, int remaining, boolean bounded) {
+        if (source == null || source.isEmpty()) {
+            return;
+        }
+        if (bounded && source.size() > remaining) {
+            target.addAll(source.subList(0, remaining));
+        } else {
+            target.addAll(source);
+        }
+    }
+
     public boolean deleteMessage(String protocol, String destination, String messageId) {
-        if (protocol == null
-                || destination == null
-                || destination.isBlank()
-                || messageId == null
-                || messageId.isBlank()) {
+        if (isBlank(protocol) || isBlank(destination) || isBlank(messageId)) {
             return false;
         }
         String proto = protocol.toLowerCase(Locale.ROOT);
@@ -416,7 +420,7 @@ public class AsyncEngine implements AutoCloseable {
     }
 
     public void purgeDestination(String protocol, String destination) {
-        if (protocol == null || destination == null || destination.isBlank()) {
+        if (isBlank(protocol) || isBlank(destination)) {
             return;
         }
         String proto = protocol.toLowerCase(Locale.ROOT);
@@ -426,11 +430,19 @@ public class AsyncEngine implements AutoCloseable {
     }
 
     public boolean publishMessage(String protocol, String destination, AsyncMessage msg) {
-        if (protocol == null || destination == null || destination.isBlank() || msg == null) {
+        if (protocol == null || isBlank(destination) || msg == null) {
             return false;
         }
-        String proto = normalizePublishProtocol(protocol);
+        String proto = InboundRoutingRules.normalizePublishProtocol(protocol);
         AsyncMessage canonical = normalizeMessage(proto, destination, msg);
+        boolean published = dispatchToAdaptersAndPublishers(proto, destination, canonical);
+        if (published) {
+            recordPublishedEvent(destination, canonical);
+        }
+        return published;
+    }
+
+    private boolean dispatchToAdaptersAndPublishers(String proto, String destination, AsyncMessage canonical) {
         boolean published = false;
         for (DestinationProvider adapter : resolveAdapters(proto)) {
             if (adapter.publishMessage(destination, canonical)) {
@@ -442,9 +454,6 @@ public class AsyncEngine implements AutoCloseable {
             pub.accept(destination, canonical);
             published = true;
         }
-        if (published) {
-            recordPublishedEvent(destination, canonical);
-        }
         return published;
     }
 
@@ -455,13 +464,12 @@ public class AsyncEngine implements AutoCloseable {
     }
 
     public void publish(String destination, AsyncMessage message) {
-        if (destination == null || destination.isBlank() || message == null) {
+        if (isBlank(destination) || message == null) {
             return;
         }
-        String proto = normalizePublishProtocol(message.protocol());
+        String proto = InboundRoutingRules.normalizePublishProtocol(Objects.requireNonNullElse(message.protocol(), ""));
         if (!publishMessage(proto, destination, message)) {
-            String fallbackProto =
-                    (message.protocol() != null && !message.protocol().isBlank()) ? message.protocol() : "in-memory";
+            String fallbackProto = !isBlank(message.protocol()) ? message.protocol() : "in-memory";
             AsyncMessage fallback = normalizeMessage(fallbackProto, destination, message);
             testBroker.send(destination, fallback);
             recordPublishedEvent(destination, fallback);
@@ -471,15 +479,8 @@ public class AsyncEngine implements AutoCloseable {
     private void recordPublishedEvent(String destination, AsyncMessage message) {
         messagesProduced.incrementAndGet();
         ServeEvent se = AsyncServeEventMediation.fromAsyncMessage(
-                message, 200, "{\"status\":\"PUBLISHED\",\"destination\":\"" + destination + "\"}", null, null);
+                message, 200, InboundRoutingRules.formatPublishedBody(destination), null, null);
         recordServeEvent(se);
-    }
-
-    private static String normalizePublishProtocol(String protocol) {
-        if (protocol == null || protocol.isBlank() || "async".equalsIgnoreCase(protocol)) {
-            return "in-memory";
-        }
-        return protocol.toLowerCase(Locale.ROOT);
     }
 
     private static AsyncMessage normalizeMessage(String protocol, String destination, AsyncMessage msg) {
@@ -526,12 +527,12 @@ public class AsyncEngine implements AutoCloseable {
         Map<String, Object> asyncMap = new LinkedHashMap<>();
         asyncMap.put("mode", "mock");
         asyncMap.put("protocol", "in-memory");
-        if (channel != null && !channel.isBlank()) {
+        if (!isBlank(channel)) {
             asyncMap.put("channel", channel);
         }
         StubMapping mapping = WireMock.post(WireMock.urlMatching("/__async/.*"))
                 .withName("async-mock:" + payloadKeyword)
-                .atPriority(5)
+                .atPriority(InboundRoutingRules.DEFAULT_STUB_PRIORITY)
                 .withRequestBody(WireMock.containing(payloadKeyword))
                 .willReturn(WireMock.aResponse().withStatus(200).withBody(replyPayload))
                 .withMetadata(Map.of("async", Collections.unmodifiableMap(asyncMap)))
@@ -542,7 +543,7 @@ public class AsyncEngine implements AutoCloseable {
 
     public StubMapping addBridgeRule(
             String name, int priority, String channelPattern, String proxyBroker, String proxyChannel) {
-        if (channelPattern == null || channelPattern.isBlank()) {
+        if (isBlank(channelPattern)) {
             return null;
         }
         Pattern.compile(channelPattern);
@@ -566,51 +567,50 @@ public class AsyncEngine implements AutoCloseable {
         return mapping;
     }
 
-    /**
-     * Spawns a virtual-thread consumer loop continuously polling {@code channel} and dispatching
-     * received messages to the specified handler.
-     */
     public Thread subscribe(String channel, Consumer<AsyncMessage> consumer) {
         Objects.requireNonNull(channel, "channel must not be null");
         Objects.requireNonNull(consumer, "consumer must not be null");
-
-        Thread t = Thread.ofVirtual().name("async-subscriber-" + channel).start(() -> {
-            while (running.get() && !Thread.currentThread().isInterrupted()) {
-                AsyncMessage msg = testBroker.poll(channel);
-                if (msg != null) {
-                    mediateInboundMessage(msg, false, "CONSUMED");
-                    try {
-                        consumer.accept(msg);
-                    } catch (Exception e) {
-                        LOG.error(
-                                "[ASYNC-ENGINE] Subscriber error on channel {}: {}",
-                                sanitizeForLog(channel),
-                                sanitizeForLog(e.getMessage()),
-                                e);
-                    }
-                } else {
-                    try {
-                        Thread.sleep(10);
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        break;
-                    }
-                }
-            }
-        });
+        Thread t = Thread.ofVirtual()
+                .name("async-subscriber-" + channel)
+                .start(() -> runSubscriptionLoop(channel, consumer));
         activeSubscriptions.add(t);
         return t;
     }
 
-    /**
-     * Pulls the next message from the test broker and evaluates active WireMock {@link StubMapping}s
-     * declaring {@code metadata.async} in ascending priority order (honoring {@code priority <= 100}
-     * and skipping parked stubs with priority {@code > 100}). Unmatched messages fall back to default
-     * upstream proxy forwarding.
-     *
-     * @param channel channel name to process
-     * @return true if a message was processed, false if the queue was empty
-     */
+    private void runSubscriptionLoop(String channel, Consumer<AsyncMessage> consumer) {
+        while (running.get() && !Thread.currentThread().isInterrupted()) {
+            AsyncMessage msg = testBroker.poll(channel);
+            if (msg != null) {
+                mediateInboundMessage(msg, false, "CONSUMED");
+                invokeSubscriberSafely(channel, consumer, msg);
+            } else if (!sleepQuietly(10)) {
+                break;
+            }
+        }
+    }
+
+    private void invokeSubscriberSafely(String channel, Consumer<AsyncMessage> consumer, AsyncMessage msg) {
+        try {
+            consumer.accept(msg);
+        } catch (Exception e) {
+            LOG.error(
+                    "[ASYNC-ENGINE] Subscriber error on channel {}: {}",
+                    sanitizeForLog(channel),
+                    sanitizeForLog(e.getMessage()),
+                    e);
+        }
+    }
+
+    private static boolean sleepQuietly(long millis) {
+        try {
+            Thread.sleep(millis);
+            return true;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
     public boolean processInbound(String channel) {
         AsyncMessage msg = testBroker.poll(channel);
         if (msg == null) {
@@ -620,123 +620,127 @@ public class AsyncEngine implements AutoCloseable {
         return true;
     }
 
-    /**
-     * Unified inbound mediation entry point for wire servers (Kafka, AMQP), queue subscriptions,
-     * and {@link #processInbound(String)}.
-     *
-     * @return {@code true} if an async stub or bridge rule (or default upstream fallback) handled the message
-     */
     private boolean mediateInboundMessage(
             AsyncMessage msg, boolean fallbackToDefaultUpstream, String defaultAckStatus) {
         String channel = Objects.requireNonNullElse(msg.destination(), "");
         messagesConsumed.incrementAndGet();
+        ImmutableRequest syntheticRequest = AsyncServeEventMediation.buildSyntheticRequest(msg);
 
-        ImmutableRequest syntheticRequest = AsyncServeEventMediation.buildSyntheticRequest(
-                msg.protocol(),
-                channel,
-                msg.id(),
-                msg.key(),
-                msg.correlationId(),
-                msg.replyTo(),
-                msg.headers(),
-                msg.payload());
-
-        List<StubMapping> candidates = stubStore
-                .getAll()
-                .filter(s -> s != null && (s.getPriority() == null || s.getPriority() <= 100))
-                .filter(s -> AsyncMetadata.from(s.getMetadata()).isPresent())
-                .sorted(Comparator.comparingInt((StubMapping s) -> s.getPriority() != null ? s.getPriority() : 5)
-                        .thenComparingInt(s -> AsyncMetadata.from(s.getMetadata())
-                                .map(m -> m.mode() == AsyncMode.MOCK ? 0 : 1)
-                                .orElse(2)))
-                .toList();
-
-        for (StubMapping stub : candidates) {
+        for (StubMapping stub : findSortedAsyncStubs()) {
             AsyncMetadata meta = AsyncMetadata.from(stub.getMetadata()).orElseThrow();
-            if (!isAsyncRoutableStub(stub, meta)
-                    || !matchesCommonCriteria(stub, meta, channel, msg, syntheticRequest)) {
-                continue;
-            }
-            if (meta.mode() == AsyncMode.PROXY) {
-                String patternStr = !meta.channelPattern().isBlank()
-                        ? meta.channelPattern()
-                        : (!meta.channel().isBlank() ? Pattern.quote(meta.channel()) : "");
-                if (patternStr.isBlank()) {
-                    continue;
-                }
-                Matcher matcher = Pattern.compile(patternStr).matcher(channel);
-                if (matcher.matches()) {
-                    String targetChannel =
-                            meta.proxyChannel().isEmpty() ? channel : matcher.replaceAll(meta.proxyChannel());
-                    String targetBroker = meta.proxyBroker();
-                    AsyncMessage forwarded = msg.destination().equals(targetChannel)
-                            ? msg
-                            : AsyncMessage.builder()
-                                    .id(msg.id())
-                                    .correlationId(msg.correlationId())
-                                    .replyTo(msg.replyTo())
-                                    .destination(targetChannel)
-                                    .protocol(msg.protocol())
-                                    .key(msg.key())
-                                    .payload(msg.payload())
-                                    .headers(msg.headers())
-                                    .timestamp(msg.timestamp())
-                                    .build();
-                    String ruleName =
-                            stub.getName() != null && !stub.getName().isBlank() ? stub.getName() : "BridgeRule";
-                    forwardUpstreamOrRecord502(ruleName, channel, targetBroker, targetChannel, forwarded, stub);
-                    return true;
-                }
-            } else if (matchesMockChannelAndUrl(stub, meta, channel, syntheticRequest)) {
-                String replyBody = resolveMockReplyBody(stub, meta);
-                int status = stub.getResponse() != null && stub.getResponse().getStatus() > 0
-                        ? stub.getResponse().getStatus()
-                        : 200;
-                ServeEvent se = AsyncServeEventMediation.buildServeEvent(
-                        msg.protocol(),
-                        channel,
-                        msg.id(),
-                        msg.key(),
-                        msg.correlationId(),
-                        msg.replyTo(),
-                        msg.headers(),
-                        msg.payload(),
-                        status,
-                        replyBody,
-                        null,
-                        null,
-                        stub);
-                recordServeEvent(se);
-                deliverMockReply(msg, replyBody);
-                dispatchInboundTriggers(meta);
+            if (tryMediateWithStub(stub, meta, channel, msg, syntheticRequest)) {
                 return true;
             }
         }
-
         if (fallbackToDefaultUpstream) {
             forwardUpstreamOrRecord502("default", channel, "", channel, msg, null);
             return true;
         }
-
-        String safeProtocol = (msg.protocol() != null && !msg.protocol().isBlank()) ? msg.protocol() : "async";
-        ServeEvent se = AsyncServeEventMediation.fromAsyncMessage(
-                msg,
-                200,
-                "{\"status\":\"" + defaultAckStatus + "\",\"protocol\":\"" + safeProtocol + "\",\"destination\":\""
-                        + channel + "\"}",
-                null,
-                null);
-        recordServeEvent(se);
+        recordUnmatchedAck(msg, channel, defaultAckStatus);
         return false;
     }
 
+    private List<StubMapping> findSortedAsyncStubs() {
+        return stubStore
+                .getAll()
+                .filter(AsyncEngine::isActiveAsyncStub)
+                .sorted(Comparator.comparingInt(AsyncEngine::stubPriority).thenComparingInt(AsyncEngine::stubModeOrder))
+                .toList();
+    }
+
+    private static boolean isActiveAsyncStub(StubMapping stub) {
+        return stub != null
+                && (stub.getPriority() == null || stub.getPriority() <= InboundRoutingRules.MAX_ACTIVE_STUB_PRIORITY)
+                && AsyncMetadata.from(stub.getMetadata()).isPresent();
+    }
+
+    private static int stubPriority(StubMapping stub) {
+        return stub.getPriority() != null ? stub.getPriority() : InboundRoutingRules.DEFAULT_STUB_PRIORITY;
+    }
+
+    private static int stubModeOrder(StubMapping stub) {
+        return AsyncMetadata.from(stub.getMetadata())
+                .map(m -> m.mode() == AsyncMode.MOCK ? 0 : 1)
+                .orElse(2);
+    }
+
+    private boolean tryMediateWithStub(
+            StubMapping stub, AsyncMetadata meta, String channel, AsyncMessage msg, ImmutableRequest syntheticRequest) {
+        if (!isAsyncRoutableStub(stub, meta) || !matchesCommonCriteria(stub, meta, channel, msg, syntheticRequest)) {
+            return false;
+        }
+        if (meta.mode() == AsyncMode.PROXY) {
+            return tryMediateProxyStub(stub, meta, channel, msg);
+        }
+        if (matchesMockChannelAndUrl(stub, meta, channel, syntheticRequest)) {
+            executeMockStub(stub, meta, channel, msg);
+            return true;
+        }
+        return false;
+    }
+
+    private boolean tryMediateProxyStub(StubMapping stub, AsyncMetadata meta, String channel, AsyncMessage msg) {
+        Optional<String> targetChannelOpt = InboundRoutingRules.resolveProxyTargetChannel(
+                channel, meta.channelPattern(), meta.channel(), meta.proxyChannel());
+        if (targetChannelOpt.isEmpty()) {
+            return false;
+        }
+        String targetChannel = targetChannelOpt.get();
+        AsyncMessage forwarded = rewriteDestinationIfNeeded(msg, targetChannel);
+        String ruleName = !isBlank(stub.getName()) ? stub.getName() : "BridgeRule";
+        forwardUpstreamOrRecord502(ruleName, channel, meta.proxyBroker(), targetChannel, forwarded, stub);
+        return true;
+    }
+
+    private static AsyncMessage rewriteDestinationIfNeeded(AsyncMessage msg, String targetChannel) {
+        if (msg.destination().equals(targetChannel)) {
+            return msg;
+        }
+        return AsyncMessage.builder()
+                .id(msg.id())
+                .correlationId(msg.correlationId())
+                .replyTo(msg.replyTo())
+                .destination(targetChannel)
+                .protocol(msg.protocol())
+                .key(msg.key())
+                .payload(msg.payload())
+                .headers(msg.headers())
+                .timestamp(msg.timestamp())
+                .build();
+    }
+
+    private void executeMockStub(StubMapping stub, AsyncMetadata meta, String channel, AsyncMessage msg) {
+        String replyBody = resolveMockReplyBody(stub, meta);
+        int status = resolveMockStatus(stub);
+        SyntheticRequestSpec spec = AsyncServeEventMediation.toRequestSpec(msg, channel);
+        SyntheticMediationEnvelope envelope =
+                new SyntheticMediationEnvelope(spec, new MediationOutcome.Direct(status, replyBody));
+        recordServeEvent(AsyncServeEventMediation.buildServeEvent(envelope, stub));
+        deliverMockReply(msg, replyBody);
+        dispatchInboundTriggers(meta);
+    }
+
+    private static int resolveMockStatus(StubMapping stub) {
+        return stub.getResponse() != null && stub.getResponse().getStatus() > 0
+                ? stub.getResponse().getStatus()
+                : 200;
+    }
+
+    private void recordUnmatchedAck(AsyncMessage msg, String channel, String defaultAckStatus) {
+        String ackBody = InboundRoutingRules.formatAckBody(
+                defaultAckStatus, Objects.requireNonNullElse(msg.protocol(), ""), channel);
+        ServeEvent se = AsyncServeEventMediation.fromAsyncMessage(msg, 200, ackBody, null, null);
+        recordServeEvent(se);
+    }
+
     private void deliverMockReply(AsyncMessage requestMsg, String replyBody) {
-        if (requestMsg.replyTo() == null || requestMsg.replyTo().isBlank()) {
+        if (isBlank(requestMsg.replyTo())) {
             return;
         }
-        String proto = normalizePublishProtocol(requestMsg.protocol());
+        String proto =
+                InboundRoutingRules.normalizePublishProtocol(Objects.requireNonNullElse(requestMsg.protocol(), ""));
         Map<String, String> replyHeaders = new LinkedHashMap<>();
-        if (requestMsg.correlationId() != null && !requestMsg.correlationId().isBlank()) {
+        if (!isBlank(requestMsg.correlationId())) {
             replyHeaders.put("x-correlation-id", requestMsg.correlationId());
         }
         AsyncMessage reply = AsyncMessage.builder()
@@ -748,16 +752,18 @@ public class AsyncEngine implements AutoCloseable {
                 .payload(replyBody)
                 .build();
         messagesProduced.incrementAndGet();
-        boolean delivered = false;
-        for (DestinationProvider adapter : resolveAdapters(proto)) {
-            if (adapter.publishMessage(requestMsg.replyTo(), reply)) {
-                delivered = true;
-                break;
-            }
-        }
-        if (!delivered) {
+        if (!deliverViaAdapters(proto, requestMsg.replyTo(), reply)) {
             testBroker.send(requestMsg.replyTo(), reply);
         }
+    }
+
+    private boolean deliverViaAdapters(String proto, String destination, AsyncMessage reply) {
+        for (DestinationProvider adapter : resolveAdapters(proto)) {
+            if (adapter.publishMessage(destination, reply)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void dispatchInboundTriggers(AsyncMetadata meta) {
@@ -790,12 +796,10 @@ public class AsyncEngine implements AutoCloseable {
     }
 
     private static boolean isAsyncRoutableStub(StubMapping stub, AsyncMetadata meta) {
-        if (meta.mode() == AsyncMode.PROXY
+        return meta.mode() == AsyncMode.PROXY
                 || !meta.channel().isBlank()
-                || !meta.channelPattern().isBlank()) {
-            return true;
-        }
-        return isAsyncUrl(stub.getRequest());
+                || !meta.channelPattern().isBlank()
+                || isAsyncUrl(stub.getRequest());
     }
 
     private static boolean isAsyncUrl(RequestPattern req) {
@@ -809,7 +813,7 @@ public class AsyncEngine implements AutoCloseable {
     }
 
     private static boolean startsWithAsyncPrefix(String url) {
-        return url != null && url.startsWith("/__async/");
+        return url != null && InboundRoutingRules.isAsyncUrlPath(url);
     }
 
     private static boolean matchesCommonCriteria(
@@ -826,20 +830,19 @@ public class AsyncEngine implements AutoCloseable {
         if (!meta.channelPattern().isBlank() && !Pattern.matches(meta.channelPattern(), channel)) {
             return false;
         }
-        RequestPattern req = stub.getRequest();
-        if (meta.channel().isBlank() && meta.channelPattern().isBlank() && req != null) {
-            String exactUrl = req.getUrl() != null ? req.getUrl() : req.getUrlPath();
-            if (exactUrl != null
-                    && !exactUrl.equals(syntheticRequest.getUrl())
-                    && !exactUrl.equals("/__async/" + channel)) {
-                return false;
-            }
-            String urlPattern = req.getUrlPattern() != null ? req.getUrlPattern() : req.getUrlPathPattern();
-            if (urlPattern != null && !Pattern.matches(urlPattern, syntheticRequest.getUrl())) {
-                return false;
-            }
+        if (!meta.channel().isBlank() || !meta.channelPattern().isBlank() || stub.getRequest() == null) {
+            return true;
         }
-        return true;
+        return matchesRequestUrl(stub.getRequest(), channel, syntheticRequest.getUrl());
+    }
+
+    private static boolean matchesRequestUrl(RequestPattern req, String channel, String syntheticUrl) {
+        String exactUrl = req.getUrl() != null ? req.getUrl() : req.getUrlPath();
+        if (exactUrl != null && !exactUrl.equals(syntheticUrl) && !exactUrl.equals("/__async/" + channel)) {
+            return false;
+        }
+        String urlPattern = req.getUrlPattern() != null ? req.getUrlPattern() : req.getUrlPathPattern();
+        return urlPattern == null || Pattern.matches(urlPattern, syntheticUrl);
     }
 
     private static boolean matchesRequestHeaders(RequestPattern req, ImmutableRequest syntheticRequest) {
@@ -857,13 +860,14 @@ public class AsyncEngine implements AutoCloseable {
 
     private static boolean matchesRequestBody(RequestPattern req, String payload) {
         List<ContentPattern<?>> bodyPatterns = req != null ? req.getBodyPatterns() : null;
-        if (bodyPatterns != null && !bodyPatterns.isEmpty()) {
-            String safePayload = Objects.requireNonNullElse(payload, "");
-            for (ContentPattern<?> pattern : bodyPatterns) {
-                if (pattern instanceof StringValuePattern stringPattern
-                        && !stringPattern.match(safePayload).isExactMatch()) {
-                    return false;
-                }
+        if (bodyPatterns == null || bodyPatterns.isEmpty()) {
+            return true;
+        }
+        String safePayload = Objects.requireNonNullElse(payload, "");
+        for (ContentPattern<?> pattern : bodyPatterns) {
+            if (pattern instanceof StringValuePattern stringPattern
+                    && !stringPattern.match(safePayload).isExactMatch()) {
+                return false;
             }
         }
         return true;
@@ -886,113 +890,92 @@ public class AsyncEngine implements AutoCloseable {
             String targetChannel,
             AsyncMessage forwarded,
             StubMapping matchedStub) {
-        String brokerLabel = (targetBroker == null || targetBroker.isEmpty()) ? "upstream" : targetBroker;
-        String proxiedTarget = brokerLabel + "/" + targetChannel;
-
-        if (targetChannel.contains("MISSING") || brokerLabel.contains("unreachable")) {
-            recordUpstream502(
-                    ruleName,
-                    sourceChannel,
-                    brokerLabel,
-                    targetChannel,
-                    proxiedTarget,
-                    forwarded,
-                    matchedStub,
-                    "Target queue not found or broker unreachable");
-            return;
+        UpstreamForwardPlan plan = InboundRoutingRules.planUpstreamForward(
+                Objects.requireNonNullElse(targetBroker, ""), Objects.requireNonNullElse(targetChannel, ""));
+        switch (plan) {
+            case UpstreamForwardPlan.RejectUnreachable reject -> recordUpstream502(
+                    ruleName, sourceChannel, reject, forwarded, matchedStub, reject.errorDetail());
+            case UpstreamForwardPlan.Dispatch dispatch -> executeUpstreamDispatch(
+                    ruleName, sourceChannel, dispatch, forwarded, matchedStub);
         }
+    }
 
+    private void executeUpstreamDispatch(
+            String ruleName,
+            String sourceChannel,
+            UpstreamForwardPlan.Dispatch dispatch,
+            AsyncMessage forwarded,
+            StubMapping matchedStub) {
         try {
-            MessageBroker resolvedBroker = resolveUpstreamBroker(targetBroker);
-            resolvedBroker.send(targetChannel, forwarded);
+            MessageBroker resolvedBroker = resolveUpstreamBroker(dispatch.targetBroker());
+            resolvedBroker.send(dispatch.targetChannel(), forwarded);
             messagesProxied.incrementAndGet();
-            ServeEvent se = AsyncServeEventMediation.buildServeEvent(
-                    forwarded.protocol(),
-                    sourceChannel,
-                    forwarded.id(),
-                    forwarded.key(),
-                    forwarded.correlationId(),
-                    forwarded.replyTo(),
-                    forwarded.headers(),
-                    forwarded.payload(),
-                    200,
-                    "{\"status\":\"BRIDGED\",\"destination\":\"" + targetChannel + "\"}",
-                    proxiedTarget,
-                    null,
-                    matchedStub);
-            recordServeEvent(se);
+            SyntheticRequestSpec spec = AsyncServeEventMediation.toRequestSpec(forwarded, sourceChannel);
+            MediationOutcome outcome = new MediationOutcome.Bridged(
+                    200, InboundRoutingRules.formatBridgedBody(dispatch.targetChannel()), dispatch.proxiedTarget());
+            recordServeEvent(AsyncServeEventMediation.buildServeEvent(
+                    new SyntheticMediationEnvelope(spec, outcome), matchedStub));
         } catch (RuntimeException e) {
             String safeErr = Objects.toString(e.getMessage(), e.getClass().getSimpleName())
                     .replaceAll("[\r\n\"]", "");
-            recordUpstream502(
-                    ruleName,
-                    sourceChannel,
-                    brokerLabel,
-                    targetChannel,
-                    proxiedTarget,
-                    forwarded,
-                    matchedStub,
-                    safeErr);
+            recordUpstream502(ruleName, sourceChannel, dispatch, forwarded, matchedStub, safeErr);
         }
     }
 
     private MessageBroker resolveUpstreamBroker(String targetBroker) {
-        if (targetBroker != null && !targetBroker.isBlank()) {
-            AsyncBrokerRegistry registry = brokerRegistry;
-            if (registry != null) {
-                Optional<MessageBroker> byId = registry.getOrCreateBroker(targetBroker);
-                if (byId.isPresent()) {
-                    return byId.get();
-                }
-                for (BrokerConnection conn : registry.listConnections()) {
-                    if (targetBroker.equals(conn.name()) || targetBroker.equals(conn.endpoint())) {
-                        Optional<MessageBroker> byAlias = registry.getOrCreateBroker(conn.id());
-                        if (byAlias.isPresent()) {
-                            return byAlias.get();
-                        }
-                    }
-                }
-            }
-            if (usingDefaultUpstreamBroker) {
-                throw new IllegalStateException(
-                        "Unknown proxyBroker '" + sanitizeForLog(targetBroker) + "': not found in AsyncBrokerRegistry");
-            }
+        if (isBlank(targetBroker)) {
+            return upstreamBroker;
+        }
+        Optional<MessageBroker> registered = findRegisteredBroker(targetBroker);
+        if (registered.isPresent()) {
+            return registered.get();
+        }
+        if (usingDefaultUpstreamBroker) {
+            throw new IllegalStateException(
+                    "Unknown proxyBroker '" + sanitizeForLog(targetBroker) + "': not found in AsyncBrokerRegistry");
         }
         return upstreamBroker;
+    }
+
+    private Optional<MessageBroker> findRegisteredBroker(String targetBroker) {
+        AsyncBrokerRegistry registry = brokerRegistry;
+        if (registry == null) {
+            return Optional.empty();
+        }
+        Optional<MessageBroker> byId = registry.getOrCreateBroker(targetBroker);
+        if (byId.isPresent()) {
+            return byId;
+        }
+        for (BrokerConnection conn : registry.listConnections()) {
+            if (targetBroker.equals(conn.name()) || targetBroker.equals(conn.endpoint())) {
+                Optional<MessageBroker> byAlias = registry.getOrCreateBroker(conn.id());
+                if (byAlias.isPresent()) {
+                    return byAlias;
+                }
+            }
+        }
+        return Optional.empty();
     }
 
     private void recordUpstream502(
             String ruleName,
             String sourceChannel,
-            String brokerLabel,
-            String targetChannel,
-            String proxiedTarget,
+            UpstreamForwardPlan plan,
             AsyncMessage msg,
             StubMapping matchedStub,
             String errorDetail) {
-        String errorBody = "{\"error\":\"ASYNC_PROXY_ERROR\",\"status\":502,\"targetChannel\":\"" + targetChannel
-                + "\",\"targetBroker\":\"" + brokerLabel + "\",\"detail\":\"" + errorDetail + "\"}";
-        ServeEvent se = AsyncServeEventMediation.buildServeEvent(
-                msg.protocol(),
-                sourceChannel,
-                msg.id(),
-                msg.key(),
-                msg.correlationId(),
-                msg.replyTo(),
-                msg.headers(),
-                msg.payload(),
-                502,
-                errorBody,
-                proxiedTarget,
-                errorDetail,
-                matchedStub);
-        recordServeEvent(se);
+        String errorBody =
+                InboundRoutingRules.formatProxyErrorBody(plan.targetChannel(), plan.brokerLabel(), errorDetail);
+        SyntheticRequestSpec spec = AsyncServeEventMediation.toRequestSpec(msg, sourceChannel);
+        MediationOutcome outcome = MediationOutcome.ProxyError.badGateway(plan.proxiedTarget(), errorDetail, errorBody);
+        recordServeEvent(
+                AsyncServeEventMediation.buildServeEvent(new SyntheticMediationEnvelope(spec, outcome), matchedStub));
         proxyErrors.incrementAndGet();
         LOG.error(
                 "[ASYNC-PROXY-ERROR] Bridge [{}] failed forwarding [{}] to [{}]: {}",
                 sanitizeForLog(ruleName),
-                sanitizeForLog(targetChannel),
-                sanitizeForLog(brokerLabel),
+                sanitizeForLog(plan.targetChannel()),
+                sanitizeForLog(plan.brokerLabel()),
                 sanitizeForLog(errorDetail));
     }
 
@@ -1001,33 +984,34 @@ public class AsyncEngine implements AutoCloseable {
         if (reply == null) {
             return false;
         }
-
-        if (originalMatchKeyword != null && !originalMatchKeyword.isBlank()) {
-            String stubName = "async-harvested:" + originalMatchKeyword;
-            stubStore
-                    .getAll()
-                    .filter(s -> s != null && stubName.equals(s.getName()))
-                    .toList()
-                    .forEach(stubStore::remove);
-            StubMapping harvested = WireMock.post(WireMock.urlMatching("/__async/.*"))
-                    .withName(stubName)
-                    .atPriority(5)
-                    .withRequestBody(WireMock.containing(originalMatchKeyword))
-                    .willReturn(WireMock.aResponse()
-                            .withStatus(200)
-                            .withBody(Objects.requireNonNullElse(reply.payload(), "")))
-                    .withMetadata(Map.of(
-                            "async", Map.of("mode", "mock", "harvested", true, "matchKeyword", originalMatchKeyword)))
-                    .build();
-            stubStore.add(harvested);
+        if (!isBlank(originalMatchKeyword)) {
+            harvestReplyStub(originalMatchKeyword, reply);
         }
-
         messagesConsumed.incrementAndGet();
         ServeEvent se = AsyncServeEventMediation.fromAsyncMessage(
-                reply, 200, "{\"status\":\"REPLY_FORWARDED\",\"destination\":\"" + replyChannel + "\"}", null, null);
+                reply, 200, InboundRoutingRules.formatReplyForwardedBody(replyChannel), null, null);
         recordServeEvent(se);
         testBroker.send(replyChannel, reply);
         return true;
+    }
+
+    private void harvestReplyStub(String originalMatchKeyword, AsyncMessage reply) {
+        String stubName = "async-harvested:" + originalMatchKeyword;
+        stubStore
+                .getAll()
+                .filter(s -> s != null && stubName.equals(s.getName()))
+                .toList()
+                .forEach(stubStore::remove);
+        StubMapping harvested = WireMock.post(WireMock.urlMatching("/__async/.*"))
+                .withName(stubName)
+                .atPriority(InboundRoutingRules.DEFAULT_STUB_PRIORITY)
+                .withRequestBody(WireMock.containing(originalMatchKeyword))
+                .willReturn(
+                        WireMock.aResponse().withStatus(200).withBody(Objects.requireNonNullElse(reply.payload(), "")))
+                .withMetadata(Map.of(
+                        "async", Map.of("mode", "mock", "harvested", true, "matchKeyword", originalMatchKeyword)))
+                .build();
+        stubStore.add(harvested);
     }
 
     public long getMessagesConsumed() {
@@ -1106,6 +1090,10 @@ public class AsyncEngine implements AutoCloseable {
                 LOG.debug("[ASYNC-ENGINE] Error closing message broker: {}", sanitizeForLog(e.getMessage()));
             }
         }
+    }
+
+    private static boolean isBlank(String value) {
+        return value == null || value.isBlank();
     }
 
     private static String sanitizeForLog(String value) {

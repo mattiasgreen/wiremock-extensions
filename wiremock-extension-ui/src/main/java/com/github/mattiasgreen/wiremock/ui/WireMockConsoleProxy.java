@@ -8,6 +8,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.URI;
+import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -15,9 +16,14 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
-import java.util.*;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.Executors;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Headless, zero-dependency reverse proxy &amp; asset server for WireMock Console UI.
@@ -25,14 +31,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * <p>Serves the official Vanilla JS Web UI at {@code /__admin/ui/}, and transparently forwards
  * all other administrative and application requests to the target WireMock instance.
  *
- * <p>Supports per-request dynamic routing via standard HTTP headers:
- * <ul>
- *   <li>{@code X-Forwarded-Host}: Remote WireMock host and optional port (e.g. {@code staging.corp:8443}).</li>
- *   <li>{@code X-Forwarded-Proto}: Remote scheme ({@code http} or {@code https}, defaults to {@code http}).</li>
- *   <li>{@code X-Forwarded-Prefix}: Optional base path prefix (e.g. {@code /test-envs/env123/wiremock}).</li>
- * </ul>
- *
- * <p>Outputs the local browser URL to stdout upon startup:
+ * <p>Self-contained JDK 21 source file supporting JEP 330 direct launch:
  * <pre>{@code
  * java WireMockConsoleProxy.java [default-target-url] [local-port]
  * }</pre>
@@ -41,12 +40,6 @@ public final class WireMockConsoleProxy {
 
     public static final String DEFAULT_TARGET_URL = "http://localhost:8080";
     public static final int DEFAULT_LOCAL_PORT = 19840;
-
-    private static final List<String> DEV_ROOT_CANDIDATES = List.of(
-            System.getProperty("wiremock.ui.dev.staticDir", ""),
-            "wiremock-extension-ui/src/main/resources",
-            "../wiremock-extension-ui/src/main/resources",
-            "src/main/resources");
 
     private static final Set<String> HOP_BY_HOP_HEADERS = Set.of(
             "connection",
@@ -63,12 +56,45 @@ public final class WireMockConsoleProxy {
     private static final Set<String> PROXY_ROUTING_HEADERS =
             Set.of("x-forwarded-host", "x-forwarded-proto", "x-forwarded-prefix");
 
-    private final HttpClient httpClient;
-    private final AtomicBoolean running = new AtomicBoolean(false);
-    private final String defaultTargetUrl;
+    /**
+     * Sealed lifecycle ADT for the embedded HTTP server.
+     * Eliminates impossible states such as {@code running == true} with a {@code null} server or port {@code 0}.
+     */
+    public sealed interface ProxyServerState permits ProxyServerState.Stopped, ProxyServerState.Running {
 
-    private HttpServer server;
-    private int localPort;
+        record Stopped() implements ProxyServerState {}
+
+        record Running(HttpServer server, int localPort) implements ProxyServerState {
+            public Running {
+                Objects.requireNonNull(server, "server must not be null");
+                if (localPort <= 0) {
+                    throw new IllegalArgumentException("localPort must be positive");
+                }
+            }
+        }
+
+        default boolean isRunning() {
+            return this instanceof Running;
+        }
+
+        default int portOrZero() {
+            return switch (this) {
+                case Stopped ignored -> 0;
+                case Running running -> running.localPort();
+            };
+        }
+    }
+
+    public record StaticAsset(
+            int status, String contentType, String cacheControl, String servedFrom, byte[] bodyBytes) {
+        public String bodyAsString() {
+            return bodyBytes != null ? new String(bodyBytes, StandardCharsets.UTF_8) : "";
+        }
+    }
+
+    private final HttpClient httpClient;
+    private final AtomicReference<ProxyServerState> serverState = new AtomicReference<>(new ProxyServerState.Stopped());
+    private final String defaultTargetUrl;
 
     public WireMockConsoleProxy() {
         this(DEFAULT_TARGET_URL);
@@ -79,7 +105,8 @@ public final class WireMockConsoleProxy {
     }
 
     public WireMockConsoleProxy(String defaultTargetUrl, int preferredPort) {
-        this.defaultTargetUrl = normalizeUrl(defaultTargetUrl != null ? defaultTargetUrl : DEFAULT_TARGET_URL);
+        this.defaultTargetUrl =
+                ProxyAssetSupport.normalizeUrl(defaultTargetUrl != null ? defaultTargetUrl : DEFAULT_TARGET_URL);
         this.httpClient = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(10))
                 .followRedirects(HttpClient.Redirect.NORMAL)
@@ -88,43 +115,51 @@ public final class WireMockConsoleProxy {
     }
 
     public synchronized void startServer(int preferredPort) {
-        if (running.get()) return;
-
-        int port = preferredPort > 0 ? preferredPort : DEFAULT_LOCAL_PORT;
-        HttpServer s;
-        try {
-            s = HttpServer.create(new InetSocketAddress("localhost", port), 0);
-        } catch (IOException ex) {
-            try {
-                s = HttpServer.create(new InetSocketAddress("localhost", 0), 0);
-            } catch (IOException e) {
-                throw new IllegalStateException("Failed to bind local HTTP server: " + e.getMessage(), e);
-            }
+        if (serverState.get().isRunning()) {
+            return;
         }
+        HttpServer server = bindHttpServer(preferredPort);
+        int boundPort = server.getAddress().getPort();
+        server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
+        server.createContext("/", new GatewayHandler());
+        server.start();
+        serverState.set(new ProxyServerState.Running(server, boundPort));
+    }
 
-        this.server = s;
-        this.localPort = server.getAddress().getPort();
-        this.server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
-        this.server.createContext("/", new GatewayHandler());
-        this.server.start();
-        this.running.set(true);
+    private static HttpServer bindHttpServer(int preferredPort) {
+        int port = preferredPort > 0 ? preferredPort : DEFAULT_LOCAL_PORT;
+        try {
+            return HttpServer.create(new InetSocketAddress("localhost", port), 0);
+        } catch (IOException ex) {
+            return bindEphemeralServer();
+        }
+    }
+
+    private static HttpServer bindEphemeralServer() {
+        try {
+            return HttpServer.create(new InetSocketAddress("localhost", 0), 0);
+        } catch (IOException e) {
+            throw new IllegalStateException("Failed to bind local HTTP server: " + e.getMessage(), e);
+        }
     }
 
     public synchronized void stop() {
-        if (!running.get()) return;
-        running.set(false);
-        if (server != null) {
-            server.stop(0);
-            server = null;
+        ProxyServerState previous = serverState.getAndSet(new ProxyServerState.Stopped());
+        if (previous instanceof ProxyServerState.Running running) {
+            running.server().stop(0);
         }
     }
 
+    public ProxyServerState getServerState() {
+        return serverState.get();
+    }
+
     public boolean isRunning() {
-        return running.get();
+        return serverState.get().isRunning();
     }
 
     public int getLocalPort() {
-        return localPort;
+        return serverState.get().portOrZero();
     }
 
     public String getLocalUiUrl() {
@@ -132,11 +167,12 @@ public final class WireMockConsoleProxy {
     }
 
     public String getLocalUiUrl(boolean includeTargetParams) {
+        int port = getLocalPort();
         if (!includeTargetParams || defaultTargetUrl == null || defaultTargetUrl.isBlank()) {
-            return "http://localhost:" + localPort + "/__admin/ui/";
+            return "http://localhost:" + port + "/__admin/ui/";
         }
-        return "http://localhost:" + localPort + "/__admin/ui/?wiremock="
-                + java.net.URLEncoder.encode(defaultTargetUrl, StandardCharsets.UTF_8)
+        return "http://localhost:" + port + "/__admin/ui/?wiremock="
+                + URLEncoder.encode(defaultTargetUrl, StandardCharsets.UTF_8)
                 + "&strategy=proxy";
     }
 
@@ -144,61 +180,50 @@ public final class WireMockConsoleProxy {
         return defaultTargetUrl;
     }
 
-    // =========================================================================
-    // Request Handling & Dynamic Proxying
-    // =========================================================================
+    public static StaticAsset loadStaticAsset(String resourcePath) {
+        return ProxyAssetSupport.loadStaticAsset(resourcePath);
+    }
+
+    public static String resolveVersionJson() {
+        return ProxyAssetSupport.resolveVersionJson();
+    }
 
     private class GatewayHandler implements HttpHandler {
         @Override
         public void handle(HttpExchange exchange) throws IOException {
             String path = exchange.getRequestURI().getPath();
-
-            // 1. Root redirect to /__admin/ui/
-            if (path.isEmpty()
-                    || "/".equals(path)
-                    || "/ui".equals(path)
-                    || "/ui/".equals(path)
-                    || "/__admin/ui".equals(path)) {
+            if (ProxyAssetSupport.isRootRedirectPath(path)) {
                 exchange.getResponseHeaders().set("Location", "/__admin/ui/");
                 exchange.sendResponseHeaders(302, -1);
                 exchange.close();
                 return;
             }
-
-            // 2. Static Web Assets: /__admin/ui/* (proxy backend version & journal APIs upstream)
-            if (path.startsWith("/__admin/ui/")
-                    && !"/__admin/ui/version".equals(path)
-                    && !path.startsWith("/__admin/ui/api/")) {
+            if (ProxyAssetSupport.isStaticUiAssetPath(path)) {
                 handleStaticAsset(exchange, path.substring("/__admin/ui".length()));
                 return;
             }
-
-            // 3. Proxy all other requests
             handleProxyRequest(exchange);
         }
     }
 
     private void handleStaticAsset(HttpExchange exchange, String subPath) throws IOException {
         addCorsHeaders(exchange);
-        if ("OPTIONS".equalsIgnoreCase(exchange.getRequestMethod())) {
-            exchange.sendResponseHeaders(204, -1);
-            exchange.close();
+        if (handleCorsPreflight(exchange)) {
             return;
         }
-
         String assetPath = (subPath == null || subPath.isEmpty() || "/".equals(subPath)) ? "/index.html" : subPath;
-
         if (assetPath.contains("..")) {
             sendError(exchange, 400, "Invalid asset path");
             return;
         }
+        writeStaticAssetResponse(exchange, loadStaticAsset("/ui" + assetPath));
+    }
 
-        StaticAsset asset = loadStaticAsset("/ui" + assetPath);
+    private static void writeStaticAssetResponse(HttpExchange exchange, StaticAsset asset) throws IOException {
         if (asset.status() != 200) {
             sendError(exchange, asset.status(), asset.bodyAsString());
             return;
         }
-
         exchange.getResponseHeaders().set("Content-Type", asset.contentType());
         exchange.getResponseHeaders().set("Cache-Control", asset.cacheControl());
         if (asset.servedFrom() != null) {
@@ -212,41 +237,59 @@ public final class WireMockConsoleProxy {
 
     private void handleProxyRequest(HttpExchange exchange) throws IOException {
         addCorsHeaders(exchange);
-        if ("OPTIONS".equalsIgnoreCase(exchange.getRequestMethod())) {
-            exchange.sendResponseHeaders(204, -1);
-            exchange.close();
+        if (handleCorsPreflight(exchange)) {
             return;
         }
+        String targetBase = ProxyAssetSupport.resolveTargetBase(exchange, defaultTargetUrl);
+        HttpRequest upstreamRequest = buildUpstreamRequest(exchange, targetBase);
+        forwardToUpstream(exchange, targetBase, upstreamRequest);
+    }
 
-        String targetBase = resolveTargetBase(exchange);
+    private static boolean handleCorsPreflight(HttpExchange exchange) throws IOException {
+        if (!"OPTIONS".equalsIgnoreCase(exchange.getRequestMethod())) {
+            return false;
+        }
+        exchange.sendResponseHeaders(204, -1);
+        exchange.close();
+        return true;
+    }
+
+    private static HttpRequest buildUpstreamRequest(HttpExchange exchange, String targetBase) throws IOException {
         String rawQuery = exchange.getRequestURI().getRawQuery();
         String fullPath = exchange.getRequestURI().getRawPath() + (rawQuery != null ? "?" + rawQuery : "");
-        URI targetUri = URI.create(targetBase + fullPath);
+        HttpRequest.Builder reqBuilder =
+                HttpRequest.newBuilder().uri(URI.create(targetBase + fullPath)).timeout(Duration.ofSeconds(30));
 
+        copyInboundHeaders(exchange, reqBuilder);
         byte[] requestBody = exchange.getRequestBody().readAllBytes();
+        applyRequestMethod(reqBuilder, exchange.getRequestMethod().toUpperCase(Locale.ROOT), requestBody);
+        return reqBuilder.build();
+    }
 
-        HttpRequest.Builder reqBuilder = HttpRequest.newBuilder().uri(targetUri).timeout(Duration.ofSeconds(30));
-
-        // Copy inbound headers (excluding hop-by-hop and proxy routing headers)
+    private static void copyInboundHeaders(HttpExchange exchange, HttpRequest.Builder reqBuilder) {
         for (Map.Entry<String, List<String>> header :
                 exchange.getRequestHeaders().entrySet()) {
-            String name = header.getKey().toLowerCase(Locale.ROOT);
-            if (!HOP_BY_HOP_HEADERS.contains(name) && !PROXY_ROUTING_HEADERS.contains(name)) {
-                for (String val : header.getValue()) {
-                    try {
-                        reqBuilder.header(header.getKey(), val);
-                    } catch (IllegalArgumentException ignored) {
-                        // Ignore restricted headers
-                    }
-                }
+            String lowerName = header.getKey().toLowerCase(Locale.ROOT);
+            if (!HOP_BY_HOP_HEADERS.contains(lowerName) && !PROXY_ROUTING_HEADERS.contains(lowerName)) {
+                addHeaderValues(reqBuilder, header.getKey(), header.getValue());
             }
         }
+    }
 
-        String method = exchange.getRequestMethod().toUpperCase(Locale.ROOT);
+    private static void addHeaderValues(HttpRequest.Builder reqBuilder, String name, List<String> values) {
+        for (String val : values) {
+            try {
+                reqBuilder.header(name, val);
+            } catch (IllegalArgumentException ignored) {
+                // Ignore restricted headers
+            }
+        }
+    }
+
+    private static void applyRequestMethod(HttpRequest.Builder reqBuilder, String method, byte[] requestBody) {
         HttpRequest.BodyPublisher publisher = (requestBody.length > 0)
                 ? HttpRequest.BodyPublishers.ofByteArray(requestBody)
                 : HttpRequest.BodyPublishers.noBody();
-
         switch (method) {
             case "GET" -> reqBuilder.GET();
             case "POST" -> reqBuilder.POST(publisher);
@@ -254,66 +297,48 @@ public final class WireMockConsoleProxy {
             case "DELETE" -> reqBuilder.DELETE();
             default -> reqBuilder.method(method, publisher);
         }
+    }
 
+    private void forwardToUpstream(HttpExchange exchange, String targetBase, HttpRequest upstreamRequest)
+            throws IOException {
         try {
-            HttpResponse<byte[]> response =
-                    httpClient.send(reqBuilder.build(), HttpResponse.BodyHandlers.ofByteArray());
-
-            // Copy outbound headers
-            for (Map.Entry<String, List<String>> header :
-                    response.headers().map().entrySet()) {
-                String name = header.getKey().toLowerCase(Locale.ROOT);
-                if (!HOP_BY_HOP_HEADERS.contains(name)) {
-                    for (String val : header.getValue()) {
-                        exchange.getResponseHeaders().add(header.getKey(), val);
-                    }
-                }
-            }
-
-            byte[] body = response.body();
-            exchange.sendResponseHeaders(response.statusCode(), body != null && body.length > 0 ? body.length : -1);
-            if (body != null && body.length > 0) {
-                try (OutputStream out = exchange.getResponseBody()) {
-                    out.write(body);
-                }
-            }
+            HttpResponse<byte[]> response = httpClient.send(upstreamRequest, HttpResponse.BodyHandlers.ofByteArray());
+            writeUpstreamResponse(exchange, response);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             sendError(exchange, 502, "Proxy request interrupted");
         } catch (Exception e) {
-            String sanitized = sanitizeError(e);
             sendError(
-                    exchange, 502, "Bad Gateway: Failed to connect to upstream " + targetBase + " (" + sanitized + ")");
+                    exchange,
+                    502,
+                    "Bad Gateway: Failed to connect to upstream "
+                            + targetBase
+                            + " ("
+                            + ProxyAssetSupport.sanitizeError(e)
+                            + ")");
         }
     }
 
-    private String resolveTargetBase(HttpExchange exchange) {
-        String forwardedHost = exchange.getRequestHeaders().getFirst("X-Forwarded-Host");
-        if (forwardedHost != null && !forwardedHost.isBlank()) {
-            String proto = exchange.getRequestHeaders().getFirst("X-Forwarded-Proto");
-            proto = (proto != null && !proto.isBlank()) ? proto.trim().toLowerCase(Locale.ROOT) : "http";
-
-            String prefix = exchange.getRequestHeaders().getFirst("X-Forwarded-Prefix");
-            prefix = (prefix != null) ? prefix.trim() : "";
-            while (prefix.endsWith("/")) {
-                prefix = prefix.substring(0, prefix.length() - 1);
+    private static void writeUpstreamResponse(HttpExchange exchange, HttpResponse<byte[]> response) throws IOException {
+        copyOutboundHeaders(exchange, response);
+        byte[] body = response.body();
+        boolean hasBody = body != null && body.length > 0;
+        exchange.sendResponseHeaders(response.statusCode(), hasBody ? body.length : -1);
+        if (hasBody) {
+            try (OutputStream out = exchange.getResponseBody()) {
+                out.write(body);
             }
-            if (!prefix.isEmpty() && !prefix.startsWith("/")) {
-                prefix = "/" + prefix;
-            }
-
-            String host = forwardedHost.trim();
-            while (host.endsWith("/")) {
-                host = host.substring(0, host.length() - 1);
-            }
-            // Strip any accidental scheme if passed in host
-            if (host.startsWith("http://")) host = host.substring("http://".length());
-            else if (host.startsWith("https://")) host = host.substring("https://".length());
-
-            return proto + "://" + host + prefix;
         }
+    }
 
-        return defaultTargetUrl;
+    private static void copyOutboundHeaders(HttpExchange exchange, HttpResponse<byte[]> response) {
+        for (Map.Entry<String, List<String>> header : response.headers().map().entrySet()) {
+            if (!HOP_BY_HOP_HEADERS.contains(header.getKey().toLowerCase(Locale.ROOT))) {
+                for (String val : header.getValue()) {
+                    exchange.getResponseHeaders().add(header.getKey(), val);
+                }
+            }
+        }
     }
 
     private static void addCorsHeaders(HttpExchange exchange) {
@@ -325,7 +350,7 @@ public final class WireMockConsoleProxy {
     }
 
     private static void sendError(HttpExchange exchange, int status, String message) throws IOException {
-        byte[] body = String.format("{\"error\":\"%s\"}", message).getBytes(StandardCharsets.UTF_8);
+        byte[] body = String.format(Locale.ROOT, "{\"error\":\"%s\"}", message).getBytes(StandardCharsets.UTF_8);
         exchange.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
         exchange.sendResponseHeaders(status, body.length);
         try (OutputStream out = exchange.getResponseBody()) {
@@ -333,109 +358,80 @@ public final class WireMockConsoleProxy {
         }
     }
 
-    public record StaticAsset(
-            int status, String contentType, String cacheControl, String servedFrom, byte[] bodyBytes) {
-        public String bodyAsString() {
-            return bodyBytes != null ? new String(bodyBytes, StandardCharsets.UTF_8) : "";
-        }
+    public static void main(String[] args) {
+        String target = (args.length > 0 && !args[0].isBlank()) ? args[0] : DEFAULT_TARGET_URL;
+        int port = (args.length > 1) ? Integer.parseInt(args[1]) : DEFAULT_LOCAL_PORT;
+
+        WireMockConsoleProxy proxy = new WireMockConsoleProxy(target, port);
+        System.out.println(proxy.getLocalUiUrl());
+
+        Runtime.getRuntime().addShutdownHook(new Thread(proxy::stop));
+    }
+}
+
+/**
+ * Self-contained helper co-located in {@code WireMockConsoleProxy.java} to preserve JEP 330
+ * single-file source execution while keeping {@link WireMockConsoleProxy} focused on HTTP proxying.
+ */
+final class ProxyAssetSupport {
+
+    private static final String DEFAULT_CONTENT_TYPE = "text/plain; charset=utf-8";
+
+    private static final List<String> DEV_ROOT_CANDIDATES = List.of(
+            System.getProperty("wiremock.ui.dev.staticDir", ""),
+            "wiremock-extension-ui/src/main/resources",
+            "../wiremock-extension-ui/src/main/resources",
+            "src/main/resources");
+
+    private static final Map<String, String> EXTENSION_CONTENT_TYPES = Map.of(
+            ".html", "text/html; charset=utf-8",
+            ".js", "application/javascript; charset=utf-8",
+            ".mjs", "application/javascript; charset=utf-8",
+            ".css", "text/css; charset=utf-8",
+            ".json", "application/json; charset=utf-8",
+            ".svg", "image/svg+xml",
+            ".png", "image/png",
+            ".gif", "image/gif",
+            ".ico", "image/x-icon");
+
+    private ProxyAssetSupport() {}
+
+    static boolean isRootRedirectPath(String path) {
+        return path.isEmpty()
+                || "/".equals(path)
+                || "/ui".equals(path)
+                || "/ui/".equals(path)
+                || "/__admin/ui".equals(path);
     }
 
-    public static StaticAsset loadStaticAsset(String resourcePath) {
-        if (resourcePath == null || resourcePath.contains("..")) {
-            return new StaticAsset(
-                    400, "text/plain", "no-cache", null, "Invalid resource path".getBytes(StandardCharsets.UTF_8));
-        }
-        String contentType = resolveContentType(resourcePath);
-        String relativePath = resourcePath.startsWith("/") ? resourcePath.substring(1) : resourcePath;
-
-        // Dev workspace filesystem hot-reload
-        for (String candidate : DEV_ROOT_CANDIDATES) {
-            if (candidate != null && !candidate.isBlank()) {
-                Path filePath = Path.of(candidate, relativePath);
-                if (Files.isRegularFile(filePath)) {
-                    try {
-                        byte[] bytes = Files.readAllBytes(filePath);
-                        return new StaticAsset(
-                                200, contentType, "no-cache, no-store, must-revalidate", "dev-filesystem", bytes);
-                    } catch (IOException e) {
-                        return new StaticAsset(
-                                500,
-                                "text/plain",
-                                "no-cache",
-                                null,
-                                ("Error reading dev resource from disk: " + e.getMessage())
-                                        .getBytes(StandardCharsets.UTF_8));
-                    }
-                }
-            }
-        }
-
-        // Production classpath fallback
-        try (InputStream in = WireMockConsoleProxy.class.getResourceAsStream(resourcePath)) {
-            if (in == null) {
-                return new StaticAsset(
-                        404,
-                        "text/plain",
-                        "no-cache",
-                        null,
-                        ("Asset not found: " + resourcePath).getBytes(StandardCharsets.UTF_8));
-            }
-            byte[] bytes = in.readAllBytes();
-            return new StaticAsset(200, contentType, "public, max-age=3600", "classpath", bytes);
-        } catch (IOException e) {
-            return new StaticAsset(
-                    500,
-                    "text/plain",
-                    "no-cache",
-                    null,
-                    ("Error reading resource: " + e.getMessage()).getBytes(StandardCharsets.UTF_8));
-        }
+    static boolean isStaticUiAssetPath(String path) {
+        return path.startsWith("/__admin/ui/")
+                && !"/__admin/ui/version".equals(path)
+                && !path.startsWith("/__admin/ui/api/");
     }
 
-    public static String resolveVersionJson() {
-        StaticAsset asset = loadStaticAsset("/ui/version.json");
-        if (asset.status() == 200 && asset.bodyBytes() != null && asset.bodyBytes().length > 0) {
-            String json = new String(asset.bodyBytes(), StandardCharsets.UTF_8).trim();
-            if (json.startsWith("{") && json.contains("\"version\"")) {
-                return json;
-            }
+    static String resolveTargetBase(HttpExchange exchange, String defaultTargetUrl) {
+        String forwardedHost = exchange.getRequestHeaders().getFirst("X-Forwarded-Host");
+        if (forwardedHost == null || forwardedHost.isBlank()) {
+            return defaultTargetUrl;
         }
-        String version = resolveVersion();
-        String commit = resolveGitCommit();
-        String branch = resolveGitBranch();
-        return String.format("{\"version\":\"%s\",\"commit\":\"%s\",\"branch\":\"%s\"}", version, commit, branch);
+        String rawProto = exchange.getRequestHeaders().getFirst("X-Forwarded-Proto");
+        String proto =
+                (rawProto != null && !rawProto.isBlank()) ? rawProto.trim().toLowerCase(Locale.ROOT) : "http";
+        String prefix = normalizePrefix(exchange.getRequestHeaders().getFirst("X-Forwarded-Prefix"));
+        String host = normalizeForwardedHost(forwardedHost);
+        return proto + "://" + host + prefix;
     }
 
-    private static String resolveVersion() {
-        String ver = WireMockConsoleProxy.class.getPackage().getImplementationVersion();
-        return (ver != null && !ver.isBlank()) ? ver : "1.14.0";
-    }
-
-    private static String resolveGitCommit() {
-        try {
-            Process process = new ProcessBuilder("git", "rev-parse", "--short", "HEAD").start();
-            String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8).trim();
-            if (!output.isBlank() && !output.contains("fatal")) {
-                return output;
-            }
-        } catch (IOException | RuntimeException ignored) {
+    static String normalizeUrl(String url) {
+        String trimmed = stripTrailingSlashes(url.trim());
+        if (!trimmed.startsWith("http://") && !trimmed.startsWith("https://")) {
+            return "http://" + trimmed;
         }
-        return "unknown";
+        return trimmed;
     }
 
-    private static String resolveGitBranch() {
-        try {
-            Process process = new ProcessBuilder("git", "rev-parse", "--abbrev-ref", "HEAD").start();
-            String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8).trim();
-            if (!output.isBlank() && !output.contains("fatal")) {
-                return output;
-            }
-        } catch (IOException | RuntimeException ignored) {
-        }
-        return "main";
-    }
-
-    private static String sanitizeError(Throwable t) {
+    static String sanitizeError(Throwable t) {
         Throwable cur = t;
         while (cur != null) {
             if (cur.getMessage() != null && !cur.getMessage().isBlank()) {
@@ -446,40 +442,137 @@ public final class WireMockConsoleProxy {
         return t.getClass().getSimpleName();
     }
 
+    static WireMockConsoleProxy.StaticAsset loadStaticAsset(String resourcePath) {
+        if (resourcePath == null || resourcePath.contains("..")) {
+            return errorAsset(400, "Invalid resource path");
+        }
+        String contentType = resolveContentType(resourcePath);
+        String relativePath = resourcePath.startsWith("/") ? resourcePath.substring(1) : resourcePath;
+
+        return loadFromDevRoots(relativePath, contentType)
+                .orElseGet(() -> loadFromClasspath(resourcePath, contentType));
+    }
+
+    static String resolveVersionJson() {
+        WireMockConsoleProxy.StaticAsset asset = loadStaticAsset("/ui/version.json");
+        if (asset.status() == 200 && asset.bodyBytes() != null && asset.bodyBytes().length > 0) {
+            String json = new String(asset.bodyBytes(), StandardCharsets.UTF_8).trim();
+            if (json.startsWith("{") && json.contains("\"version\"")) {
+                return json;
+            }
+        }
+        String version = resolveVersion();
+        String commit = resolveGitCommit();
+        String branch = resolveGitBranch();
+        return String.format(
+                Locale.ROOT, "{\"version\":\"%s\",\"commit\":\"%s\",\"branch\":\"%s\"}", version, commit, branch);
+    }
+
+    private static String normalizePrefix(String rawPrefix) {
+        String prefix = rawPrefix != null ? stripTrailingSlashes(rawPrefix.trim()) : "";
+        if (!prefix.isEmpty() && !prefix.startsWith("/")) {
+            return "/" + prefix;
+        }
+        return prefix;
+    }
+
+    private static String normalizeForwardedHost(String rawHost) {
+        String host = stripTrailingSlashes(rawHost.trim());
+        if (host.startsWith("http://")) {
+            return host.substring("http://".length());
+        }
+        if (host.startsWith("https://")) {
+            return host.substring("https://".length());
+        }
+        return host;
+    }
+
+    private static String stripTrailingSlashes(String value) {
+        String result = value;
+        while (result.endsWith("/")) {
+            result = result.substring(0, result.length() - 1);
+        }
+        return result;
+    }
+
+    private static Optional<WireMockConsoleProxy.StaticAsset> loadFromDevRoots(
+            String relativePath, String contentType) {
+        for (String candidate : DEV_ROOT_CANDIDATES) {
+            if (candidate == null || candidate.isBlank()) {
+                continue;
+            }
+            Path filePath = Path.of(candidate, relativePath);
+            if (Files.isRegularFile(filePath)) {
+                return Optional.of(readDevFile(filePath, contentType));
+            }
+        }
+        return Optional.empty();
+    }
+
+    private static WireMockConsoleProxy.StaticAsset readDevFile(Path filePath, String contentType) {
+        try {
+            byte[] bytes = Files.readAllBytes(filePath);
+            return new WireMockConsoleProxy.StaticAsset(
+                    200, contentType, "no-cache, no-store, must-revalidate", "dev-filesystem", bytes);
+        } catch (IOException e) {
+            return errorAsset(500, "Error reading dev resource from disk: " + e.getMessage());
+        }
+    }
+
+    private static WireMockConsoleProxy.StaticAsset loadFromClasspath(String resourcePath, String contentType) {
+        try (InputStream in = WireMockConsoleProxy.class.getResourceAsStream(resourcePath)) {
+            if (in == null) {
+                return errorAsset(404, "Asset not found: " + resourcePath);
+            }
+            return new WireMockConsoleProxy.StaticAsset(
+                    200, contentType, "public, max-age=3600", "classpath", in.readAllBytes());
+        } catch (IOException e) {
+            return errorAsset(500, "Error reading resource: " + e.getMessage());
+        }
+    }
+
+    private static WireMockConsoleProxy.StaticAsset errorAsset(int status, String message) {
+        return new WireMockConsoleProxy.StaticAsset(
+                status, "text/plain", "no-cache", null, message.getBytes(StandardCharsets.UTF_8));
+    }
+
     private static String resolveContentType(String path) {
-        if (path.endsWith(".html")) return "text/html; charset=utf-8";
-        if (path.endsWith(".js") || path.endsWith(".mjs")) return "application/javascript; charset=utf-8";
-        if (path.endsWith(".css")) return "text/css; charset=utf-8";
-        if (path.endsWith(".json")) return "application/json; charset=utf-8";
-        if (path.endsWith(".svg")) return "image/svg+xml";
-        if (path.endsWith(".png")) return "image/png";
-        if (path.endsWith(".gif")) return "image/gif";
-        if (path.endsWith(".ico")) return "image/x-icon";
-        return "text/plain; charset=utf-8";
+        int dotIdx = path.lastIndexOf('.');
+        if (dotIdx < 0) {
+            return DEFAULT_CONTENT_TYPE;
+        }
+        return EXTENSION_CONTENT_TYPES.getOrDefault(
+                path.substring(dotIdx).toLowerCase(Locale.ROOT), DEFAULT_CONTENT_TYPE);
     }
 
-    private static String normalizeUrl(String url) {
-        String trimmed = url.trim();
-        while (trimmed.endsWith("/")) {
-            trimmed = trimmed.substring(0, trimmed.length() - 1);
-        }
-        if (!trimmed.startsWith("http://") && !trimmed.startsWith("https://")) {
-            trimmed = "http://" + trimmed;
-        }
-        return trimmed;
+    private static String resolveVersion() {
+        String ver = WireMockConsoleProxy.class.getPackage().getImplementationVersion();
+        return (ver != null && !ver.isBlank()) ? ver : "dev";
     }
 
-    // =========================================================================
-    // Entry Point (JDK 21 Single-File Launcher)
-    // =========================================================================
+    private static String resolveGitCommit() {
+        try {
+            return readGitOutput(new ProcessBuilder("git", "rev-parse", "--short", "HEAD").start(), "unknown");
+        } catch (IOException | RuntimeException ignored) {
+            return "unknown";
+        }
+    }
 
-    public static void main(String[] args) {
-        String target = (args.length > 0 && !args[0].isBlank()) ? args[0] : DEFAULT_TARGET_URL;
-        int port = (args.length > 1) ? Integer.parseInt(args[1]) : DEFAULT_LOCAL_PORT;
+    private static String resolveGitBranch() {
+        try {
+            return readGitOutput(new ProcessBuilder("git", "rev-parse", "--abbrev-ref", "HEAD").start(), "main");
+        } catch (IOException | RuntimeException ignored) {
+            return "main";
+        }
+    }
 
-        WireMockConsoleProxy proxy = new WireMockConsoleProxy(target, port);
-        System.out.println(proxy.getLocalUiUrl());
-
-        Runtime.getRuntime().addShutdownHook(new Thread(proxy::stop));
+    private static String readGitOutput(Process process, String fallback) throws IOException {
+        try (InputStream in = process.getInputStream()) {
+            String output = new String(in.readAllBytes(), StandardCharsets.UTF_8).trim();
+            if (!output.isBlank() && !output.contains("fatal")) {
+                return output;
+            }
+        }
+        return fallback;
     }
 }

@@ -7,6 +7,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Optional;
 
 /**
  * Resolves embedded Web UI static assets and version metadata for {@link UiAdminApiEndpoint}.
@@ -16,11 +18,24 @@ import java.util.Locale;
  */
 public final class UiAssetLoader {
 
+    private static final String DEFAULT_MIME_TYPE = "text/plain; charset=utf-8";
+
     private static final List<String> DEV_ROOT_CANDIDATES = List.of(
             System.getProperty("wiremock.ui.dev.staticDir", ""),
             "wiremock-extension-ui/src/main/resources",
             "../wiremock-extension-ui/src/main/resources",
             "src/main/resources");
+
+    private static final Map<String, String> EXTENSION_MIME_TYPES = Map.of(
+            ".html", "text/html; charset=utf-8",
+            ".js", "application/javascript; charset=utf-8",
+            ".mjs", "application/javascript; charset=utf-8",
+            ".css", "text/css; charset=utf-8",
+            ".json", "application/json; charset=utf-8",
+            ".svg", "image/svg+xml",
+            ".png", "image/png",
+            ".gif", "image/gif",
+            ".ico", "image/x-icon");
 
     private UiAssetLoader() {}
 
@@ -41,39 +56,52 @@ public final class UiAssetLoader {
 
     /**
      * Loads a static Web UI asset from dev resource roots or the packaged classpath.
-     *
-     * @param resourcePath classpath resource path (for example {@code "/ui/index.html"})
-     * @return resolved {@link StaticAsset}, with {@code found == false} when missing or unsafe
      */
     public static StaticAsset loadStaticAsset(String resourcePath) {
-        if (resourcePath == null
-                || resourcePath.isBlank()
-                || resourcePath.contains("..")
-                || resourcePath.contains("\\")) {
+        if (!isSafeResourcePath(resourcePath)) {
             return notFound();
         }
-
         String normalizedPath = resourcePath.startsWith("/") ? resourcePath : "/" + resourcePath;
         String relativePath = normalizedPath.substring(1);
         String mimeType = guessMimeType(normalizedPath);
 
-        // Dev workspace filesystem hot-reload
+        return loadFromDevRoots(relativePath, mimeType).orElseGet(() -> loadFromClasspath(normalizedPath, mimeType));
+    }
+
+    private static boolean isSafeResourcePath(String resourcePath) {
+        return resourcePath != null
+                && !resourcePath.isBlank()
+                && !resourcePath.contains("..")
+                && !resourcePath.contains("\\");
+    }
+
+    private static Optional<StaticAsset> loadFromDevRoots(String relativePath, String mimeType) {
         for (String candidate : DEV_ROOT_CANDIDATES) {
-            if (candidate != null && !candidate.isBlank()) {
-                Path root = Path.of(candidate).toAbsolutePath().normalize();
-                Path filePath = root.resolve(relativePath).normalize();
-                if (filePath.startsWith(root) && Files.isRegularFile(filePath)) {
-                    try {
-                        byte[] bytes = Files.readAllBytes(filePath);
-                        return new StaticAsset(true, bytes, mimeType);
-                    } catch (IOException ignored) {
-                        return notFound();
-                    }
-                }
+            if (candidate == null || candidate.isBlank()) {
+                continue;
+            }
+            Optional<StaticAsset> loaded = tryReadDevFile(candidate, relativePath, mimeType);
+            if (loaded.isPresent()) {
+                return loaded;
             }
         }
+        return Optional.empty();
+    }
 
-        // Production classpath fallback
+    private static Optional<StaticAsset> tryReadDevFile(String candidateRoot, String relativePath, String mimeType) {
+        Path root = Path.of(candidateRoot).toAbsolutePath().normalize();
+        Path filePath = root.resolve(relativePath).normalize();
+        if (!filePath.startsWith(root) || !Files.isRegularFile(filePath)) {
+            return Optional.empty();
+        }
+        try {
+            return Optional.of(new StaticAsset(true, Files.readAllBytes(filePath), mimeType));
+        } catch (IOException ignored) {
+            return Optional.of(notFound());
+        }
+    }
+
+    private static StaticAsset loadFromClasspath(String normalizedPath, String mimeType) {
         try (InputStream in = UiAssetLoader.class.getResourceAsStream(normalizedPath)) {
             if (in == null) {
                 return notFound();
@@ -86,8 +114,6 @@ public final class UiAssetLoader {
 
     /**
      * Resolves the JSON payload served by {@code GET /__admin/ui/version}.
-     *
-     * @return JSON object string containing {@code version}, {@code commit}, and {@code branch}
      */
     public static String resolveVersionJson() {
         StaticAsset asset = loadStaticAsset("/ui/version.json");
@@ -111,34 +137,29 @@ public final class UiAssetLoader {
     /** Resolves an HTTP {@code Content-Type} value from a resource path extension. */
     public static String guessMimeType(String path) {
         if (path == null) {
-            return "text/plain; charset=utf-8";
+            return DEFAULT_MIME_TYPE;
         }
-        String lower = path.toLowerCase(Locale.ROOT);
-        if (lower.endsWith(".html")) return "text/html; charset=utf-8";
-        if (lower.endsWith(".js") || lower.endsWith(".mjs")) return "application/javascript; charset=utf-8";
-        if (lower.endsWith(".css")) return "text/css; charset=utf-8";
-        if (lower.endsWith(".json")) return "application/json; charset=utf-8";
-        if (lower.endsWith(".svg")) return "image/svg+xml";
-        if (lower.endsWith(".png")) return "image/png";
-        if (lower.endsWith(".gif")) return "image/gif";
-        if (lower.endsWith(".ico")) return "image/x-icon";
-        return "text/plain; charset=utf-8";
+        int dotIdx = path.lastIndexOf('.');
+        if (dotIdx < 0) {
+            return DEFAULT_MIME_TYPE;
+        }
+        String ext = path.substring(dotIdx).toLowerCase(Locale.ROOT);
+        return EXTENSION_MIME_TYPES.getOrDefault(ext, DEFAULT_MIME_TYPE);
     }
 
     private static StaticAsset notFound() {
-        return new StaticAsset(false, new byte[0], "text/plain; charset=utf-8");
+        return new StaticAsset(false, new byte[0], DEFAULT_MIME_TYPE);
     }
 
     private static String resolveVersion() {
         Package pkg = UiAssetLoader.class.getPackage();
         String ver = pkg != null ? pkg.getImplementationVersion() : null;
-        return (ver != null && !ver.isBlank()) ? ver : "1.14.0";
+        return (ver != null && !ver.isBlank()) ? ver : "dev";
     }
 
     private static String resolveGitCommit() {
         try {
-            Process process = new ProcessBuilder("git", "rev-parse", "--short", "HEAD").start();
-            return readGitOutput(process, "unknown");
+            return readGitOutput(new ProcessBuilder("git", "rev-parse", "--short", "HEAD").start(), "unknown");
         } catch (IOException | RuntimeException ignored) {
             return "unknown";
         }
@@ -146,8 +167,7 @@ public final class UiAssetLoader {
 
     private static String resolveGitBranch() {
         try {
-            Process process = new ProcessBuilder("git", "rev-parse", "--abbrev-ref", "HEAD").start();
-            return readGitOutput(process, "main");
+            return readGitOutput(new ProcessBuilder("git", "rev-parse", "--abbrev-ref", "HEAD").start(), "main");
         } catch (IOException | RuntimeException ignored) {
             return "main";
         }

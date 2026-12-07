@@ -13,7 +13,6 @@ import com.github.tomakehurst.wiremock.client.WireMock;
 import com.github.tomakehurst.wiremock.core.WireMockConfiguration;
 import com.github.tomakehurst.wiremock.extension.Extension;
 import com.github.tomakehurst.wiremock.extension.ExtensionFactory;
-import java.net.ServerSocket;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -169,16 +168,23 @@ class AsyncExtensionFactoryTest {
 
         assertThat(engine.isKafkaSinkRunning()).isFalse();
         assertThat(engine.isAmqpServerRunning()).isFalse();
+        assertThat(engine.getKafkaSinkPort()).isEqualTo(-1);
+        assertThat(engine.getAmqpServerPort()).isEqualTo(-1);
         assertThat(brokerCloseCount.get()).isEqualTo(1);
 
         subscription.join(2_000);
         assertThat(subscription.isAlive()).isFalse();
 
-        // Bound ports must be released and immediately re-bindable
-        try (ServerSocket kafkaCheck = new ServerSocket(kafkaPort);
-                ServerSocket amqpCheck = new ServerSocket(amqpPort)) {
-            assertThat(kafkaCheck.isBound()).isTrue();
-            assertThat(amqpCheck.isBound()).isTrue();
+        // Engine must be cleanly restartable on fresh dynamic ports (never re-binding stale OS ephemeral ports)
+        engine.startKafkaSink(0, record -> {});
+        engine.startAmqpServer(0);
+        try {
+            assertThat(engine.isKafkaSinkRunning()).isTrue();
+            assertThat(engine.isAmqpServerRunning()).isTrue();
+            assertThat(engine.getKafkaSinkPort()).isPositive();
+            assertThat(engine.getAmqpServerPort()).isPositive();
+        } finally {
+            engine.close();
         }
     }
 

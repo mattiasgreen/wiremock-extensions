@@ -2,13 +2,14 @@ package com.github.mattiasgreen.wiremock.ui;
 
 import com.github.mattiasgreen.wiremock.support.IndexedBodyLookup;
 import com.github.mattiasgreen.wiremock.support.ServeEventTrafficSupport;
+import com.github.mattiasgreen.wiremock.ui.core.JournalFilterCriteria;
+import com.github.mattiasgreen.wiremock.ui.core.JournalVerdict;
 import com.github.tomakehurst.wiremock.stubbing.ServeEvent;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -22,6 +23,8 @@ public class JournalFilterService {
 
     public record EnrichedJournalFilterResult(
             List<ServeEvent> requests, Map<String, String> resolvedHosts, int total, int filtered) {}
+
+    private record CandidateEvent(ServeEvent event, JournalVerdict verdict) {}
 
     private final ClientSourceResolver sourceResolver;
     private final IndexedBodyLookup indexedBodyLookup;
@@ -41,14 +44,6 @@ public class JournalFilterService {
 
     /**
      * Filters a collection of serve events according to query string, verdict, unmatched flag, and limit.
-     *
-     * @param events all recorded serve events
-     * @param query raw search query supporting boolean AND / OR
-     * @param verdict verdict filter ({@code "all"}, {@code "proxied"}, {@code "stub"}, {@code "unmatched"})
-     * @param unmatchedOnly if true, restricts exclusively to unmatched requests (404s)
-     * @param status optional HTTP status code filter
-     * @param limit maximum number of results to return
-     * @return filtered result envelope
      */
     public JournalFilterResult filter(
             List<ServeEvent> events, String query, String verdict, boolean unmatchedOnly, Integer status, int limit) {
@@ -57,16 +52,6 @@ public class JournalFilterService {
 
     /**
      * Filters a collection of serve events according to query string, verdict, unmatched flag, datetime range, and limit.
-     *
-     * @param events all recorded serve events
-     * @param query raw search query supporting boolean AND / OR
-     * @param verdict verdict filter ({@code "all"}, {@code "proxied"}, {@code "stub"}, {@code "unmatched"})
-     * @param unmatchedOnly if true, restricts exclusively to unmatched requests (404s)
-     * @param status optional HTTP status code filter
-     * @param since optional lower datetime bound (inclusive)
-     * @param until optional upper datetime bound (inclusive)
-     * @param limit maximum number of results to return
-     * @return filtered result envelope
      */
     public JournalFilterResult filter(
             List<ServeEvent> events,
@@ -77,23 +62,20 @@ public class JournalFilterService {
             Instant since,
             Instant until,
             int limit) {
-        EnrichedJournalFilterResult enriched =
-                filterEnriched(events, query, verdict, unmatchedOnly, status, since, until, limit);
+        return filter(
+                events, JournalFilterCriteria.fromLegacy(query, verdict, unmatchedOnly, status, since, until, limit));
+    }
+
+    /**
+     * Filters a collection of serve events using typed {@link JournalFilterCriteria}.
+     */
+    public JournalFilterResult filter(List<ServeEvent> events, JournalFilterCriteria criteria) {
+        EnrichedJournalFilterResult enriched = filterEnriched(events, criteria);
         return new JournalFilterResult(enriched.requests(), enriched.total(), enriched.filtered());
     }
 
     /**
      * Filters serve events and resolves caller DNS hostnames for matching entries.
-     *
-     * @param events all recorded serve events
-     * @param query raw search query supporting boolean AND / OR
-     * @param verdict verdict filter ({@code "all"}, {@code "proxied"}, {@code "stub"}, {@code "unmatched"})
-     * @param unmatchedOnly if true, restricts exclusively to unmatched requests (404s)
-     * @param status optional HTTP status code filter
-     * @param since optional lower datetime bound (inclusive)
-     * @param until optional upper datetime bound (inclusive)
-     * @param limit maximum number of results to return
-     * @return enriched filter result including resolved source IP -&gt; hostname map
      */
     public EnrichedJournalFilterResult filterEnriched(
             List<ServeEvent> events,
@@ -104,81 +86,96 @@ public class JournalFilterService {
             Instant since,
             Instant until,
             int limit) {
+        return filterEnriched(
+                events, JournalFilterCriteria.fromLegacy(query, verdict, unmatchedOnly, status, since, until, limit));
+    }
+
+    /**
+     * Filters serve events using typed {@link JournalFilterCriteria} and resolves caller DNS hostnames.
+     */
+    public EnrichedJournalFilterResult filterEnriched(List<ServeEvent> events, JournalFilterCriteria criteria) {
+        Objects.requireNonNull(criteria, "criteria must not be null");
         if (events == null || events.isEmpty()) {
             return new EnrichedJournalFilterResult(List.of(), Map.of(), 0, 0);
         }
 
         int totalCount = events.size();
-        String targetVerdict =
-                (verdict != null && !verdict.isBlank()) ? verdict.trim().toLowerCase(Locale.ROOT) : "all";
+        List<CandidateEvent> candidates = collectCandidates(events, criteria);
 
-        List<ServeEvent> candidates = new ArrayList<>();
-        List<String> candidateVerdicts = new ArrayList<>();
+        if (!criteria.hasQuery()) {
+            List<ServeEvent> paged = paginate(extractEvents(candidates), criteria.limit());
+            return new EnrichedJournalFilterResult(paged, resolveHostsForEvents(paged), totalCount, candidates.size());
+        }
+
+        Map<String, String> hosts = resolveHostsForEvents(extractEvents(candidates));
+        List<ServeEvent> matched = filterByQuery(candidates, criteria.query(), hosts);
+        List<ServeEvent> paged = paginate(matched, criteria.limit());
+        return new EnrichedJournalFilterResult(paged, hosts, totalCount, matched.size());
+    }
+
+    private List<CandidateEvent> collectCandidates(List<ServeEvent> events, JournalFilterCriteria criteria) {
+        List<CandidateEvent> candidates = new ArrayList<>();
         for (ServeEvent event : events) {
-            if (since != null || until != null) {
-                Date loggedDate =
-                        event.getRequest() != null ? event.getRequest().getLoggedDate() : null;
-                if (loggedDate != null) {
-                    Instant eventInstant = loggedDate.toInstant();
-                    if (since != null && eventInstant.isBefore(since)) {
-                        continue;
-                    }
-                    if (until != null && eventInstant.isAfter(until)) {
-                        continue;
-                    }
-                }
+            JournalVerdict eventVerdict = classify(event);
+            if (matchesNonQueryCriteria(event, eventVerdict, criteria)) {
+                candidates.add(new CandidateEvent(event, eventVerdict));
             }
-
-            String eventVerdict = classifyVerdict(event);
-
-            if (unmatchedOnly && !"unmatched".equals(eventVerdict)) {
-                continue;
-            }
-
-            if (!"all".equals(targetVerdict) && !targetVerdict.equals(eventVerdict)) {
-                continue;
-            }
-
-            if (status != null) {
-                int eventStatus = event.getResponse() != null
-                        ? event.getResponse().getStatus()
-                        : (event.getResponseDefinition() != null
-                                ? event.getResponseDefinition().getStatus()
-                                : (event.getWasMatched() ? 200 : 404));
-                if (eventStatus != status) {
-                    continue;
-                }
-            }
-
-            candidates.add(event);
-            candidateVerdicts.add(eventVerdict);
         }
+        return candidates;
+    }
 
-        int safeLimit = Math.max(1, Math.min(1000, limit > 0 ? limit : 100));
-
-        if (query == null || query.isBlank()) {
-            int filteredCount = candidates.size();
-            List<ServeEvent> paged =
-                    candidates.size() > safeLimit ? new ArrayList<>(candidates.subList(0, safeLimit)) : candidates;
-            Map<String, String> hosts = resolveHostsForEvents(paged);
-            return new EnrichedJournalFilterResult(paged, hosts, totalCount, filteredCount);
+    private static boolean matchesNonQueryCriteria(
+            ServeEvent event, JournalVerdict eventVerdict, JournalFilterCriteria criteria) {
+        if (criteria.hasTimeBounds() && !criteria.matchesTimeRange(extractEventInstant(event))) {
+            return false;
         }
+        if (!criteria.matchesVerdict(eventVerdict)) {
+            return false;
+        }
+        return criteria.status().isEmpty() || criteria.matchesStatus(resolveEventStatus(event));
+    }
 
-        Map<String, String> hosts = resolveHostsForEvents(candidates);
+    private static Instant extractEventInstant(ServeEvent event) {
+        if (event.getRequest() == null) {
+            return null;
+        }
+        Date loggedDate = event.getRequest().getLoggedDate();
+        return loggedDate != null ? loggedDate.toInstant() : null;
+    }
+
+    private static int resolveEventStatus(ServeEvent event) {
+        if (event.getResponse() != null) {
+            return event.getResponse().getStatus();
+        }
+        if (event.getResponseDefinition() != null) {
+            return event.getResponseDefinition().getStatus();
+        }
+        return event.getWasMatched() ? 200 : 404;
+    }
+
+    private List<ServeEvent> filterByQuery(List<CandidateEvent> candidates, String query, Map<String, String> hosts) {
         List<ServeEvent> matched = new ArrayList<>();
-        for (int i = 0; i < candidates.size(); i++) {
-            ServeEvent event = candidates.get(i);
-            String eventVerdict = candidateVerdicts.get(i);
+        for (CandidateEvent candidate : candidates) {
+            ServeEvent event = candidate.event();
             String srcIp = ClientSourceResolver.extractSourceIp(event.getRequest());
             String srcHost = srcIp.isEmpty() ? "" : hosts.getOrDefault(srcIp, "");
-            if (JournalQueryMatcher.matches(event, query, eventVerdict, srcIp, srcHost, indexedBodyLookup)) {
+            if (JournalQueryMatcher.matches(event, query, candidate.verdict(), srcIp, srcHost, indexedBodyLookup)) {
                 matched.add(event);
             }
         }
+        return matched;
+    }
 
-        int filteredCount = matched.size();
-        List<ServeEvent> paged = matched.size() > safeLimit ? new ArrayList<>(matched.subList(0, safeLimit)) : matched;
-        return new EnrichedJournalFilterResult(paged, hosts, totalCount, filteredCount);
+    private static List<ServeEvent> extractEvents(List<CandidateEvent> candidates) {
+        List<ServeEvent> result = new ArrayList<>(candidates.size());
+        for (CandidateEvent candidate : candidates) {
+            result.add(candidate.event());
+        }
+        return result;
+    }
+
+    private static List<ServeEvent> paginate(List<ServeEvent> items, int limit) {
+        return items.size() > limit ? new ArrayList<>(items.subList(0, limit)) : items;
     }
 
     private Map<String, String> resolveHostsForEvents(List<ServeEvent> events) {
@@ -197,9 +194,6 @@ public class JournalFilterService {
 
     /**
      * Resolves a single caller IP address to its cached reverse-DNS hostname, or empty string if unresolvable.
-     *
-     * @param sourceIp normalized source IP address
-     * @return resolved hostname or {@code ""}
      */
     public String resolveSourceHost(String sourceIp) {
         if (sourceIp == null || sourceIp.isBlank()) {
@@ -209,13 +203,17 @@ public class JournalFilterService {
     }
 
     /**
+     * Classifies a {@link ServeEvent} into a typed {@link JournalVerdict}.
+     */
+    public static JournalVerdict classify(ServeEvent event) {
+        return JournalVerdict.fromClassifiedKey(ServeEventTrafficSupport.classifyJournalVerdict(event));
+    }
+
+    /**
      * Classifies a {@link ServeEvent} into one of the core verdicts:
      * {@code "unmatched"}, {@code "proxied"}, or {@code "stub"}.
-     *
-     * @param event serve event to classify
-     * @return verdict key
      */
     public static String classifyVerdict(ServeEvent event) {
-        return ServeEventTrafficSupport.classifyJournalVerdict(event);
+        return classify(event).key();
     }
 }

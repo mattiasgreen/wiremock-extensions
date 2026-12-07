@@ -1,7 +1,11 @@
 package com.github.mattiasgreen.wiremock.async.trigger;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.github.mattiasgreen.wiremock.async.core.TriggerTemplateEvaluator;
+import com.github.mattiasgreen.wiremock.async.model.AsyncFeedDirective;
+import com.github.mattiasgreen.wiremock.async.model.AsyncFeedRecord;
 import com.github.mattiasgreen.wiremock.async.model.AsyncMessage;
 import com.github.mattiasgreen.wiremock.async.model.AsyncMetadata;
 import com.github.mattiasgreen.wiremock.async.model.AsyncProduceDirective;
@@ -9,17 +13,17 @@ import com.github.tomakehurst.wiremock.extension.Parameters;
 import com.github.tomakehurst.wiremock.extension.ServeEventListener;
 import com.github.tomakehurst.wiremock.stubbing.ServeEvent;
 import java.time.Instant;
-import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.function.BiConsumer;
+import java.util.function.Function;
 
 /**
- * WireMock {@link ServeEventListener} that intercepts completed HTTP requests, inspects
- * {@code metadata.async.produce} directives, interpolates templates, and dispatches asynchronous
- * messages on virtual threads.
+ * Humble WireMock {@link ServeEventListener} that intercepts completed HTTP requests, inspects
+ * {@code metadata.async.produce} and {@code metadata.async.feed} directives, delegates template
+ * evaluation to {@link TriggerTemplateEvaluator}, and dispatches asynchronous messages.
  *
  * <p><b>Note:</b> This is Beta functionality subject to evolution.
  */
@@ -27,6 +31,7 @@ public class AsyncMessagePublishingListener implements ServeEventListener {
 
     public static final String LISTENER_NAME = "async-message-publisher";
     private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final Function<String, Optional<String>> EMPTY_LOOKUP = field -> Optional.empty();
 
     private final BiConsumer<String, AsyncMessage> messagePublisher;
 
@@ -50,119 +55,117 @@ public class AsyncMessagePublishingListener implements ServeEventListener {
 
     @Override
     public void afterComplete(ServeEvent serveEvent, Parameters parameters) {
-        if (serveEvent == null || serveEvent.getStubMapping() == null) {
-            return;
-        }
-
-        Optional<AsyncMetadata> maybeMetadata =
-                AsyncMetadata.from(serveEvent.getStubMapping().getMetadata());
+        Optional<AsyncMetadata> maybeMetadata = extractMetadata(serveEvent);
         if (maybeMetadata.isEmpty()) {
             return;
         }
-
         AsyncMetadata metadata = maybeMetadata.get();
-        String requestBody =
-                serveEvent.getRequest() != null ? serveEvent.getRequest().getBodyAsString() : "";
-        String responseBody =
-                serveEvent.getResponse() != null ? serveEvent.getResponse().getBodyAsString() : "";
+        Function<String, Optional<String>> requestLookup = buildJsonLookup(extractRequestBody(serveEvent));
+        Function<String, Optional<String>> responseLookup = buildJsonLookup(extractResponseBody(serveEvent));
 
-        if (metadata.feed() != null
-                && "call-triggered".equalsIgnoreCase(metadata.feed().trigger())) {
-            for (com.github.mattiasgreen.wiremock.async.model.AsyncFeedRecord rec :
-                    metadata.feed().records()) {
-                AsyncMessage message = AsyncMessage.builder()
-                        .destination(metadata.feed().destination())
-                        .protocol(metadata.feed().protocol())
-                        .key(interpolate(rec.key(), requestBody, responseBody))
-                        .payload(interpolate(rec.payload(), requestBody, responseBody))
-                        .headers(interpolateHeaders(rec.headers(), requestBody, responseBody))
-                        .build();
-                messagePublisher.accept(metadata.feed().destination(), message);
-            }
+        dispatchCallTriggeredFeed(metadata.feed(), responseLookup, requestLookup);
+        for (AsyncProduceDirective directive : metadata.produce()) {
+            dispatchProduceDirective(directive, responseLookup, requestLookup);
         }
+    }
 
-        if (metadata.produce().isEmpty()) {
+    private void dispatchCallTriggeredFeed(
+            AsyncFeedDirective feed,
+            Function<String, Optional<String>> responseLookup,
+            Function<String, Optional<String>> requestLookup) {
+        if (feed == null || !"call-triggered".equalsIgnoreCase(feed.trigger())) {
             return;
         }
+        for (AsyncFeedRecord rec : feed.records()) {
+            AsyncMessage message = AsyncMessage.builder()
+                    .destination(feed.destination())
+                    .protocol(feed.protocol())
+                    .key(interpolate(rec.key(), responseLookup, requestLookup))
+                    .payload(interpolate(rec.payload(), responseLookup, requestLookup))
+                    .headers(interpolateHeaders(rec.headers(), responseLookup, requestLookup))
+                    .build();
+            messagePublisher.accept(feed.destination(), message);
+        }
+    }
 
-        for (AsyncProduceDirective directive : metadata.produce()) {
-            Thread.ofVirtual().name("async-produce-", 0).start(() -> {
-                try {
-                    if (directive.delayMs() > 0) {
-                        Thread.sleep(directive.delayMs());
-                    }
-
-                    String evaluatedKey = interpolate(directive.key(), requestBody, responseBody);
-                    String evaluatedPayload = interpolate(directive.payload(), requestBody, responseBody);
-                    Map<String, String> evaluatedHeaders =
-                            interpolateHeaders(directive.headers(), requestBody, responseBody);
-
-                    AsyncMessage message = AsyncMessage.builder()
-                            .id(UUID.randomUUID().toString())
-                            .destination(directive.destination())
-                            .protocol(directive.protocol())
-                            .key(evaluatedKey)
-                            .payload(evaluatedPayload)
-                            .headers(evaluatedHeaders)
-                            .timestamp(Instant.now())
-                            .build();
-
-                    messagePublisher.accept(directive.destination(), message);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                } catch (RuntimeException ignored) {
+    private void dispatchProduceDirective(
+            AsyncProduceDirective directive,
+            Function<String, Optional<String>> responseLookup,
+            Function<String, Optional<String>> requestLookup) {
+        Thread.ofVirtual().name("async-produce-", 0).start(() -> {
+            try {
+                if (directive.delayMs() > 0) {
+                    Thread.sleep(directive.delayMs());
                 }
-            });
-        }
+                AsyncMessage message = AsyncMessage.builder()
+                        .id(UUID.randomUUID().toString())
+                        .destination(directive.destination())
+                        .protocol(directive.protocol())
+                        .key(interpolate(directive.key(), responseLookup, requestLookup))
+                        .payload(interpolate(directive.payload(), responseLookup, requestLookup))
+                        .headers(interpolateHeaders(directive.headers(), responseLookup, requestLookup))
+                        .timestamp(Instant.now())
+                        .build();
+                messagePublisher.accept(directive.destination(), message);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } catch (RuntimeException ignored) {
+                // Swallow publisher errors on background trigger thread to keep HTTP completion isolated
+            }
+        });
     }
 
-    private Map<String, String> interpolateHeaders(
-            Map<String, String> headers, String requestBody, String responseBody) {
-        Map<String, String> evaluatedHeaders = new HashMap<>();
-        for (Map.Entry<String, String> h : headers.entrySet()) {
-            evaluatedHeaders.put(h.getKey(), interpolate(h.getValue(), requestBody, responseBody));
+    private static Optional<AsyncMetadata> extractMetadata(ServeEvent serveEvent) {
+        if (serveEvent == null || serveEvent.getStubMapping() == null) {
+            return Optional.empty();
         }
-        return evaluatedHeaders;
+        return AsyncMetadata.from(serveEvent.getStubMapping().getMetadata());
     }
 
-    private String interpolate(String template, String requestBody, String responseBody) {
-        if (template == null || template.isBlank()) {
-            return "";
+    private static String extractRequestBody(ServeEvent serveEvent) {
+        return serveEvent.getRequest() != null ? serveEvent.getRequest().getBodyAsString() : "";
+    }
+
+    private static String extractResponseBody(ServeEvent serveEvent) {
+        return serveEvent.getResponse() != null ? serveEvent.getResponse().getBodyAsString() : "";
+    }
+
+    private static Function<String, Optional<String>> buildJsonLookup(String rawJson) {
+        if (rawJson == null || rawJson.isBlank()) {
+            return EMPTY_LOOKUP;
         }
-        String result = template;
         try {
-            if (responseBody != null && !responseBody.isBlank()) {
-                JsonNode resNode = MAPPER.readTree(responseBody);
-                result = replacePlaceholders(result, "response.body", resNode);
+            JsonNode root = MAPPER.readTree(rawJson);
+            if (root == null || root.isMissingNode() || root.isNull()) {
+                return EMPTY_LOOKUP;
             }
-            if (requestBody != null && !requestBody.isBlank()) {
-                JsonNode reqNode = MAPPER.readTree(requestBody);
-                result = replacePlaceholders(result, "request.body", reqNode);
-            }
-        } catch (com.fasterxml.jackson.core.JsonProcessingException ignored) {
+            return field -> readFieldAsString(root, field);
+        } catch (JsonProcessingException ignored) {
+            return EMPTY_LOOKUP;
         }
-        return result;
     }
 
-    private String replacePlaceholders(String text, String prefix, JsonNode root) {
-        String placeholderPrefix = "{{jsonPath " + prefix + " '$.";
-        int idx = text.indexOf(placeholderPrefix);
-        while (idx != -1) {
-            int endQuote = text.indexOf("'", idx + placeholderPrefix.length());
-            if (endQuote != -1) {
-                int endBrace = text.indexOf("}}", endQuote);
-                if (endBrace != -1) {
-                    String fieldName = text.substring(idx + placeholderPrefix.length(), endQuote);
-                    JsonNode val = root.get(fieldName);
-                    String replacement = val != null ? (val.isValueNode() ? val.asText() : val.toString()) : "";
-                    int nextSearchStart = idx + replacement.length();
-                    text = text.substring(0, idx) + replacement + text.substring(endBrace + 2);
-                    idx = text.indexOf(placeholderPrefix, nextSearchStart);
-                    continue;
-                }
-            }
-            break;
+    private static Optional<String> readFieldAsString(JsonNode root, String fieldName) {
+        JsonNode val = root.get(fieldName);
+        if (val == null) {
+            return Optional.empty();
         }
-        return text;
+        return Optional.of(val.isValueNode() ? val.asText() : val.toString());
+    }
+
+    private static String interpolate(
+            String template,
+            Function<String, Optional<String>> responseLookup,
+            Function<String, Optional<String>> requestLookup) {
+        return TriggerTemplateEvaluator.interpolate(
+                Objects.requireNonNullElse(template, ""), responseLookup, requestLookup);
+    }
+
+    private static Map<String, String> interpolateHeaders(
+            Map<String, String> headers,
+            Function<String, Optional<String>> responseLookup,
+            Function<String, Optional<String>> requestLookup) {
+        return TriggerTemplateEvaluator.interpolateHeaders(
+                Objects.requireNonNullElse(headers, Map.of()), responseLookup, requestLookup);
     }
 }

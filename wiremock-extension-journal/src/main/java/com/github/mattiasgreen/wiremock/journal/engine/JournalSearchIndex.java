@@ -1,24 +1,24 @@
 package com.github.mattiasgreen.wiremock.journal.engine;
 
+import com.github.mattiasgreen.wiremock.journal.core.SearchTokenizer;
 import com.github.tomakehurst.wiremock.http.HttpHeader;
 import com.github.tomakehurst.wiremock.stubbing.ServeEvent;
 import java.nio.charset.StandardCharsets;
-import java.util.*;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.regex.Pattern;
 
 /**
- * In-memory inverted index extracting and indexing identifiers, path tokens, headers,
- * and payload tokens during initial ingestion while raw bytes are in-flight.
- * Enables sub-millisecond search resolution with zero payload decompression.
+ * Humble Shell maintaining an in-memory inverted token index for sub-millisecond zero-decompression
+ * search, delegating tokenization and query planning to {@link SearchTokenizer}.
  */
 public class JournalSearchIndex {
-
-    private static final Pattern TOKEN_SPLIT_PATTERN = Pattern.compile("[^a-zA-Z0-9_-]+");
-    private static final int MAX_TOKENS_PER_EVENT = 256;
-    private static final int MIN_TOKEN_LENGTH = 3;
-    private static final int MAX_TOKEN_LENGTH = 64;
 
     private final ConcurrentHashMap<String, Set<UUID>> tokenToEvents = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<UUID, Set<String>> eventToTokens = new ConcurrentHashMap<>();
@@ -28,152 +28,76 @@ public class JournalSearchIndex {
     private final AtomicLong indexHits = new AtomicLong(0);
     private final AtomicLong transientDecompressions = new AtomicLong(0);
 
-    /**
-     * Indexes search tokens for a newly ingested ServeEvent while raw bytes are in hand.
-     */
     public void index(UUID id, ServeEvent event) {
         if (id == null || event == null) {
             return;
         }
 
-        Set<String> tokens = new HashSet<>();
-        boolean complete = extractTokens(event, tokens);
-        if (complete) {
-            completeEvents.add(id);
-        } else {
-            completeEvents.remove(id);
-        }
+        List<String> segments = new ArrayList<>();
+        boolean oversized = collectSegments(event, segments);
+        SearchTokenizer.ExtractionResult extracted = SearchTokenizer.extractFromSegments(segments, oversized);
 
-        if (tokens.isEmpty()) {
+        updateCompleteness(id, extracted.complete());
+        if (extracted.tokens().isEmpty()) {
             return;
         }
 
-        eventToTokens.put(id, tokens);
-        for (String token : tokens) {
+        eventToTokens.put(id, extracted.tokens());
+        for (String token : extracted.tokens()) {
             tokenToEvents
                     .computeIfAbsent(token, k -> ConcurrentHashMap.newKeySet())
                     .add(id);
         }
     }
 
-    /**
-     * Removes an event from the inverted index upon FIFO eviction.
-     */
     public void remove(UUID id) {
         if (id == null) {
             return;
         }
-
         completeEvents.remove(id);
         Set<String> tokens = eventToTokens.remove(id);
-        if (tokens != null) {
-            for (String token : tokens) {
-                Set<UUID> events = tokenToEvents.get(token);
-                if (events != null) {
-                    events.remove(id);
-                    if (events.isEmpty()) {
-                        tokenToEvents.remove(token, Collections.emptySet());
-                    }
-                }
-            }
+        if (tokens == null) {
+            return;
+        }
+        for (String token : tokens) {
+            removeEventFromToken(token, id);
         }
     }
 
-    /**
-     * Clears all inverted index mappings.
-     */
     public void clear() {
         tokenToEvents.clear();
         eventToTokens.clear();
         completeEvents.clear();
     }
 
-    /**
-     * Checks whether the indexed content for {@code eventId} contains {@code rawToken}.
-     *
-     * @param eventId unique ServeEvent identifier
-     * @param rawToken search token candidate
-     * @return {@code Optional.of(true)} on token match, {@code Optional.of(false)} when the event
-     *     was completely indexed and the token is absent, or {@link Optional#empty()} when the
-     *     index cannot decide and the caller should fall back to inspecting the event directly
-     */
     public Optional<Boolean> containsEventToken(UUID eventId, String rawToken) {
         if (eventId == null || rawToken == null) {
             return Optional.empty();
         }
-        String token = rawToken.trim().toLowerCase(Locale.ROOT);
-        if (token.length() < MIN_TOKEN_LENGTH
-                || token.length() > MAX_TOKEN_LENGTH
-                || TOKEN_SPLIT_PATTERN.matcher(token).find()) {
+        Optional<String> normalizedOpt = SearchTokenizer.normalizeLookupToken(rawToken);
+        if (normalizedOpt.isEmpty()) {
             return Optional.empty();
         }
 
-        Set<String> tokens = eventToTokens.get(eventId);
-        if (tokens != null) {
-            if (tokens.contains(token)) {
-                indexHits.incrementAndGet();
-                return Optional.of(true);
-            }
-            for (String candidate : tokens) {
-                if (candidate.contains(token)) {
-                    indexHits.incrementAndGet();
-                    return Optional.of(true);
-                }
-            }
-        }
-
-        if (completeEvents.contains(eventId)) {
+        Set<String> tokens = eventToTokens.getOrDefault(eventId, Collections.emptySet());
+        SearchTokenizer.TokenMatchDecision decision =
+                SearchTokenizer.evaluateEventToken(normalizedOpt.get(), tokens, completeEvents.contains(eventId));
+        if (!(decision instanceof SearchTokenizer.TokenMatchDecision.Undecidable)) {
             indexHits.incrementAndGet();
-            return Optional.of(false);
         }
-        return Optional.empty();
+        return decision.toOptionalBoolean();
     }
 
-    /**
-     * Queries the inverted token index for matching event UUIDs.
-     * Returns Optional.of(matchingIds) if query is indexable, or Optional.empty() if fallback is required.
-     */
     public Optional<Set<UUID>> search(String query) {
         totalSearches.incrementAndGet();
-        if (query == null || query.isBlank()) {
+        if (query == null) {
             return Optional.of(Collections.emptySet());
         }
-
-        String normalized = query.trim().toLowerCase(Locale.ROOT);
-        String[] queryTokens = TOKEN_SPLIT_PATTERN.split(normalized);
-
-        List<String> validTokens = new ArrayList<>();
-        for (String t : queryTokens) {
-            if (t.length() >= MIN_TOKEN_LENGTH && t.length() <= MAX_TOKEN_LENGTH) {
-                validTokens.add(t);
-            }
-        }
-
-        if (validTokens.isEmpty()) {
-            // Cannot satisfy via token index (e.g. 1-2 char substring query); requires fallback
-            return Optional.empty();
-        }
-
-        Set<UUID> intersection = null;
-        for (String token : validTokens) {
-            Set<UUID> matches = tokenToEvents.get(token);
-            if (matches == null || matches.isEmpty()) {
-                indexHits.incrementAndGet();
-                return Optional.of(Collections.emptySet());
-            }
-            if (intersection == null) {
-                intersection = new HashSet<>(matches);
-            } else {
-                intersection.retainAll(matches);
-                if (intersection.isEmpty()) {
-                    indexHits.incrementAndGet();
-                    return Optional.of(Collections.emptySet());
-                }
-            }
-        }
-
-        indexHits.incrementAndGet();
-        return Optional.of(intersection != null ? intersection : Collections.emptySet());
+        return switch (SearchTokenizer.planQuery(query)) {
+            case SearchTokenizer.QueryPlan.EmptyQuery ignored -> Optional.of(Collections.emptySet());
+            case SearchTokenizer.QueryPlan.FallbackRequired ignored -> Optional.empty();
+            case SearchTokenizer.QueryPlan.IndexedTokens indexed -> intersectTokens(indexed.tokens());
+        };
     }
 
     public void recordTransientDecompression() {
@@ -200,76 +124,85 @@ public class JournalSearchIndex {
         return eventToTokens.size();
     }
 
-    private boolean extractTokens(ServeEvent event, Set<String> tokens) {
-        boolean complete = true;
-
-        // 1. URL path tokens and query
-        if (event.getRequest() != null && event.getRequest().getUrl() != null) {
-            complete &= tokenizeInto(event.getRequest().getUrl(), tokens);
-        }
-
-        // 2. Correlation and Tenant Headers
-        if (event.getRequest() != null && event.getRequest().getHeaders() != null) {
-            for (HttpHeader header : event.getRequest().getHeaders().all()) {
-                String key = header.key().toLowerCase(Locale.ROOT);
-                if (key.contains("correlation")
-                        || key.contains("tenant")
-                        || key.contains("id")
-                        || key.contains("service")) {
-                    for (String val : header.values()) {
-                        complete &= tokenizeInto(val, tokens);
-                    }
-                }
+    private Optional<Set<UUID>> intersectTokens(List<String> validTokens) {
+        Set<UUID> intersection = null;
+        for (String token : validTokens) {
+            Set<UUID> matches = tokenToEvents.get(token);
+            if (matches == null || matches.isEmpty()) {
+                indexHits.incrementAndGet();
+                return Optional.of(Collections.emptySet());
+            }
+            intersection = mergeIntersection(intersection, matches);
+            if (intersection.isEmpty()) {
+                indexHits.incrementAndGet();
+                return Optional.of(Collections.emptySet());
             }
         }
-
-        // 3. Request Body Tokens
-        if (event.getRequest() != null && event.getRequest().getBody() != null) {
-            byte[] body = event.getRequest().getBody();
-            if (body.length > 1024 * 1024) {
-                complete = false;
-            } else if (body.length > 0) {
-                String text = new String(body, StandardCharsets.UTF_8);
-                complete &= tokenizeInto(text, tokens);
-            }
-        }
-
-        // 4. Response Body Tokens
-        if (event.getResponse() != null && event.getResponse().getBody() != null) {
-            byte[] body = event.getResponse().getBody();
-            if (body.length > 1024 * 1024) {
-                complete = false;
-            } else if (body.length > 0) {
-                String text = new String(body, StandardCharsets.UTF_8);
-                complete &= tokenizeInto(text, tokens);
-            }
-        }
-
-        return complete;
+        indexHits.incrementAndGet();
+        return Optional.of(intersection != null ? intersection : Collections.emptySet());
     }
 
-    private boolean tokenizeInto(String text, Set<String> target) {
-        if (text == null || text.isBlank()) {
+    private static Set<UUID> mergeIntersection(Set<UUID> current, Set<UUID> matches) {
+        if (current == null) {
+            return new HashSet<>(matches);
+        }
+        current.retainAll(matches);
+        return current;
+    }
+
+    private void updateCompleteness(UUID id, boolean complete) {
+        if (complete) {
+            completeEvents.add(id);
+        } else {
+            completeEvents.remove(id);
+        }
+    }
+
+    private void removeEventFromToken(String token, UUID id) {
+        Set<UUID> events = tokenToEvents.get(token);
+        if (events != null) {
+            events.remove(id);
+            if (events.isEmpty()) {
+                tokenToEvents.remove(token, Collections.emptySet());
+            }
+        }
+    }
+
+    private boolean collectSegments(ServeEvent event, List<String> segments) {
+        boolean oversized = false;
+        if (event.getRequest() != null) {
+            if (event.getRequest().getUrl() != null) {
+                segments.add(event.getRequest().getUrl());
+            }
+            collectHeaderSegments(event.getRequest().getHeaders(), segments);
+            oversized |= collectBodySegment(event.getRequest().getBody(), segments);
+        }
+        if (event.getResponse() != null) {
+            oversized |= collectBodySegment(event.getResponse().getBody(), segments);
+        }
+        return oversized;
+    }
+
+    private void collectHeaderSegments(
+            com.github.tomakehurst.wiremock.http.HttpHeaders headers, List<String> segments) {
+        if (headers == null) {
+            return;
+        }
+        for (HttpHeader header : headers.all()) {
+            if (SearchTokenizer.isIndexableHeaderKey(header.key())) {
+                segments.addAll(header.values());
+            }
+        }
+    }
+
+    private boolean collectBodySegment(byte[] body, List<String> segments) {
+        if (body == null || body.length == 0) {
+            return false;
+        }
+        if (body.length > SearchTokenizer.MAX_INDEXABLE_BODY_BYTES) {
             return true;
         }
-
-        boolean complete = true;
-        String[] rawTokens = TOKEN_SPLIT_PATTERN.split(text);
-        for (String raw : rawTokens) {
-            if (raw.length() > MAX_TOKEN_LENGTH) {
-                complete = false;
-                continue;
-            }
-            if (raw.length() >= MIN_TOKEN_LENGTH) {
-                String normalized = raw.toLowerCase(Locale.ROOT);
-                if (!target.contains(normalized)) {
-                    if (target.size() >= MAX_TOKENS_PER_EVENT) {
-                        return false;
-                    }
-                    target.add(normalized);
-                }
-            }
-        }
-        return complete;
+        segments.add(new String(body, StandardCharsets.UTF_8));
+        return false;
     }
 }

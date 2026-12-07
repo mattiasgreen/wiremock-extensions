@@ -274,4 +274,18 @@ class WireMockConsoleProxyTest {
             uiEnabledServer.stop();
         }
     }
+
+    @Test
+    @DisplayName("Exposes sealed ProxyServerState transitions between Running and Stopped")
+    void shouldTransitionProxyServerStateCleanly() {
+        assertThat(proxy.getServerState()).isInstanceOf(WireMockConsoleProxy.ProxyServerState.Running.class);
+        assertThat(proxy.isRunning()).isTrue();
+        assertThat(proxy.getLocalPort()).isGreaterThan(0);
+
+        proxy.stop();
+
+        assertThat(proxy.getServerState()).isInstanceOf(WireMockConsoleProxy.ProxyServerState.Stopped.class);
+        assertThat(proxy.isRunning()).isFalse();
+        assertThat(proxy.getLocalPort()).isZero();
+    }
 }
