@@ -1,16 +1,23 @@
 package com.github.mattiasgreen.wiremock.async.admin;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.github.mattiasgreen.wiremock.async.connection.AsyncBrokerRegistry;
+import com.github.mattiasgreen.wiremock.async.connection.BrokerConnection;
 import com.github.mattiasgreen.wiremock.async.destination.AsyncDestination;
 import com.github.mattiasgreen.wiremock.async.engine.AsyncEngine;
 import com.github.mattiasgreen.wiremock.async.model.AsyncMessage;
 import com.github.mattiasgreen.wiremock.async.model.AsyncMetadata;
 import com.github.tomakehurst.wiremock.admin.Router;
 import com.github.tomakehurst.wiremock.client.ResponseDefinitionBuilder;
+import com.github.tomakehurst.wiremock.common.url.PathParams;
+import com.github.tomakehurst.wiremock.core.Admin;
 import com.github.tomakehurst.wiremock.extension.AdminApiExtension;
 import com.github.tomakehurst.wiremock.http.RequestMethod;
+import com.github.tomakehurst.wiremock.http.ResponseDefinition;
+import com.github.tomakehurst.wiremock.stubbing.ServeEvent;
+import java.io.IOException;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
@@ -23,8 +30,8 @@ import java.util.Objects;
 import java.util.UUID;
 
 /**
- * AdminApiExtension contributing Admin API routes for asynchronous messaging status,
- * in-process Kafka wire sink management, and synthetic message publishing.
+ * Humble AdminApiExtension contributing Admin API routes for asynchronous messaging status,
+ * in-process Kafka wire sink management, broker connection management, and destination inspection.
  *
  * <p><b>Note:</b> This is Beta functionality subject to evolution.
  */
@@ -72,309 +79,217 @@ public class AsyncAdminEndpoint implements AdminApiExtension {
 
     @Override
     public void contributeAdminApiRoutes(Router router) {
-        // GET /__admin/async/status
-        router.add(RequestMethod.GET, "/async/status", (admin, serveEvent, pathParams) -> {
-            Map<String, Object> resp = new HashMap<>();
-            resp.put("status", "UP");
-            resp.put("beta", true);
-            resp.put("kafkaSinkRunning", engine.isKafkaSinkRunning());
-            resp.put("kafkaSinkPort", engine.getKafkaSinkPort());
-            resp.put("messagesConsumed", engine.getMessagesConsumed());
-            resp.put("messagesProduced", engine.getMessagesProduced());
-            resp.put("messagesProxied", engine.getMessagesProxied());
+        router.add(RequestMethod.GET, "/async/status", this::handleStatus);
+        router.add(RequestMethod.POST, "/async/publish", this::handlePublish);
+        router.add(RequestMethod.POST, "/async/sinks/kafka", this::handleKafkaSink);
+        router.add(RequestMethod.GET, "/async/connections", this::handleListConnections);
+        router.add(RequestMethod.POST, "/async/connections", this::handleRegisterConnections);
+        router.add(RequestMethod.DELETE, "/async/connections/{id}", this::handleDeleteConnection);
+        router.add(RequestMethod.GET, "/async/destinations", this::handleListDestinations);
+        router.add(RequestMethod.GET, "/async/destinations/{protocol}/{name}/messages", this::handlePeekMessages);
+        router.add(
+                RequestMethod.DELETE, "/async/destinations/{protocol}/{name}/messages/{id}", this::handleDeleteMessage);
+        router.add(RequestMethod.DELETE, "/async/destinations/{protocol}/{name}", this::handlePurgeDestination);
+        router.add(
+                RequestMethod.POST, "/async/destinations/{protocol}/{name}/messages", this::handlePublishToDestination);
+    }
 
-            long asyncStubCount = 0;
-            if (admin != null
-                    && admin.listAllStubMappings() != null
-                    && admin.listAllStubMappings().getMappings() != null) {
-                asyncStubCount = admin.listAllStubMappings().getMappings().stream()
-                        .filter(s ->
-                                s != null && AsyncMetadata.from(s.getMetadata()).isPresent())
-                        .count();
-            }
-            resp.put("asyncStubCount", asyncStubCount);
+    private ResponseDefinition handleStatus(Admin admin, ServeEvent serveEvent, PathParams pathParams) {
+        Map<String, Object> resp = new HashMap<>();
+        resp.put("status", "UP");
+        resp.put("beta", true);
+        resp.put("kafkaSinkRunning", engine.isKafkaSinkRunning());
+        resp.put("kafkaSinkPort", engine.getKafkaSinkPort());
+        resp.put("messagesConsumed", engine.getMessagesConsumed());
+        resp.put("messagesProduced", engine.getMessagesProduced());
+        resp.put("messagesProxied", engine.getMessagesProxied());
+        resp.put("asyncStubCount", countAsyncStubs(admin));
+        return jsonResponse(200, resp);
+    }
 
-            try {
-                return ResponseDefinitionBuilder.responseDefinition()
-                        .withStatus(200)
-                        .withHeader("Content-Type", "application/json")
-                        .withBody(MAPPER.writeValueAsString(resp))
-                        .build();
-            } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
-                return ResponseDefinitionBuilder.responseDefinition()
-                        .withStatus(500)
-                        .build();
-            }
-        });
+    private static long countAsyncStubs(Admin admin) {
+        if (admin == null
+                || admin.listAllStubMappings() == null
+                || admin.listAllStubMappings().getMappings() == null) {
+            return 0L;
+        }
+        return admin.listAllStubMappings().getMappings().stream()
+                .filter(s -> s != null && AsyncMetadata.from(s.getMetadata()).isPresent())
+                .count();
+    }
 
-        // POST /__admin/async/publish
-        router.add(RequestMethod.POST, "/async/publish", (admin, serveEvent, pathParams) -> {
-            try {
-                String reqBody = serveEvent.getRequest().getBodyAsString();
-                JsonNode json = MAPPER.readTree(reqBody);
-                AsyncMessage message = parseAsyncMessage(json, "kafka", "");
+    private ResponseDefinition handlePublish(Admin admin, ServeEvent serveEvent, PathParams pathParams) {
+        try {
+            JsonNode json = MAPPER.readTree(serveEvent.getRequest().getBodyAsString());
+            AsyncMessage message = parseAsyncMessage(json, "kafka", "");
+            engine.publish(message.destination(), message);
+            Map<String, Object> resp = Map.of(
+                    "published", true,
+                    "id", message.id(),
+                    "destination", message.destination(),
+                    "protocol", message.protocol());
+            return jsonResponse(200, resp);
+        } catch (JsonProcessingException | IllegalArgumentException e) {
+            return errorResponse(400, e.getMessage());
+        }
+    }
 
-                engine.publish(message.destination(), message);
-
-                Map<String, Object> resp = Map.of(
-                        "published", true,
-                        "id", message.id(),
-                        "destination", message.destination(),
-                        "protocol", message.protocol());
-
-                return ResponseDefinitionBuilder.responseDefinition()
-                        .withStatus(200)
-                        .withHeader("Content-Type", "application/json")
-                        .withBody(MAPPER.writeValueAsString(resp))
-                        .build();
-            } catch (com.fasterxml.jackson.core.JsonProcessingException | IllegalArgumentException e) {
-                return ResponseDefinitionBuilder.responseDefinition()
-                        .withStatus(400)
-                        .withHeader("Content-Type", "application/json")
-                        .withBody("{\"error\":\"" + e.getMessage() + "\"}")
-                        .build();
-            }
-        });
-
-        // POST /__admin/async/sinks/kafka
-        router.add(RequestMethod.POST, "/async/sinks/kafka", (admin, serveEvent, pathParams) -> {
-            try {
-                String reqBody = serveEvent.getRequest().getBodyAsString();
-                JsonNode json = MAPPER.readTree(reqBody);
-                String action = json.has("action") ? json.get("action").asText() : "start";
-                int port = json.has("port") ? json.get("port").asInt() : 0;
-
-                if ("stop".equalsIgnoreCase(action)) {
-                    engine.stopKafkaSink();
-                } else {
-                    engine.startKafkaSink(port, null);
-                }
-
-                Map<String, Object> resp = Map.of(
-                        "kafkaSinkRunning", engine.isKafkaSinkRunning(),
-                        "kafkaSinkPort", engine.getKafkaSinkPort());
-
-                return ResponseDefinitionBuilder.responseDefinition()
-                        .withStatus(200)
-                        .withHeader("Content-Type", "application/json")
-                        .withBody(MAPPER.writeValueAsString(resp))
-                        .build();
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                return ResponseDefinitionBuilder.responseDefinition()
-                        .withStatus(500)
-                        .withHeader("Content-Type", "application/json")
-                        .withBody("{\"error\":\"Kafka sink operation interrupted\"}")
-                        .build();
-            } catch (com.fasterxml.jackson.core.JsonProcessingException | IllegalArgumentException e) {
-                return ResponseDefinitionBuilder.responseDefinition()
-                        .withStatus(500)
-                        .withHeader("Content-Type", "application/json")
-                        .withBody("{\"error\":\"" + e.getMessage() + "\"}")
-                        .build();
-            }
-        });
-
-        // GET /__admin/async/connections
-        router.add(RequestMethod.GET, "/async/connections", (admin, serveEvent, pathParams) -> {
-            try {
-                List<Map<String, Object>> list = brokerRegistry.listSanitized();
-                Map<String, Object> resp = Map.of("count", list.size(), "connections", list);
-                return ResponseDefinitionBuilder.responseDefinition()
-                        .withStatus(200)
-                        .withHeader("Content-Type", "application/json")
-                        .withBody(MAPPER.writeValueAsString(resp))
-                        .build();
-            } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
-                return ResponseDefinitionBuilder.responseDefinition()
-                        .withStatus(500)
-                        .build();
-            }
-        });
-
-        // POST /__admin/async/connections
-        router.add(RequestMethod.POST, "/async/connections", (admin, serveEvent, pathParams) -> {
-            try {
-                String reqBody = serveEvent.getRequest().getBodyAsString();
-                JsonNode node = MAPPER.readTree(reqBody);
-                List<com.github.mattiasgreen.wiremock.async.connection.BrokerConnection> registered =
-                        brokerRegistry.registerFromJson(node);
-                if (registered.isEmpty()) {
-                    return ResponseDefinitionBuilder.responseDefinition()
-                            .withStatus(400)
-                            .withHeader("Content-Type", "application/json")
-                            .withBody("{\"error\":\"No valid connection objects found (id is required)\"}")
-                            .build();
-                }
-
-                List<Map<String, Object>> sanitizedList = new ArrayList<>();
-                for (var c : registered) {
-                    sanitizedList.add(brokerRegistry.exportSanitized(c.id()));
-                }
-
-                Map<String, Object> resp = new LinkedHashMap<>();
-                resp.put("count", sanitizedList.size());
-                resp.put("connections", sanitizedList);
-
-                return ResponseDefinitionBuilder.responseDefinition()
-                        .withStatus(201)
-                        .withHeader("Content-Type", "application/json")
-                        .withBody(MAPPER.writeValueAsString(resp))
-                        .build();
-            } catch (java.io.IOException | IllegalArgumentException e) {
-                return ResponseDefinitionBuilder.responseDefinition()
-                        .withStatus(400)
-                        .withHeader("Content-Type", "application/json")
-                        .withBody("{\"error\":\"" + e.getMessage() + "\"}")
-                        .build();
-            }
-        });
-
-        // DELETE /__admin/async/connections/{id}
-        router.add(RequestMethod.DELETE, "/async/connections/{id}", (admin, serveEvent, pathParams) -> {
-            String id = decodePathParam(pathParams.get("id"));
-            boolean removed = brokerRegistry.remove(id);
-            if (removed) {
-                return ResponseDefinitionBuilder.responseDefinition()
-                        .withStatus(204)
-                        .build();
+    private ResponseDefinition handleKafkaSink(Admin admin, ServeEvent serveEvent, PathParams pathParams) {
+        try {
+            JsonNode json = MAPPER.readTree(serveEvent.getRequest().getBodyAsString());
+            String action = json.has("action") ? json.get("action").asText() : "start";
+            int port = json.has("port") ? json.get("port").asInt() : 0;
+            if ("stop".equalsIgnoreCase(action)) {
+                engine.stopKafkaSink();
             } else {
-                return ResponseDefinitionBuilder.responseDefinition()
-                        .withStatus(404)
-                        .withHeader("Content-Type", "application/json")
-                        .withBody("{\"error\":\"Connection not found: " + id + "\"}")
-                        .build();
+                engine.startKafkaSink(port, null);
             }
-        });
+            Map<String, Object> resp = Map.of(
+                    "kafkaSinkRunning", engine.isKafkaSinkRunning(),
+                    "kafkaSinkPort", engine.getKafkaSinkPort());
+            return jsonResponse(200, resp);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return errorResponse(500, "Kafka sink operation interrupted");
+        } catch (JsonProcessingException | IllegalArgumentException e) {
+            return errorResponse(500, e.getMessage());
+        }
+    }
 
-        // GET /__admin/async/destinations
-        router.add(RequestMethod.GET, "/async/destinations", (admin, serveEvent, pathParams) -> {
-            try {
-                List<AsyncDestination> destinations = engine.listAllDestinations();
-                Map<String, Object> resp = Map.of("count", destinations.size(), "destinations", destinations);
-                return ResponseDefinitionBuilder.responseDefinition()
-                        .withStatus(200)
-                        .withHeader("Content-Type", "application/json")
-                        .withBody(MAPPER.writeValueAsString(resp))
-                        .build();
-            } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
-                return ResponseDefinitionBuilder.responseDefinition()
-                        .withStatus(500)
-                        .build();
+    private ResponseDefinition handleListConnections(Admin admin, ServeEvent serveEvent, PathParams pathParams) {
+        List<Map<String, Object>> list = brokerRegistry.listSanitized();
+        return jsonResponse(200, Map.of("count", list.size(), "connections", list));
+    }
+
+    private ResponseDefinition handleRegisterConnections(Admin admin, ServeEvent serveEvent, PathParams pathParams) {
+        try {
+            JsonNode node = MAPPER.readTree(serveEvent.getRequest().getBodyAsString());
+            List<BrokerConnection> registered = brokerRegistry.registerFromJson(node);
+            if (registered.isEmpty()) {
+                return errorResponse(400, "No valid connection objects found (id is required)");
             }
-        });
+            List<Map<String, Object>> sanitizedList = new ArrayList<>(registered.size());
+            for (BrokerConnection conn : registered) {
+                sanitizedList.add(brokerRegistry.exportSanitized(conn.id()));
+            }
+            Map<String, Object> resp = new LinkedHashMap<>();
+            resp.put("count", sanitizedList.size());
+            resp.put("connections", sanitizedList);
+            return jsonResponse(201, resp);
+        } catch (IOException | IllegalArgumentException e) {
+            return errorResponse(400, e.getMessage());
+        }
+    }
 
-        // GET /__admin/async/destinations/{protocol}/{name}/messages
-        router.add(
-                RequestMethod.GET,
-                "/async/destinations/{protocol}/{name}/messages",
-                (admin, serveEvent, pathParams) -> {
-                    try {
-                        String protocol = decodePathParam(pathParams.get("protocol"));
-                        String name = decodePathParam(pathParams.get("name"));
-                        List<AsyncMessage> messages = engine.peekMessages(protocol, name, 50);
-                        Map<String, Object> resp = Map.of(
-                                "protocol", protocol,
-                                "destination", name,
-                                "count", messages.size(),
-                                "messages", messages);
-                        return ResponseDefinitionBuilder.responseDefinition()
-                                .withStatus(200)
-                                .withHeader("Content-Type", "application/json")
-                                .withBody(MAPPER.writeValueAsString(resp))
-                                .build();
-                    } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
-                        return ResponseDefinitionBuilder.responseDefinition()
-                                .withStatus(500)
-                                .build();
-                    }
-                });
+    private ResponseDefinition handleDeleteConnection(Admin admin, ServeEvent serveEvent, PathParams pathParams) {
+        String id = decodePathParam(pathParams.get("id"));
+        if (brokerRegistry.remove(id)) {
+            return noContentResponse();
+        }
+        return errorResponse(404, "Connection not found: " + id);
+    }
 
-        // DELETE /__admin/async/destinations/{protocol}/{name}/messages/{id}
-        router.add(
-                RequestMethod.DELETE,
-                "/async/destinations/{protocol}/{name}/messages/{id}",
-                (admin, serveEvent, pathParams) -> {
-                    String protocol = decodePathParam(pathParams.get("protocol"));
-                    String name = decodePathParam(pathParams.get("name"));
-                    String id = decodePathParam(pathParams.get("id"));
-                    boolean deleted = engine.deleteMessage(protocol, name, id);
-                    if (deleted) {
-                        return ResponseDefinitionBuilder.responseDefinition()
-                                .withStatus(204)
-                                .build();
-                    } else {
-                        return ResponseDefinitionBuilder.responseDefinition()
-                                .withStatus(404)
-                                .withHeader("Content-Type", "application/json")
-                                .withBody("{\"error\":\"Message not found: " + id + "\"}")
-                                .build();
-                    }
-                });
+    private ResponseDefinition handleListDestinations(Admin admin, ServeEvent serveEvent, PathParams pathParams) {
+        List<AsyncDestination> destinations = engine.listAllDestinations();
+        return jsonResponse(200, Map.of("count", destinations.size(), "destinations", destinations));
+    }
 
-        // DELETE /__admin/async/destinations/{protocol}/{name}
-        router.add(RequestMethod.DELETE, "/async/destinations/{protocol}/{name}", (admin, serveEvent, pathParams) -> {
+    private ResponseDefinition handlePeekMessages(Admin admin, ServeEvent serveEvent, PathParams pathParams) {
+        String protocol = decodePathParam(pathParams.get("protocol"));
+        String name = decodePathParam(pathParams.get("name"));
+        List<AsyncMessage> messages = engine.peekMessages(protocol, name, 50);
+        Map<String, Object> resp = Map.of(
+                "protocol", protocol,
+                "destination", name,
+                "count", messages.size(),
+                "messages", messages);
+        return jsonResponse(200, resp);
+    }
+
+    private ResponseDefinition handleDeleteMessage(Admin admin, ServeEvent serveEvent, PathParams pathParams) {
+        String protocol = decodePathParam(pathParams.get("protocol"));
+        String name = decodePathParam(pathParams.get("name"));
+        String id = decodePathParam(pathParams.get("id"));
+        if (engine.deleteMessage(protocol, name, id)) {
+            return noContentResponse();
+        }
+        return errorResponse(404, "Message not found: " + id);
+    }
+
+    private ResponseDefinition handlePurgeDestination(Admin admin, ServeEvent serveEvent, PathParams pathParams) {
+        String protocol = decodePathParam(pathParams.get("protocol"));
+        String name = decodePathParam(pathParams.get("name"));
+        engine.purgeDestination(protocol, name);
+        return noContentResponse();
+    }
+
+    private ResponseDefinition handlePublishToDestination(Admin admin, ServeEvent serveEvent, PathParams pathParams) {
+        try {
             String protocol = decodePathParam(pathParams.get("protocol"));
             String name = decodePathParam(pathParams.get("name"));
-            engine.purgeDestination(protocol, name);
+            JsonNode json = MAPPER.readTree(serveEvent.getRequest().getBodyAsString());
+            AsyncMessage msg = parseAsyncMessage(json, protocol, name);
+            if (engine.publishMessage(protocol, name, msg)) {
+                return jsonResponse(201, msg);
+            }
+            return errorResponse(400, "Failed to publish message to " + protocol + "/" + name);
+        } catch (IOException | IllegalArgumentException e) {
+            return errorResponse(400, e.getMessage());
+        }
+    }
+
+    private static ResponseDefinition jsonResponse(int status, Object body) {
+        try {
             return ResponseDefinitionBuilder.responseDefinition()
-                    .withStatus(204)
+                    .withStatus(status)
+                    .withHeader("Content-Type", "application/json")
+                    .withBody(MAPPER.writeValueAsString(body))
                     .build();
-        });
+        } catch (JsonProcessingException e) {
+            return ResponseDefinitionBuilder.responseDefinition()
+                    .withStatus(500)
+                    .build();
+        }
+    }
 
-        // POST /__admin/async/destinations/{protocol}/{name}/messages
-        router.add(
-                RequestMethod.POST,
-                "/async/destinations/{protocol}/{name}/messages",
-                (admin, serveEvent, pathParams) -> {
-                    try {
-                        String protocol = decodePathParam(pathParams.get("protocol"));
-                        String name = decodePathParam(pathParams.get("name"));
-                        String reqBody = serveEvent.getRequest().getBodyAsString();
-                        JsonNode json = MAPPER.readTree(reqBody);
-                        AsyncMessage msg = parseAsyncMessage(json, protocol, name);
+    private static ResponseDefinition errorResponse(int status, String message) {
+        return ResponseDefinitionBuilder.responseDefinition()
+                .withStatus(status)
+                .withHeader("Content-Type", "application/json")
+                .withBody("{\"error\":\"" + message + "\"}")
+                .build();
+    }
 
-                        boolean published = engine.publishMessage(protocol, name, msg);
-                        if (published) {
-                            return ResponseDefinitionBuilder.responseDefinition()
-                                    .withStatus(201)
-                                    .withHeader("Content-Type", "application/json")
-                                    .withBody(MAPPER.writeValueAsString(msg))
-                                    .build();
-                        } else {
-                            return ResponseDefinitionBuilder.responseDefinition()
-                                    .withStatus(400)
-                                    .withHeader("Content-Type", "application/json")
-                                    .withBody("{\"error\":\"Failed to publish message to " + protocol + "/" + name
-                                            + "\"}")
-                                    .build();
-                        }
-                    } catch (java.io.IOException | IllegalArgumentException e) {
-                        return ResponseDefinitionBuilder.responseDefinition()
-                                .withStatus(400)
-                                .withHeader("Content-Type", "application/json")
-                                .withBody("{\"error\":\"" + e.getMessage() + "\"}")
-                                .build();
-                    }
-                });
+    private static ResponseDefinition noContentResponse() {
+        return ResponseDefinitionBuilder.responseDefinition().withStatus(204).build();
     }
 
     private static AsyncMessage parseAsyncMessage(JsonNode json, String defaultProtocol, String defaultDestination) {
-        String id = json.hasNonNull("id")
-                ? json.get("id").asText()
-                : UUID.randomUUID().toString();
-        String destination = json.hasNonNull("destination") && !defaultDestination.isEmpty()
-                ? defaultDestination
-                : (json.hasNonNull("destination") ? json.get("destination").asText() : defaultDestination);
-        String protocol = json.hasNonNull("protocol") && defaultDestination.isEmpty()
-                ? json.get("protocol").asText()
-                : defaultProtocol;
-        String key = json.hasNonNull("key") ? json.get("key").asText() : "";
-        String payload = json.hasNonNull("payload") ? json.get("payload").asText() : "";
-        String correlationId =
-                json.hasNonNull("correlationId") ? json.get("correlationId").asText() : "";
-        String replyTo = json.hasNonNull("replyTo") ? json.get("replyTo").asText() : "";
+        String id = textOrDefault(json, "id", UUID.randomUUID().toString());
+        String destination = defaultDestination.isEmpty()
+                ? textOrDefault(json, "destination", defaultDestination)
+                : defaultDestination;
+        String protocol =
+                defaultDestination.isEmpty() ? textOrDefault(json, "protocol", defaultProtocol) : defaultProtocol;
 
+        return AsyncMessage.builder()
+                .id(id)
+                .protocol(protocol)
+                .destination(destination)
+                .key(textOrDefault(json, "key", ""))
+                .correlationId(textOrDefault(json, "correlationId", ""))
+                .replyTo(textOrDefault(json, "replyTo", ""))
+                .payload(textOrDefault(json, "payload", ""))
+                .headers(parseHeaders(json))
+                .timestamp(Instant.now())
+                .build();
+    }
+
+    private static String textOrDefault(JsonNode json, String field, String fallback) {
+        return json.hasNonNull(field) ? json.get(field).asText() : fallback;
+    }
+
+    private static Map<String, String> parseHeaders(JsonNode json) {
         Map<String, String> headers = new HashMap<>();
         if (json.has("headers") && json.get("headers").isObject()) {
             json.get("headers")
@@ -382,18 +297,7 @@ public class AsyncAdminEndpoint implements AdminApiExtension {
                     .forEachRemaining(entry ->
                             headers.put(entry.getKey(), entry.getValue().asText()));
         }
-
-        return AsyncMessage.builder()
-                .id(id)
-                .protocol(protocol)
-                .destination(destination)
-                .key(key)
-                .correlationId(correlationId)
-                .replyTo(replyTo)
-                .payload(payload)
-                .headers(headers)
-                .timestamp(Instant.now())
-                .build();
+        return headers;
     }
 
     private static String decodePathParam(String raw) {

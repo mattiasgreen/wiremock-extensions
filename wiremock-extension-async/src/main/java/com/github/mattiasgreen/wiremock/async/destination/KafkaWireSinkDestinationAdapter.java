@@ -41,10 +41,7 @@ public final class KafkaWireSinkDestinationAdapter implements DestinationProvide
         if (sink == null) {
             return Collections.emptyList();
         }
-        Map<String, Integer> topicCounts = new LinkedHashMap<>();
-        for (KafkaProduceRecord r : sink.getStagedRecords()) {
-            topicCounts.put(r.topic(), topicCounts.getOrDefault(r.topic(), 0) + 1);
-        }
+        Map<String, Integer> topicCounts = countTopics(sink.getStagedRecords());
         List<AsyncDestination> result = new ArrayList<>(topicCounts.size());
         for (Map.Entry<String, Integer> entry : topicCounts.entrySet()) {
             result.add(new AsyncDestination(
@@ -58,44 +55,55 @@ public final class KafkaWireSinkDestinationAdapter implements DestinationProvide
         return Collections.unmodifiableList(result);
     }
 
+    private static Map<String, Integer> countTopics(List<KafkaProduceRecord> records) {
+        Map<String, Integer> topicCounts = new LinkedHashMap<>();
+        for (KafkaProduceRecord r : records) {
+            topicCounts.put(r.topic(), topicCounts.getOrDefault(r.topic(), 0) + 1);
+        }
+        return topicCounts;
+    }
+
     @Override
     public List<AsyncMessage> peekMessages(String destination, int limit) {
         KafkaWireSink sink = sinkSupplier.get();
-        if (sink == null || destination == null || destination.isBlank()) {
+        if (sink == null || isBlank(destination)) {
             return Collections.emptyList();
         }
         List<AsyncMessage> result = new ArrayList<>();
-        for (KafkaProduceRecord r : sink.getStagedRecords()) {
-            if (r.topic().equals(destination)) {
-                Map<String, String> headers = r.headers();
-                String correlationId = headers.getOrDefault("x-correlation-id", "");
-                String replyTo = headers.getOrDefault("x-reply-to", "");
-                Instant ts = r.timestamp() > 0 ? Instant.ofEpochMilli(r.timestamp()) : Instant.now();
-                result.add(AsyncMessage.builder()
-                        .id(r.recordId())
-                        .protocol(PROTOCOL)
-                        .destination(destination)
-                        .key(r.key())
-                        .correlationId(correlationId)
-                        .replyTo(replyTo)
-                        .payload(r.value())
-                        .headers(headers)
-                        .timestamp(ts)
-                        .partition(r.partition())
-                        .offset(r.offset())
-                        .build());
-                if (limit > 0 && result.size() >= limit) {
-                    break;
-                }
+        for (KafkaProduceRecord record : sink.getStagedRecords()) {
+            if (!record.topic().equals(destination)) {
+                continue;
+            }
+            result.add(toAsyncMessage(destination, record));
+            if (limit > 0 && result.size() >= limit) {
+                break;
             }
         }
         return Collections.unmodifiableList(result);
     }
 
+    private static AsyncMessage toAsyncMessage(String destination, KafkaProduceRecord record) {
+        Map<String, String> headers = record.headers();
+        Instant ts = record.timestamp() > 0 ? Instant.ofEpochMilli(record.timestamp()) : Instant.now();
+        return AsyncMessage.builder()
+                .id(record.recordId())
+                .protocol(PROTOCOL)
+                .destination(destination)
+                .key(record.key())
+                .correlationId(headers.getOrDefault("x-correlation-id", ""))
+                .replyTo(headers.getOrDefault("x-reply-to", ""))
+                .payload(record.value())
+                .headers(headers)
+                .timestamp(ts)
+                .partition(record.partition())
+                .offset(record.offset())
+                .build();
+    }
+
     @Override
     public boolean deleteMessage(String destination, String messageId) {
         KafkaWireSink sink = sinkSupplier.get();
-        if (sink == null || destination == null || destination.isBlank() || messageId == null || messageId.isBlank()) {
+        if (sink == null || isBlank(destination) || isBlank(messageId)) {
             return false;
         }
         return sink.deleteStagedRecord(destination, messageId);
@@ -104,7 +112,7 @@ public final class KafkaWireSinkDestinationAdapter implements DestinationProvide
     @Override
     public void purgeDestination(String destination) {
         KafkaWireSink sink = sinkSupplier.get();
-        if (sink != null && destination != null && !destination.isBlank()) {
+        if (sink != null && !isBlank(destination)) {
             sink.purgeTopic(destination);
         }
     }
@@ -112,23 +120,32 @@ public final class KafkaWireSinkDestinationAdapter implements DestinationProvide
     @Override
     public boolean publishMessage(String destination, AsyncMessage message) {
         KafkaWireSink sink = sinkSupplier.get();
-        if (sink == null || destination == null || destination.isBlank() || message == null) {
+        if (sink == null || isBlank(destination) || message == null) {
             return false;
         }
-        Map<String, String> headers = new LinkedHashMap<>(message.headers());
-        if (message.id() != null && !message.id().isBlank()) {
-            headers.putIfAbsent("x-async-message-id", message.id());
-        }
-        if (message.correlationId() != null && !message.correlationId().isBlank()) {
-            headers.putIfAbsent("x-correlation-id", message.correlationId());
-        }
-        if (message.replyTo() != null && !message.replyTo().isBlank()) {
-            headers.putIfAbsent("x-reply-to", message.replyTo());
-        }
+        Map<String, String> headers = buildStagedHeaders(message);
         int partition = message.partition() != null ? message.partition() : 0;
         long timestamp = message.timestamp() != null ? message.timestamp().toEpochMilli() : System.currentTimeMillis();
         sink.stageRecord(new KafkaProduceRecord(
                 destination, partition, message.key(), message.payload(), headers, 0L, timestamp));
         return true;
+    }
+
+    private static Map<String, String> buildStagedHeaders(AsyncMessage message) {
+        Map<String, String> headers = new LinkedHashMap<>(message.headers());
+        putIfPresent(headers, "x-async-message-id", message.id());
+        putIfPresent(headers, "x-correlation-id", message.correlationId());
+        putIfPresent(headers, "x-reply-to", message.replyTo());
+        return headers;
+    }
+
+    private static void putIfPresent(Map<String, String> headers, String key, String value) {
+        if (!isBlank(value)) {
+            headers.putIfAbsent(key, value);
+        }
+    }
+
+    private static boolean isBlank(String value) {
+        return value == null || value.isBlank();
     }
 }

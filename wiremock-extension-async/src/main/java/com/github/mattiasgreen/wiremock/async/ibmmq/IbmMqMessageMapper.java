@@ -28,22 +28,17 @@ final class IbmMqMessageMapper {
 
     static AsyncMessage toAsyncMessage(String destination, Message jmsMessage) throws JMSException {
         Objects.requireNonNull(jmsMessage, "jmsMessage must not be null");
-        String payload = extractPayload(jmsMessage);
-        String msgId = normalizeMessageId(jmsMessage.getJMSMessageID());
-        String correlationId = jmsMessage.getJMSCorrelationID();
-        String replyTo = extractQueueName(jmsMessage.getJMSReplyTo());
         long timestampMs = jmsMessage.getJMSTimestamp();
         Instant ts = timestampMs > 0 ? Instant.ofEpochMilli(timestampMs) : Instant.now();
-        Map<String, String> headers = extractHeaders(jmsMessage);
 
         return AsyncMessage.builder()
-                .id(msgId)
+                .id(normalizeMessageId(jmsMessage.getJMSMessageID()))
                 .protocol("ibmmq")
                 .destination(destination)
-                .correlationId(correlationId)
-                .replyTo(replyTo)
-                .payload(payload)
-                .headers(headers)
+                .correlationId(jmsMessage.getJMSCorrelationID())
+                .replyTo(extractQueueName(jmsMessage.getJMSReplyTo()))
+                .payload(extractPayload(jmsMessage))
+                .headers(extractHeaders(jmsMessage))
                 .timestamp(ts)
                 .build();
     }
@@ -51,27 +46,29 @@ final class IbmMqMessageMapper {
     static TextMessage toJmsTextMessage(JMSContext context, AsyncMessage asyncMessage) throws JMSException {
         Objects.requireNonNull(context, "context must not be null");
         Objects.requireNonNull(asyncMessage, "asyncMessage must not be null");
-        String payload = Objects.requireNonNullElse(asyncMessage.payload(), "");
-        TextMessage jmsMessage = context.createTextMessage(payload);
+        TextMessage jmsMessage = context.createTextMessage(Objects.requireNonNullElse(asyncMessage.payload(), ""));
 
-        if (asyncMessage.correlationId() != null
-                && !asyncMessage.correlationId().isBlank()) {
+        if (isNotBlank(asyncMessage.correlationId())) {
             jmsMessage.setJMSCorrelationID(asyncMessage.correlationId());
         }
-        if (asyncMessage.replyTo() != null && !asyncMessage.replyTo().isBlank()) {
+        if (isNotBlank(asyncMessage.replyTo())) {
             jmsMessage.setJMSReplyTo(context.createQueue(normalizeQueueName(asyncMessage.replyTo())));
         }
-        if (asyncMessage.headers() != null) {
-            for (Map.Entry<String, String> entry : asyncMessage.headers().entrySet()) {
-                String key = toValidJmsPropertyName(entry.getKey());
-                String value = entry.getValue();
-                if (key == null || value == null || isReadOnlyJmsProperty(key)) {
-                    continue;
-                }
+        applyHeaders(jmsMessage, asyncMessage.headers());
+        return jmsMessage;
+    }
+
+    private static void applyHeaders(TextMessage jmsMessage, Map<String, String> headers) throws JMSException {
+        if (headers == null) {
+            return;
+        }
+        for (Map.Entry<String, String> entry : headers.entrySet()) {
+            String key = toValidJmsPropertyName(entry.getKey());
+            String value = entry.getValue();
+            if (key != null && value != null && !isReadOnlyJmsProperty(key)) {
                 jmsMessage.setStringProperty(key, value);
             }
         }
-        return jmsMessage;
     }
 
     static String normalizeQueueName(String queueName) {
@@ -92,37 +89,47 @@ final class IbmMqMessageMapper {
             return Objects.requireNonNullElse(textMessage.getText(), "");
         }
         if (message instanceof BytesMessage bytesMessage) {
-            bytesMessage.reset();
-            long length = bytesMessage.getBodyLength();
-            if (length <= 0) {
-                return "";
-            }
-            if (length > Integer.MAX_VALUE) {
-                throw new JMSException("BytesMessage exceeds max supported buffer size: " + length);
-            }
-            byte[] data = new byte[(int) length];
-            int read = bytesMessage.readBytes(data);
-            return read > 0 ? new String(data, 0, read, StandardCharsets.UTF_8) : "";
+            return readBytesPayload(bytesMessage);
         }
         return Objects.toString(message.getBody(Object.class), "");
+    }
+
+    private static String readBytesPayload(BytesMessage bytesMessage) throws JMSException {
+        bytesMessage.reset();
+        long length = bytesMessage.getBodyLength();
+        if (length <= 0) {
+            return "";
+        }
+        if (length > Integer.MAX_VALUE) {
+            throw new JMSException("BytesMessage exceeds max supported buffer size: " + length);
+        }
+        byte[] data = new byte[(int) length];
+        int read = bytesMessage.readBytes(data);
+        return read > 0 ? new String(data, 0, read, StandardCharsets.UTF_8) : "";
     }
 
     static Map<String, String> extractHeaders(Message message) throws JMSException {
         Map<String, String> headers = new LinkedHashMap<>();
         Enumeration<?> names = message.getPropertyNames();
-        if (names != null) {
-            while (names.hasMoreElements()) {
-                Object rawName = names.nextElement();
-                if (rawName != null) {
-                    String propName = rawName.toString();
-                    Object val = message.getObjectProperty(propName);
-                    if (val != null) {
-                        headers.put(propName, val.toString());
-                    }
-                }
-            }
+        if (names == null) {
+            return Collections.emptyMap();
+        }
+        while (names.hasMoreElements()) {
+            copyPropertyIfPresent(message, names.nextElement(), headers);
         }
         return Collections.unmodifiableMap(headers);
+    }
+
+    private static void copyPropertyIfPresent(Message message, Object rawName, Map<String, String> headers)
+            throws JMSException {
+        if (rawName == null) {
+            return;
+        }
+        String propName = rawName.toString();
+        Object val = message.getObjectProperty(propName);
+        if (val != null) {
+            headers.put(propName, val.toString());
+        }
     }
 
     static String escapeSelectorLiteral(String value) {
@@ -134,40 +141,39 @@ final class IbmMqMessageMapper {
      * Java-identifier property names ({@code x_tenant_id}) required by the JMS specification.
      */
     static String toValidJmsPropertyName(String rawName) {
-        if (rawName == null || rawName.isBlank()) {
+        if (!isNotBlank(rawName)) {
             return null;
         }
         StringBuilder sb = new StringBuilder(rawName.length());
-        for (int i = 0; i < rawName.length(); i++) {
+        appendFirstIdentifierChar(sb, rawName.charAt(0));
+        for (int i = 1; i < rawName.length(); i++) {
             char c = rawName.charAt(i);
-            if (i == 0) {
-                if (Character.isJavaIdentifierStart(c)) {
-                    sb.append(c);
-                } else {
-                    sb.append('_');
-                    if (Character.isJavaIdentifierPart(c)) {
-                        sb.append(c);
-                    }
-                }
-            } else {
-                sb.append(Character.isJavaIdentifierPart(c) ? c : '_');
-            }
+            sb.append(Character.isJavaIdentifierPart(c) ? c : '_');
         }
         return sb.toString();
     }
 
-    private static String normalizeMessageId(String rawId) {
-        if (rawId == null || rawId.isBlank()) {
-            return UUID.randomUUID().toString();
+    private static void appendFirstIdentifierChar(StringBuilder sb, char first) {
+        if (Character.isJavaIdentifierStart(first)) {
+            sb.append(first);
+            return;
         }
-        return rawId;
+        sb.append('_');
+        if (Character.isJavaIdentifierPart(first)) {
+            sb.append(first);
+        }
+    }
+
+    private static boolean isNotBlank(String value) {
+        return value != null && !value.isBlank();
+    }
+
+    private static String normalizeMessageId(String rawId) {
+        return isNotBlank(rawId) ? rawId : UUID.randomUUID().toString();
     }
 
     private static String extractQueueName(Destination destination) throws JMSException {
-        if (destination instanceof Queue queue) {
-            return normalizeQueueName(queue.getQueueName());
-        }
-        return null;
+        return destination instanceof Queue queue ? normalizeQueueName(queue.getQueueName()) : null;
     }
 
     private static boolean isReadOnlyJmsProperty(String key) {

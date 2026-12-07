@@ -4,12 +4,12 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.github.mattiasgreen.wiremock.async.amqp.AmqpMessageBroker;
 import com.github.mattiasgreen.wiremock.async.bridge.MessageBroker;
+import com.github.mattiasgreen.wiremock.async.core.BrokerConfigRules;
+import com.github.mattiasgreen.wiremock.async.core.BrokerPoolTransition;
 import com.github.mattiasgreen.wiremock.async.destination.AsyncDestination;
 import com.github.mattiasgreen.wiremock.async.kafka.KafkaMessageBroker;
 import java.io.InputStream;
 import java.lang.reflect.Constructor;
-import java.net.URLEncoder;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -19,7 +19,6 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
 import org.slf4j.Logger;
@@ -28,14 +27,12 @@ import org.slf4j.LoggerFactory;
 /**
  * Thread-safe centralized registry for asynchronous broker connections.
  * Ingests single connection descriptors or batch JSON arrays with upsert semantics,
- * and masks plaintext secrets while preserving declarative ${VAR_NAME} tokens on export.
+ * and delegates secret masking and pool transitions to pure core rules.
  */
 public final class AsyncBrokerRegistry implements AutoCloseable {
 
     private static final Logger LOG = LoggerFactory.getLogger(AsyncBrokerRegistry.class);
     private static final ObjectMapper MAPPER = new ObjectMapper();
-    private static final Set<String> SENSITIVE_KEYS =
-            Set.of("password", "secret", "sasl.jaas.config", "key", "token", "credential");
 
     private record PooledBroker(BrokerConnection connection, MessageBroker broker) {}
 
@@ -50,7 +47,8 @@ public final class AsyncBrokerRegistry implements AutoCloseable {
         });
         registerBrokerFactory("amqp", conn -> {
             BrokerConnection resolved = conn.resolveWithEnv();
-            return new AmqpMessageBroker(resolved.id(), buildAmqpUri(resolved), resolved.properties());
+            String uri = BrokerConfigRules.buildAmqpUri(resolved.endpoint(), resolved.properties());
+            return new AmqpMessageBroker(resolved.id(), uri, resolved.properties());
         });
         registerOptionalIbmMqFactory();
     }
@@ -60,15 +58,17 @@ public final class AsyncBrokerRegistry implements AutoCloseable {
             Class.forName("com.ibm.mq.jms.MQConnectionFactory");
             Class<?> brokerCls = Class.forName("com.github.mattiasgreen.wiremock.async.ibmmq.IbmMqMessageBroker");
             Constructor<?> ctor = brokerCls.getDeclaredConstructor(BrokerConnection.class);
-            registerBrokerFactory("ibmmq", conn -> {
-                try {
-                    return (MessageBroker) ctor.newInstance(conn);
-                } catch (ReflectiveOperationException e) {
-                    throw new IllegalStateException("Failed to instantiate IbmMqMessageBroker", e);
-                }
-            });
+            registerBrokerFactory("ibmmq", conn -> instantiateIbmMqBroker(ctor, conn));
         } catch (ReflectiveOperationException | LinkageError ignored) {
             // Optional IBM MQ client library not in classpath
+        }
+    }
+
+    private static MessageBroker instantiateIbmMqBroker(Constructor<?> ctor, BrokerConnection conn) {
+        try {
+            return (MessageBroker) ctor.newInstance(conn);
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException("Failed to instantiate IbmMqMessageBroker", e);
         }
     }
 
@@ -100,10 +100,7 @@ public final class AsyncBrokerRegistry implements AutoCloseable {
     }
 
     public Optional<BrokerConnection> getConnection(String id) {
-        if (id == null) {
-            return Optional.empty();
-        }
-        return Optional.ofNullable(connections.get(id));
+        return id == null ? Optional.empty() : Optional.ofNullable(connections.get(id));
     }
 
     public Optional<MessageBroker> getOrCreateBroker(String connectionId) {
@@ -111,36 +108,46 @@ public final class AsyncBrokerRegistry implements AutoCloseable {
             return Optional.empty();
         }
         BrokerConnection current = connections.get(connectionId);
-        if (current == null || current.endpoint().isBlank()) {
+        if (!hasValidEndpoint(current)) {
             return Optional.empty();
         }
         PooledBroker fast = pooledBrokers.get(connectionId);
         if (fast != null && fast.connection().equals(current)) {
             return Optional.of(fast.broker());
         }
-        PooledBroker resolved = pooledBrokers.compute(connectionId, (id, existing) -> {
-            BrokerConnection latest = connections.get(id);
-            if (latest == null || latest.endpoint().isBlank()) {
+        PooledBroker resolved = pooledBrokers.compute(connectionId, this::reconcilePooledBroker);
+        return resolved != null ? Optional.of(resolved.broker()) : Optional.empty();
+    }
+
+    private PooledBroker reconcilePooledBroker(String id, PooledBroker existing) {
+        BrokerConnection latest = connections.get(id);
+        boolean valid = hasValidEndpoint(latest);
+        boolean hasExisting = existing != null;
+        boolean matches = valid && hasExisting && existing.connection().equals(latest);
+        Function<BrokerConnection, MessageBroker> factory =
+                valid ? brokerFactories.get(latest.protocol().toLowerCase(Locale.ROOT)) : null;
+
+        BrokerPoolTransition transition = BrokerPoolTransition.decide(valid, hasExisting, matches, factory != null);
+        return switch (transition) {
+            case BrokerPoolTransition.KeepExisting ignored -> existing;
+            case BrokerPoolTransition.EvictOnly ignored -> {
                 if (existing != null) {
                     closeBrokerQuietly(id, existing.broker());
                 }
-                return null;
+                yield null;
             }
-            if (existing != null && existing.connection().equals(latest)) {
-                return existing;
+            case BrokerPoolTransition.CreateOrReplace create -> {
+                if (create.closeExisting() && existing != null) {
+                    closeBrokerQuietly(id, existing.broker());
+                }
+                MessageBroker created = factory.apply(latest);
+                yield created != null ? new PooledBroker(latest, created) : null;
             }
-            if (existing != null) {
-                closeBrokerQuietly(id, existing.broker());
-            }
-            Function<BrokerConnection, MessageBroker> factory =
-                    brokerFactories.get(latest.protocol().toLowerCase(Locale.ROOT));
-            if (factory == null) {
-                return null;
-            }
-            MessageBroker created = factory.apply(latest);
-            return created != null ? new PooledBroker(latest, created) : null;
-        });
-        return resolved != null ? Optional.of(resolved.broker()) : Optional.empty();
+        };
+    }
+
+    private static boolean hasValidEndpoint(BrokerConnection connection) {
+        return connection != null && !connection.endpoint().isBlank();
     }
 
     public Map<BrokerConnection, MessageBroker> getOrCreateBrokersByProtocol(String protocol) {
@@ -171,31 +178,53 @@ public final class AsyncBrokerRegistry implements AutoCloseable {
         if (brokers.isEmpty()) {
             return Collections.emptyList();
         }
-        if (destination != null && !destination.isBlank()) {
-            List<MessageBroker> owned = new ArrayList<>();
-            for (MessageBroker broker : brokers) {
-                if (broker.ownsDestination(destination)) {
-                    owned.add(broker);
-                }
-            }
-            if (!owned.isEmpty()) {
-                return Collections.unmodifiableList(owned);
-            }
-            if (brokers.size() > 1) {
-                for (MessageBroker broker : brokers) {
-                    for (AsyncDestination dest : broker.discoverDestinations()) {
-                        if (destination.equals(dest.name())) {
-                            return List.of(broker);
-                        }
-                    }
-                }
+        if (destination == null || destination.isBlank()) {
+            return List.copyOf(brokers);
+        }
+        List<MessageBroker> owned = findBrokersOwning(brokers, destination);
+        if (!owned.isEmpty()) {
+            return Collections.unmodifiableList(owned);
+        }
+        if (brokers.size() > 1) {
+            Optional<MessageBroker> discovered = findBrokerDiscovering(brokers, destination);
+            if (discovered.isPresent()) {
+                return List.of(discovered.get());
             }
         }
-        return Collections.unmodifiableList(new ArrayList<>(brokers));
+        return List.copyOf(brokers);
+    }
+
+    private static List<MessageBroker> findBrokersOwning(Collection<MessageBroker> brokers, String destination) {
+        List<MessageBroker> owned = new ArrayList<>();
+        for (MessageBroker broker : brokers) {
+            if (broker.ownsDestination(destination)) {
+                owned.add(broker);
+            }
+        }
+        return owned;
+    }
+
+    private static Optional<MessageBroker> findBrokerDiscovering(
+            Collection<MessageBroker> brokers, String destination) {
+        for (MessageBroker broker : brokers) {
+            if (brokerHasDestination(broker, destination)) {
+                return Optional.of(broker);
+            }
+        }
+        return Optional.empty();
+    }
+
+    private static boolean brokerHasDestination(MessageBroker broker, String destination) {
+        for (AsyncDestination dest : broker.discoverDestinations()) {
+            if (destination.equals(dest.name())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public List<BrokerConnection> listConnections() {
-        return Collections.unmodifiableList(new ArrayList<>(connections.values()));
+        return List.copyOf(connections.values());
     }
 
     public boolean remove(String id) {
@@ -243,26 +272,6 @@ public final class AsyncBrokerRegistry implements AutoCloseable {
         }
     }
 
-    private static String buildAmqpUri(BrokerConnection conn) {
-        String endpoint = conn.endpoint().trim();
-        if (endpoint.isEmpty()) {
-            return "";
-        }
-        if (endpoint.contains("://")) {
-            return endpoint;
-        }
-        String user = conn.properties().get("username");
-        String pass = conn.properties().get("password");
-        if (user != null && !user.isBlank()) {
-            String encUser = URLEncoder.encode(user, StandardCharsets.UTF_8);
-            String auth = (pass != null && !pass.isEmpty())
-                    ? encUser + ":" + URLEncoder.encode(pass, StandardCharsets.UTF_8)
-                    : encUser;
-            return "amqp://" + auth + "@" + endpoint;
-        }
-        return "amqp://" + endpoint;
-    }
-
     /**
      * Parses a single connection node or a collection of nodes and registers them with upsert semantics.
      *
@@ -270,42 +279,11 @@ public final class AsyncBrokerRegistry implements AutoCloseable {
      * @return list of registered/updated connections
      */
     public List<BrokerConnection> registerFromJson(JsonNode root) {
-        if (root == null || root.isNull()) {
-            return Collections.emptyList();
+        List<BrokerConnection> parsed = BrokerConnectionJsonParser.parseAll(root);
+        for (BrokerConnection conn : parsed) {
+            register(conn);
         }
-
-        List<JsonNode> nodesToProcess = new ArrayList<>();
-        if (root.isArray()) {
-            root.forEach(nodesToProcess::add);
-        } else if (root.hasNonNull("connections") && root.get("connections").isArray()) {
-            root.get("connections").forEach(nodesToProcess::add);
-        } else if (root.isObject() && root.hasNonNull("id")) {
-            nodesToProcess.add(root);
-        }
-
-        List<BrokerConnection> registered = new ArrayList<>();
-        for (JsonNode node : nodesToProcess) {
-            String id = node.hasNonNull("id") ? node.get("id").asText().trim() : "";
-            if (id.isEmpty()) continue;
-
-            String protocol =
-                    node.hasNonNull("protocol") ? node.get("protocol").asText().toLowerCase(Locale.ROOT) : "kafka";
-            String name = node.hasNonNull("name") ? node.get("name").asText() : id;
-            String endpoint = node.hasNonNull("endpoint") ? node.get("endpoint").asText() : "";
-
-            Map<String, String> properties = new LinkedHashMap<>();
-            if (node.hasNonNull("properties") && node.get("properties").isObject()) {
-                node.get("properties")
-                        .fields()
-                        .forEachRemaining(entry ->
-                                properties.put(entry.getKey(), entry.getValue().asText()));
-            }
-
-            BrokerConnection connection = new BrokerConnection(id, protocol, name, endpoint, properties);
-            register(connection);
-            registered.add(connection);
-        }
-        return Collections.unmodifiableList(registered);
+        return parsed;
     }
 
     /**
@@ -340,16 +318,7 @@ public final class AsyncBrokerRegistry implements AutoCloseable {
         map.put("protocol", conn.protocol());
         map.put("name", conn.name());
         map.put("endpoint", conn.endpoint());
-
-        Map<String, String> sanitizedProps = new LinkedHashMap<>();
-        for (Map.Entry<String, String> entry : conn.properties().entrySet()) {
-            String keyLower = entry.getKey().toLowerCase(Locale.ROOT);
-            boolean isSecretKey = SENSITIVE_KEYS.stream().anyMatch(keyLower::contains);
-            String val = entry.getValue();
-            boolean isEnvToken = val != null && val.startsWith("${") && val.endsWith("}");
-            sanitizedProps.put(entry.getKey(), (isSecretKey && !isEnvToken) ? "******" : val);
-        }
-        map.put("properties", sanitizedProps);
+        map.put("properties", new LinkedHashMap<>(BrokerConfigRules.maskSensitiveProperties(conn.properties())));
         map.put("status", "HEALTHY");
         return map;
     }

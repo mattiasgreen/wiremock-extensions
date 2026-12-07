@@ -27,6 +27,7 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import org.apache.qpid.protonj2.buffer.ProtonBuffer;
@@ -38,7 +39,9 @@ import org.apache.qpid.protonj2.client.impl.ClientMessageSupport;
 import org.apache.qpid.protonj2.engine.Connection;
 import org.apache.qpid.protonj2.engine.Engine;
 import org.apache.qpid.protonj2.engine.EngineFactory;
+import org.apache.qpid.protonj2.engine.IncomingDelivery;
 import org.apache.qpid.protonj2.engine.OutgoingDelivery;
+import org.apache.qpid.protonj2.engine.Receiver;
 import org.apache.qpid.protonj2.engine.Sender;
 import org.apache.qpid.protonj2.engine.Session;
 import org.apache.qpid.protonj2.engine.sasl.SaslOutcome;
@@ -85,8 +88,11 @@ public class AmqpServer implements AutoCloseable {
             return;
         }
 
-        bossGroup = new NioEventLoopGroup(1);
-        workerGroup = new NioEventLoopGroup(2);
+        bossGroup = new NioEventLoopGroup(
+                1, Thread.ofPlatform().daemon(true).name("amqp-server-boss-", 0).factory());
+        workerGroup = new NioEventLoopGroup(
+                2,
+                Thread.ofPlatform().daemon(true).name("amqp-server-worker-", 0).factory());
 
         ServerBootstrap bootstrap = new ServerBootstrap();
         bootstrap
@@ -117,20 +123,25 @@ public class AmqpServer implements AutoCloseable {
     }
 
     public synchronized List<AsyncMessage> peekQueue(String queue) {
-        if (queue == null) return Collections.emptyList();
+        if (queue == null) {
+            return Collections.emptyList();
+        }
         Deque<AsyncMessage> q = stagedFeeds.get(queue);
         return q != null ? Collections.unmodifiableList(new ArrayList<>(q)) : Collections.emptyList();
     }
 
     public synchronized boolean deleteMessage(String queue, String messageId) {
-        if (queue == null || messageId == null) return false;
+        if (queue == null || messageId == null) {
+            return false;
+        }
         Deque<AsyncMessage> q = stagedFeeds.get(queue);
-        if (q == null) return false;
-        return q.removeIf(m -> messageId.equals(m.id()));
+        return q != null && q.removeIf(m -> messageId.equals(m.id()));
     }
 
     public synchronized void purgeQueue(String queue) {
-        if (queue == null) return;
+        if (queue == null) {
+            return;
+        }
         Deque<AsyncMessage> q = stagedFeeds.get(queue);
         if (q != null) {
             q.clear();
@@ -155,13 +166,16 @@ public class AmqpServer implements AutoCloseable {
 
     private synchronized void dispatchFeedsToMatchingSenders(String queue) {
         for (Sender sender : activeSenders) {
-            if (sender.isSendable() && sender.getRemoteSource() != null) {
-                String senderAddress = sender.getRemoteSource().getAddress();
-                if (queue.equals(senderAddress)) {
-                    drainQueueToSender(sender, queue);
-                }
+            if (isSenderSubscribedTo(sender, queue)) {
+                drainQueueToSender(sender, queue);
             }
         }
+    }
+
+    private static boolean isSenderSubscribedTo(Sender sender, String queue) {
+        return sender.isSendable()
+                && sender.getRemoteSource() != null
+                && queue.equals(sender.getRemoteSource().getAddress());
     }
 
     private synchronized void drainQueueToSender(Sender sender, String queue) {
@@ -169,62 +183,66 @@ public class AmqpServer implements AutoCloseable {
         if (feedQueue == null) {
             return;
         }
-
         while (sender.getCredit() > 0 && !feedQueue.isEmpty()) {
             AsyncMessage msg = feedQueue.poll();
             if (msg == null) {
                 break;
             }
-
-            try {
-                AdvancedMessage<byte[]> advMsg = AdvancedMessage.create();
-                Properties props = new Properties();
-                if (msg.id() != null && !msg.id().isBlank()) {
-                    props.setMessageId(msg.id());
-                }
-                if (msg.correlationId() != null && !msg.correlationId().isBlank()) {
-                    props.setCorrelationId(msg.correlationId());
-                }
-                if (msg.replyTo() != null && !msg.replyTo().isBlank()) {
-                    props.setReplyTo(msg.replyTo());
-                }
-                props.setTo(queue);
-                advMsg.properties(props);
-
-                if (msg.headers() != null && !msg.headers().isEmpty()) {
-                    Map<String, Object> appProps = new HashMap<>(msg.headers());
-                    advMsg.applicationProperties(new ApplicationProperties(appProps));
-                }
-
-                byte[] payloadBytes =
-                        msg.payload() != null ? msg.payload().getBytes(StandardCharsets.UTF_8) : new byte[0];
-                advMsg.addBodySection(new Data(payloadBytes));
-
-                ProtonBuffer encoded =
-                        ClientMessageSupport.encodeMessage(advMsg, null, ProtonBufferAllocator.defaultAllocator());
-
-                OutgoingDelivery delivery = sender.next();
-                byte[] tag = ("tag-" + deliveryTagCounter.getAndIncrement()).getBytes(StandardCharsets.UTF_8);
-                delivery.setTag(tag);
-                delivery.streamBytes(encoded, true);
-
-                delivery.deliveryStateUpdatedHandler(d -> {
-                    String state = String.valueOf(
-                                    d.getRemoteState() != null
-                                            ? d.getRemoteState().getType()
-                                            : "SETTLED")
-                            .toUpperCase(Locale.ROOT);
-                    settlementAudit.add("DISPOSITION:" + queue + ":" + state);
-                    LOG.debug("[AMQP-SERVER] Delivery disposition updated for queue {}: {}", queue, state);
-                });
-            } catch (ClientException e) {
-                LOG.error(
-                        "[AMQP-SERVER] Failed to encode and send AMQP message to queue {}: {}",
-                        queue,
-                        e.getMessage(),
-                        e);
-            }
+            sendStagedMessage(sender, queue, msg);
         }
+    }
+
+    private void sendStagedMessage(Sender sender, String queue, AsyncMessage msg) {
+        try {
+            ProtonBuffer encoded = encodeOutboundMessage(queue, msg);
+            OutgoingDelivery delivery = sender.next();
+            byte[] tag = ("tag-" + deliveryTagCounter.getAndIncrement()).getBytes(StandardCharsets.UTF_8);
+            delivery.setTag(tag);
+            delivery.streamBytes(encoded, true);
+            delivery.deliveryStateUpdatedHandler(d -> recordDeliveryDisposition(queue, d));
+        } catch (ClientException e) {
+            LOG.error(
+                    "[AMQP-SERVER] Failed to encode and send AMQP message to queue {}: {}",
+                    sanitizeForLog(queue),
+                    sanitizeForLog(e.getMessage()),
+                    e);
+        }
+    }
+
+    private void recordDeliveryDisposition(String queue, OutgoingDelivery delivery) {
+        String state = String.valueOf(
+                        delivery.getRemoteState() != null
+                                ? delivery.getRemoteState().getType()
+                                : "SETTLED")
+                .toUpperCase(Locale.ROOT);
+        settlementAudit.add("DISPOSITION:" + queue + ":" + state);
+        LOG.debug("[AMQP-SERVER] Delivery disposition updated for queue {}: {}", sanitizeForLog(queue), state);
+    }
+
+    private static ProtonBuffer encodeOutboundMessage(String queue, AsyncMessage msg) throws ClientException {
+        AdvancedMessage<byte[]> advMsg = AdvancedMessage.create();
+        advMsg.properties(buildAmqpProperties(queue, msg));
+        if (msg.headers() != null && !msg.headers().isEmpty()) {
+            advMsg.applicationProperties(new ApplicationProperties(new HashMap<>(msg.headers())));
+        }
+        byte[] payloadBytes = msg.payload() != null ? msg.payload().getBytes(StandardCharsets.UTF_8) : new byte[0];
+        advMsg.addBodySection(new Data(payloadBytes));
+        return ClientMessageSupport.encodeMessage(advMsg, null, ProtonBufferAllocator.defaultAllocator());
+    }
+
+    private static Properties buildAmqpProperties(String queue, AsyncMessage msg) {
+        Properties props = new Properties();
+        if (msg.id() != null && !msg.id().isBlank()) {
+            props.setMessageId(msg.id());
+        }
+        if (msg.correlationId() != null && !msg.correlationId().isBlank()) {
+            props.setCorrelationId(msg.correlationId());
+        }
+        if (msg.replyTo() != null && !msg.replyTo().isBlank()) {
+            props.setReplyTo(msg.replyTo());
+        }
+        props.setTo(queue);
+        return props;
     }
 
     @Override
@@ -238,21 +256,24 @@ public class AmqpServer implements AutoCloseable {
             channelFuture.channel().close().syncUninterruptibly();
             channelFuture = null;
         }
-        if (bossGroup != null) {
-            bossGroup.shutdownGracefully();
-            bossGroup = null;
-        }
         if (workerGroup != null) {
-            workerGroup.shutdownGracefully();
+            workerGroup.shutdownGracefully(0, 2, TimeUnit.SECONDS).awaitUninterruptibly(2, TimeUnit.SECONDS);
             workerGroup = null;
         }
+        if (bossGroup != null) {
+            bossGroup.shutdownGracefully(0, 2, TimeUnit.SECONDS).awaitUninterruptibly(2, TimeUnit.SECONDS);
+            bossGroup = null;
+        }
         LOG.info("[AMQP-SERVER] AMQP 1.0 server stopped");
+    }
+
+    private static String sanitizeForLog(String value) {
+        return Objects.toString(value, "").replaceAll("[\r\n]", "");
     }
 
     private class AmqpNettyHandler extends SimpleChannelInboundHandler<ByteBuf> {
 
         private Engine engine;
-        private Connection connection;
 
         @Override
         public void handlerAdded(ChannelHandlerContext ctx) {
@@ -269,9 +290,13 @@ public class AmqpServer implements AutoCloseable {
                 return;
             }
             engine = EngineFactory.PROTON.createEngine();
+            configureSasl(engine);
+            configureOutputHandler(engine, ctx);
+            configureConnectionLifecycle(engine.start());
+        }
 
-            // Configure SASL Anonymous & Plain listener
-            engine.saslDriver().server().setListener(new SaslServerListener() {
+        private void configureSasl(Engine protonEngine) {
+            protonEngine.saslDriver().server().setListener(new SaslServerListener() {
                 @Override
                 public void handleSaslHeader(SaslServerContext context, AMQPHeader header) {
                     context.sendMechanisms(
@@ -288,121 +313,124 @@ public class AmqpServer implements AutoCloseable {
                     context.sendOutcome(SaslOutcome.SASL_OK, null);
                 }
             });
+        }
 
-            // Route engine output back to Netty channel
-            engine.outputHandler(buffer -> {
+        private void configureOutputHandler(Engine protonEngine, ChannelHandlerContext ctx) {
+            protonEngine.outputHandler(buffer -> {
                 int readable = buffer.getReadableBytes();
                 byte[] bytes = new byte[readable];
                 buffer.copyInto(buffer.getReadOffset(), bytes, 0, readable);
                 ctx.writeAndFlush(Unpooled.wrappedBuffer(bytes));
             });
+        }
 
-            // Start connection lifecycle
-            connection = engine.start();
+        private void configureConnectionLifecycle(Connection connection) {
             connection.openHandler(c -> {
                 c.setContainerId("wiremock-amqp-server");
                 c.open();
             });
             connection.closeHandler(Connection::close);
-
             connection.sessionOpenHandler(session -> {
                 session.closeHandler(Session::close);
                 session.open();
             });
+            connection.senderOpenHandler(this::handleSenderOpen);
+            connection.receiverOpenHandler(this::handleReceiverOpen);
+        }
 
-            // Client consuming from server: server is Sender
-            connection.senderOpenHandler(sender -> {
-                Source remoteSource = sender.getRemoteSource();
-                if (remoteSource != null) {
-                    sender.setSource(remoteSource.copy());
-                }
-                sender.open();
-                activeSenders.add(sender);
+        private void handleSenderOpen(Sender sender) {
+            Source remoteSource = sender.getRemoteSource();
+            if (remoteSource != null) {
+                sender.setSource(remoteSource.copy());
+            }
+            sender.open();
+            activeSenders.add(sender);
 
-                sender.creditStateUpdateHandler(s -> {
-                    if (s.getCredit() > 0 && s.getRemoteSource() != null) {
-                        drainQueueToSender(s, s.getRemoteSource().getAddress());
-                    }
-                });
+            sender.creditStateUpdateHandler(this::drainIfCreditAvailable);
+            drainIfCreditAvailable(sender);
 
-                if (sender.getCredit() > 0 && sender.getRemoteSource() != null) {
-                    drainQueueToSender(sender, sender.getRemoteSource().getAddress());
-                }
-
-                sender.localDetachHandler(s -> activeSenders.remove(s));
-                sender.detachHandler(s -> {
-                    activeSenders.remove(s);
-                    s.detach();
-                });
-                sender.closeHandler(s -> {
-                    activeSenders.remove(s);
-                    s.close();
-                });
+            sender.localDetachHandler(activeSenders::remove);
+            sender.detachHandler(s -> {
+                activeSenders.remove(s);
+                s.detach();
             });
-
-            // Client producing to server: server is Receiver
-            connection.receiverOpenHandler(receiver -> {
-                Target remoteTarget = receiver.getRemoteTarget();
-                if (remoteTarget != null) {
-                    receiver.setTarget(remoteTarget.copy());
-                }
-                receiver.open();
-                receiver.addCredit(100);
-                receiver.detachHandler(r -> r.detach());
-                receiver.closeHandler(r -> r.close());
-
-                receiver.deliveryReadHandler(delivery -> {
-                    if (!delivery.isPartial()) {
-                        ProtonBuffer buffer = delivery.readAll();
-                        try {
-                            Message<?> decoded = ClientMessageSupport.decodeMessage(buffer, null);
-                            Target target = receiver.getRemoteTarget() instanceof Target t ? t : null;
-                            String destination = target != null && target.getAddress() != null
-                                    ? target.getAddress()
-                                    : (decoded.to() != null ? decoded.to() : "default");
-
-                            String correlationId =
-                                    decoded.correlationId() != null ? String.valueOf(decoded.correlationId()) : null;
-                            String replyTo = decoded.replyTo();
-                            String messageId = decoded.messageId() != null
-                                    ? String.valueOf(decoded.messageId())
-                                    : UUID.randomUUID().toString();
-
-                            Map<String, String> headers = new HashMap<>();
-                            decoded.forEachProperty((k, v) -> headers.put(k, String.valueOf(v)));
-
-                            String payloadStr = "";
-                            Object body = decoded.body();
-                            if (body instanceof byte[] b) {
-                                payloadStr = new String(b, StandardCharsets.UTF_8);
-                            } else if (body instanceof String s) {
-                                payloadStr = s;
-                            } else if (body != null) {
-                                payloadStr = String.valueOf(body);
-                            }
-
-                            AsyncMessage asyncMsg = AsyncMessage.builder()
-                                    .id(messageId)
-                                    .correlationId(correlationId)
-                                    .replyTo(replyTo)
-                                    .destination(destination)
-                                    .protocol("amqp")
-                                    .payload(payloadStr)
-                                    .headers(headers)
-                                    .build();
-
-                            if (messageConsumer != null) {
-                                messageConsumer.accept(asyncMsg);
-                            }
-
-                            delivery.disposition(Accepted.getInstance(), true);
-                            receiver.addCredit(1);
-                        } catch (ClientException e) {
-                            LOG.error("[AMQP-SERVER] Failed to decode inbound AMQP message: {}", e.getMessage(), e);
-                        }
-                    }
-                });
+            sender.closeHandler(s -> {
+                activeSenders.remove(s);
+                s.close();
             });
+        }
+
+        private void drainIfCreditAvailable(Sender sender) {
+            if (sender.getCredit() > 0 && sender.getRemoteSource() != null) {
+                drainQueueToSender(sender, sender.getRemoteSource().getAddress());
+            }
+        }
+
+        private void handleReceiverOpen(Receiver receiver) {
+            Target remoteTarget = receiver.getRemoteTarget();
+            if (remoteTarget != null) {
+                receiver.setTarget(remoteTarget.copy());
+            }
+            receiver.open();
+            receiver.addCredit(100);
+            receiver.detachHandler(Receiver::detach);
+            receiver.closeHandler(Receiver::close);
+            receiver.deliveryReadHandler(delivery -> handleInboundDelivery(receiver, delivery));
+        }
+
+        private void handleInboundDelivery(Receiver receiver, IncomingDelivery delivery) {
+            if (delivery.isPartial()) {
+                return;
+            }
+            ProtonBuffer buffer = delivery.readAll();
+            try {
+                AsyncMessage asyncMsg = decodeInboundMessage(receiver, buffer);
+                if (messageConsumer != null) {
+                    messageConsumer.accept(asyncMsg);
+                }
+                delivery.disposition(Accepted.getInstance(), true);
+                receiver.addCredit(1);
+            } catch (ClientException e) {
+                LOG.error("[AMQP-SERVER] Failed to decode inbound AMQP message: {}", sanitizeForLog(e.getMessage()), e);
+            }
+        }
+
+        private AsyncMessage decodeInboundMessage(Receiver receiver, ProtonBuffer buffer) throws ClientException {
+            Message<?> decoded = ClientMessageSupport.decodeMessage(buffer, null);
+            String destination = resolveInboundDestination(receiver, decoded);
+            String correlationId = decoded.correlationId() != null ? String.valueOf(decoded.correlationId()) : null;
+            String messageId = decoded.messageId() != null
+                    ? String.valueOf(decoded.messageId())
+                    : UUID.randomUUID().toString();
+            Map<String, String> headers = new HashMap<>();
+            decoded.forEachProperty((k, v) -> headers.put(k, String.valueOf(v)));
+
+            return AsyncMessage.builder()
+                    .id(messageId)
+                    .correlationId(correlationId)
+                    .replyTo(decoded.replyTo())
+                    .destination(destination)
+                    .protocol("amqp")
+                    .payload(extractBodyAsString(decoded.body()))
+                    .headers(headers)
+                    .build();
+        }
+
+        private String resolveInboundDestination(Receiver receiver, Message<?> decoded) throws ClientException {
+            if (receiver.getRemoteTarget() instanceof Target target && target.getAddress() != null) {
+                return target.getAddress();
+            }
+            return decoded.to() != null ? decoded.to() : "default";
+        }
+
+        private String extractBodyAsString(Object body) {
+            if (body instanceof byte[] bytes) {
+                return new String(bytes, StandardCharsets.UTF_8);
+            }
+            if (body instanceof String text) {
+                return text;
+            }
+            return body != null ? String.valueOf(body) : "";
         }
 
         @Override
@@ -425,9 +453,10 @@ public class AmqpServer implements AutoCloseable {
 
         @Override
         public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
-            String sanitized = Objects.toString(cause.getMessage(), "").replaceAll("[\r\n]", "");
             LOG.error(
-                    "[AMQP-SERVER] Connection error from {}: {}", ctx.channel().remoteAddress(), sanitized);
+                    "[AMQP-SERVER] Connection error from {}: {}",
+                    ctx.channel().remoteAddress(),
+                    sanitizeForLog(cause.getMessage()));
             ctx.close();
         }
     }
