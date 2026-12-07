@@ -3,7 +3,10 @@ package com.github.mattiasgreen.wiremock.openapi;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
+import com.github.mattiasgreen.wiremock.openapi.core.GenerationStrategy;
+import com.github.mattiasgreen.wiremock.openapi.core.SchemaPrimitiveSamples;
 import io.swagger.v3.oas.models.OpenAPI;
+import io.swagger.v3.oas.models.examples.Example;
 import io.swagger.v3.oas.models.media.ArraySchema;
 import io.swagger.v3.oas.models.media.BooleanSchema;
 import io.swagger.v3.oas.models.media.DateSchema;
@@ -16,11 +19,12 @@ import io.swagger.v3.oas.models.media.ObjectSchema;
 import io.swagger.v3.oas.models.media.Schema;
 import io.swagger.v3.oas.models.media.StringSchema;
 import io.swagger.v3.oas.models.media.UUIDSchema;
+import io.swagger.v3.oas.models.parameters.Parameter;
+import io.swagger.v3.oas.models.parameters.RequestBody;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
@@ -33,11 +37,15 @@ import java.util.Set;
  */
 public class SchemaDataSynthesizer {
 
+    private static final String SCHEMA_REF_PREFIX = "#/components/schemas/";
+
     private final ObjectMapper objectMapper;
-    private final OpenApiStubOptions options;
+    private final GenerationStrategy.Synthetic syntheticConfig;
 
     public SchemaDataSynthesizer(OpenApiStubOptions options) {
-        this.options = options;
+        this.syntheticConfig = options.strategy() instanceof GenerationStrategy.Synthetic synthetic
+                ? synthetic
+                : GenerationStrategy.Synthetic.defaults();
         this.objectMapper = new ObjectMapper().enable(SerializationFeature.INDENT_OUTPUT);
     }
 
@@ -49,16 +57,9 @@ public class SchemaDataSynthesizer {
             return null;
         }
 
-        // Priority 1: Direct MediaType example or examples
-        if (mediaType.getExample() != null) {
-            return serializeObject(mediaType.getExample());
-        }
-        if (mediaType.getExamples() != null && !mediaType.getExamples().isEmpty()) {
-            for (var ex : mediaType.getExamples().values()) {
-                if (ex != null && ex.getValue() != null) {
-                    return serializeObject(ex.getValue());
-                }
-            }
+        Object directExample = extractMediaTypeExample(mediaType);
+        if (directExample != null) {
+            return serializeObject(directExample);
         }
 
         Schema<?> schema = mediaType.getSchema();
@@ -67,190 +68,217 @@ public class SchemaDataSynthesizer {
         }
 
         Object sampleData = synthesizeSchemaValue(schema, openAPI, new HashSet<>(), 0);
-        if (sampleData == null) {
-            return null;
-        }
-
         return serializeObject(sampleData);
     }
 
     /**
      * Synthesizes a request body string for an OpenAPI RequestBody definition.
      */
-    public String synthesizeRequestBody(io.swagger.v3.oas.models.parameters.RequestBody requestBody, OpenAPI openAPI) {
+    public String synthesizeRequestBody(RequestBody requestBody, OpenAPI openAPI) {
         if (requestBody == null
                 || requestBody.getContent() == null
                 || requestBody.getContent().isEmpty()) {
             return null;
         }
 
-        // Priority to application/json or fallback to first available
         MediaType mediaType = requestBody.getContent().get("application/json");
         if (mediaType == null) {
             mediaType = requestBody.getContent().values().iterator().next();
         }
-
         return synthesizeResponseBody(mediaType, openAPI);
     }
 
     /**
      * Synthesizes a single parameter value (for path or query parameter replacement).
      */
-    public String synthesizeParameterValue(io.swagger.v3.oas.models.parameters.Parameter param, OpenAPI openAPI) {
+    public String synthesizeParameterValue(Parameter param, OpenAPI openAPI) {
         if (param == null) {
             return "";
         }
-        if (param.getExample() != null) {
-            return String.valueOf(param.getExample());
+        Object directExample = extractParameterExample(param);
+        if (directExample != null) {
+            return String.valueOf(directExample);
         }
-        if (param.getExamples() != null && !param.getExamples().isEmpty()) {
-            for (var ex : param.getExamples().values()) {
-                if (ex != null && ex.getValue() != null) {
-                    return String.valueOf(ex.getValue());
-                }
-            }
-        }
-        if (param.getSchema() != null) {
-            Schema<?> schema = resolveSchema(param.getSchema(), openAPI);
-            if (schema.getExample() != null) {
-                return String.valueOf(schema.getExample());
-            }
-            if (options.useDefaultValues() && schema.getDefault() != null) {
-                return String.valueOf(schema.getDefault());
-            }
-            Object sample = generatePrimitiveSample(schema);
-            if (sample != null) {
-                return String.valueOf(sample);
-            }
+        String schemaValue = synthesizeParameterFromSchema(param.getSchema(), openAPI);
+        if (schemaValue != null) {
+            return schemaValue;
         }
         return param.getName() != null ? "sample-" + param.getName() : "sample";
     }
 
-    @SuppressWarnings("rawtypes")
+    private Object extractMediaTypeExample(MediaType mediaType) {
+        if (mediaType.getExample() != null) {
+            return mediaType.getExample();
+        }
+        return firstExampleValue(mediaType.getExamples());
+    }
+
+    private Object extractParameterExample(Parameter param) {
+        if (param.getExample() != null) {
+            return param.getExample();
+        }
+        return firstExampleValue(param.getExamples());
+    }
+
+    private Object firstExampleValue(Map<String, Example> examples) {
+        if (examples == null || examples.isEmpty()) {
+            return null;
+        }
+        for (Example ex : examples.values()) {
+            if (ex != null && ex.getValue() != null) {
+                return ex.getValue();
+            }
+        }
+        return null;
+    }
+
+    private String synthesizeParameterFromSchema(Schema<?> rawSchema, OpenAPI openAPI) {
+        if (rawSchema == null) {
+            return null;
+        }
+        Schema<?> schema = resolveSchema(rawSchema, openAPI);
+        if (schema.getExample() != null) {
+            return String.valueOf(schema.getExample());
+        }
+        if (syntheticConfig.useDefaultValues() && schema.getDefault() != null) {
+            return String.valueOf(schema.getDefault());
+        }
+        return String.valueOf(generatePrimitiveSample(schema));
+    }
+
     private Object synthesizeSchemaValue(Schema<?> rawSchema, OpenAPI openAPI, Set<String> visitedRefs, int depth) {
         if (rawSchema == null || depth > 10) {
             return null;
         }
 
         Schema<?> schema = resolveSchema(rawSchema, openAPI);
-
-        // Priority 1: Schema example
-        if (schema.getExample() != null) {
-            return schema.getExample();
+        Object explicitOrDefault = resolveExplicitOrDefault(schema);
+        if (explicitOrDefault != null) {
+            return explicitOrDefault;
         }
-
-        // Priority 2: Schema default
-        if (options.useDefaultValues() && schema.getDefault() != null) {
-            return schema.getDefault();
-        }
-
-        if (!options.useSyntheticExamples()) {
+        if (!syntheticConfig.useSyntheticExamples()) {
             return null;
         }
-
-        // Enum values take precedence for synthetic generation
         if (schema.getEnum() != null && !schema.getEnum().isEmpty()) {
             return schema.getEnum().getFirst();
         }
+        return synthesizeStructuredOrPrimitive(schema, openAPI, visitedRefs, depth);
+    }
 
-        // Priority 3: Type and format-aware synthetic generation
+    private Object resolveExplicitOrDefault(Schema<?> schema) {
+        if (schema.getExample() != null) {
+            return schema.getExample();
+        }
+        if (syntheticConfig.useDefaultValues() && schema.getDefault() != null) {
+            return schema.getDefault();
+        }
+        return null;
+    }
+
+    private Object synthesizeStructuredOrPrimitive(
+            Schema<?> schema, OpenAPI openAPI, Set<String> visitedRefs, int depth) {
         if (schema instanceof ArraySchema arraySchema) {
-            Schema<?> itemsSchema = arraySchema.getItems();
-            List<Object> items = new ArrayList<>();
-            if (itemsSchema != null) {
-                Object item = synthesizeSchemaValue(itemsSchema, openAPI, visitedRefs, depth + 1);
-                if (item != null) {
-                    items.add(item);
-                }
-            }
-            return items;
+            return synthesizeArraySchema(arraySchema, openAPI, visitedRefs, depth);
         }
-
-        if (schema instanceof ObjectSchema
-                || (schema.getProperties() != null && !schema.getProperties().isEmpty())
-                || "object".equals(schema.getType())) {
-            Map<String, Object> obj = new LinkedHashMap<>();
-            if (schema.getProperties() != null) {
-                @SuppressWarnings("rawtypes")
-                Map<String, Schema> props = schema.getProperties();
-                for (Map.Entry<String, Schema> entry : props.entrySet()) {
-                    String propName = entry.getKey();
-                    Schema<?> propSchema = entry.getValue();
-
-                    // Prevent infinite recursion in cyclical schemas
-                    if (propSchema != null && propSchema.get$ref() != null) {
-                        String ref = propSchema.get$ref();
-                        if (visitedRefs.contains(ref)) {
-                            obj.put(propName, null);
-                            continue;
-                        }
-                        visitedRefs.add(ref);
-                        obj.put(propName, synthesizeSchemaValue(propSchema, openAPI, visitedRefs, depth + 1));
-                        visitedRefs.remove(ref);
-                    } else {
-                        obj.put(propName, synthesizeSchemaValue(propSchema, openAPI, visitedRefs, depth + 1));
-                    }
-                }
-            }
-            return obj;
+        if (isObjectSchema(schema)) {
+            return synthesizeObjectSchema(schema, openAPI, visitedRefs, depth);
         }
-
         return generatePrimitiveSample(schema);
     }
 
+    private boolean isObjectSchema(Schema<?> schema) {
+        return schema instanceof ObjectSchema
+                || (schema.getProperties() != null && !schema.getProperties().isEmpty())
+                || "object".equals(schema.getType());
+    }
+
+    private List<Object> synthesizeArraySchema(
+            ArraySchema arraySchema, OpenAPI openAPI, Set<String> visitedRefs, int depth) {
+        List<Object> items = new ArrayList<>();
+        Schema<?> itemsSchema = arraySchema.getItems();
+        if (itemsSchema != null) {
+            Object item = synthesizeSchemaValue(itemsSchema, openAPI, visitedRefs, depth + 1);
+            if (item != null) {
+                items.add(item);
+            }
+        }
+        return items;
+    }
+
+    @SuppressWarnings("rawtypes")
+    private Map<String, Object> synthesizeObjectSchema(
+            Schema<?> schema, OpenAPI openAPI, Set<String> visitedRefs, int depth) {
+        Map<String, Object> obj = new LinkedHashMap<>();
+        Map<String, Schema> props = schema.getProperties();
+        if (props == null) {
+            return obj;
+        }
+        for (Map.Entry<String, Schema> entry : props.entrySet()) {
+            Object propVal = synthesizePropertyValue(entry.getValue(), openAPI, visitedRefs, depth);
+            obj.put(entry.getKey(), propVal);
+        }
+        return obj;
+    }
+
+    private Object synthesizePropertyValue(Schema<?> propSchema, OpenAPI openAPI, Set<String> visitedRefs, int depth) {
+        if (propSchema == null || propSchema.get$ref() == null) {
+            return synthesizeSchemaValue(propSchema, openAPI, visitedRefs, depth + 1);
+        }
+        String ref = propSchema.get$ref();
+        if (!visitedRefs.add(ref)) {
+            return null;
+        }
+        try {
+            return synthesizeSchemaValue(propSchema, openAPI, visitedRefs, depth + 1);
+        } finally {
+            visitedRefs.remove(ref);
+        }
+    }
+
     private Object generatePrimitiveSample(Schema<?> schema) {
-        String type = schema.getType() != null ? schema.getType().toLowerCase(Locale.ROOT) : "";
-        String format = schema.getFormat() != null ? schema.getFormat().toLowerCase(Locale.ROOT) : "";
+        return SchemaPrimitiveSamples.sampleFor(resolveType(schema), resolveFormat(schema), schema.getName());
+    }
 
-        if (schema instanceof UUIDSchema || "uuid".equals(format)) {
-            return "3fa85f64-5717-4562-b3fc-2c963f66afa6";
+    private String resolveFormat(Schema<?> schema) {
+        if (schema.getFormat() != null && !schema.getFormat().isBlank()) {
+            return schema.getFormat();
         }
-        if (schema instanceof DateTimeSchema || "date-time".equals(format)) {
-            return "2026-10-04T12:00:00Z";
-        }
-        if (schema instanceof DateSchema || "date".equals(format)) {
-            return "2026-10-04";
-        }
-        if (schema instanceof EmailSchema || "email".equals(format)) {
-            return "user@example.com";
-        }
-        if ("uri".equals(format)) {
-            return "https://example.com/resource";
-        }
-        if ("ipv4".equals(format)) {
-            return "192.168.1.1";
-        }
+        return switch (schema) {
+            case UUIDSchema ignored -> "uuid";
+            case DateTimeSchema ignored -> "date-time";
+            case DateSchema ignored -> "date";
+            case EmailSchema ignored -> "email";
+            default -> null;
+        };
+    }
 
-        if (schema instanceof IntegerSchema || "integer".equals(type)) {
-            return 1;
+    private String resolveType(Schema<?> schema) {
+        if (schema.getType() != null && !schema.getType().isBlank()) {
+            return schema.getType();
         }
-        if (schema instanceof NumberSchema || "number".equals(type)) {
-            return 9.99;
-        }
-        if (schema instanceof BooleanSchema || "boolean".equals(type)) {
-            return true;
-        }
-        if (schema instanceof StringSchema || "string".equals(type)) {
-            return schema.getName() != null ? schema.getName() : "string";
-        }
-
-        return "sample";
+        return switch (schema) {
+            case IntegerSchema ignored -> "integer";
+            case NumberSchema ignored -> "number";
+            case BooleanSchema ignored -> "boolean";
+            case StringSchema ignored -> "string";
+            default -> null;
+        };
     }
 
     @SuppressWarnings("rawtypes")
     private Schema<?> resolveSchema(Schema<?> schema, OpenAPI openAPI) {
-        if (schema.get$ref() != null && openAPI != null && openAPI.getComponents() != null) {
-            String ref = schema.get$ref();
-            String prefix = "#/components/schemas/";
-            if (ref.startsWith(prefix)) {
-                String schemaName = ref.substring(prefix.length());
-                Schema resolved = openAPI.getComponents().getSchemas().get(schemaName);
-                if (resolved != null) {
-                    return resolved;
-                }
-            }
+        String ref = schema.get$ref();
+        if (ref == null || !ref.startsWith(SCHEMA_REF_PREFIX)) {
+            return schema;
         }
-        return schema;
+        if (openAPI == null
+                || openAPI.getComponents() == null
+                || openAPI.getComponents().getSchemas() == null) {
+            return schema;
+        }
+        String schemaName = ref.substring(SCHEMA_REF_PREFIX.length());
+        Schema resolved = openAPI.getComponents().getSchemas().get(schemaName);
+        return resolved != null ? resolved : schema;
     }
 
     private String serializeObject(Object obj) {
@@ -258,13 +286,7 @@ public class SchemaDataSynthesizer {
             return null;
         }
         if (obj instanceof String str) {
-            // If already valid JSON string, return as is
-            String trimmed = str.trim();
-            if ((trimmed.startsWith("{") && trimmed.endsWith("}"))
-                    || (trimmed.startsWith("[") && trimmed.endsWith("]"))) {
-                return trimmed;
-            }
-            return "\"" + str + "\"";
+            return SchemaPrimitiveSamples.isJsonContainer(str) ? str.trim() : "\"" + str + "\"";
         }
         try {
             return objectMapper.writeValueAsString(obj);
