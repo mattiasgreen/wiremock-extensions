@@ -37,11 +37,7 @@ public class LimitDataImpairment implements NetEmImpairment {
         }
 
         String counterKey = "limit_data_counter_" + config.getName() + "_" + direction.getValue();
-        AtomicLong counter = (AtomicLong) context.getAttribute(counterKey);
-        if (counter == null) {
-            counter = new AtomicLong(0);
-            context.setAttribute(counterKey, counter);
-        }
+        AtomicLong counter = context.getOrCreateByteCounter(counterKey);
 
         long currentTotal = counter.get();
         if (currentTotal >= maxBytes) {
@@ -70,7 +66,7 @@ public class LimitDataImpairment implements NetEmImpairment {
 
     private void closeSocket(NetEmContext context, NetEmStreamDirection direction) throws IOException {
         context.markToxicApplied(config.getName());
-        context.setTerminationReason("LIMIT_DATA");
+        context.setTerminationReason(NetEmContext.TerminationReason.LIMIT_DATA);
         Socket dest = context.getDestinationSocket(direction);
         if (!dest.isClosed()) {
             dest.close();

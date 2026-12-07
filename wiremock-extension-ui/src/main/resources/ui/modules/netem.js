@@ -4,6 +4,7 @@
  */
 
 import { state } from './state.js';
+import { modalNetemToxic, modalClosed, isModalOpen } from './core/app-state.js';
 import { escapeHtml } from './dom.js';
 import { confirmDialog, showToast } from './dialog.js';
 import { doFetch } from './api.js';
@@ -69,6 +70,7 @@ export function initNetEmTab() {
 
   if (addToxicBtn && addToxicModal) {
     addToxicBtn.addEventListener('click', () => {
+      state.modal = modalNetemToxic();
       addToxicModal.classList.remove('hidden');
     });
   }
@@ -76,12 +78,14 @@ export function initNetEmTab() {
   if (closeToxicModalBtn && addToxicModal) {
     closeToxicModalBtn.addEventListener('click', () => {
       addToxicModal.classList.add('hidden');
+      if (isModalOpen(state.modal, 'netem-toxic')) state.modal = modalClosed();
     });
   }
 
   if (cancelToxicModalBtn && addToxicModal) {
     cancelToxicModalBtn.addEventListener('click', () => {
       addToxicModal.classList.add('hidden');
+      if (isModalOpen(state.modal, 'netem-toxic')) state.modal = modalClosed();
     });
   }
 
@@ -506,6 +510,7 @@ async function submitNewToxic() {
     });
     if (res.ok) {
       document.getElementById('netem-add-toxic-modal')?.classList.add('hidden');
+      if (isModalOpen(state.modal, 'netem-toxic')) state.modal = modalClosed();
       await loadNetEmStatus();
     } else {
       const err = await res.json().catch(() => ({}));

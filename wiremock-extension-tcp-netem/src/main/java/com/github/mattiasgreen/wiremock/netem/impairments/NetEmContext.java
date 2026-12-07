@@ -11,23 +11,163 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 
 public class NetEmContext {
+
+    /**
+     * Strongly-typed connection/transaction termination reason.
+     */
+    public sealed interface TerminationReason {
+        TerminationReason NORMAL_EOF = new NormalEof();
+        TerminationReason NORMAL_HTTP_RESPONSE = new NormalHttpResponse();
+        TerminationReason RESET_PEER = new ResetPeer();
+        TerminationReason LIMIT_DATA = new LimitData();
+        TerminationReason SLOW_CLOSE = new SlowClose();
+        TerminationReason TIMEOUT = new Timeout();
+
+        String label();
+
+        record NormalEof() implements TerminationReason {
+            @Override
+            public String label() {
+                return "NORMAL_EOF";
+            }
+        }
+
+        record NormalHttpResponse() implements TerminationReason {
+            @Override
+            public String label() {
+                return "NORMAL_HTTP_RESPONSE";
+            }
+        }
+
+        record ResetPeer() implements TerminationReason {
+            @Override
+            public String label() {
+                return "RESET_PEER";
+            }
+        }
+
+        record LimitData() implements TerminationReason {
+            @Override
+            public String label() {
+                return "LIMIT_DATA";
+            }
+        }
+
+        record SlowClose() implements TerminationReason {
+            @Override
+            public String label() {
+                return "SLOW_CLOSE";
+            }
+        }
+
+        record Timeout() implements TerminationReason {
+            @Override
+            public String label() {
+                return "TIMEOUT";
+            }
+        }
+
+        record ConnectFailed(String detail) implements TerminationReason {
+            public ConnectFailed {
+                detail = detail != null ? detail : "";
+            }
+
+            @Override
+            public String label() {
+                return "CONNECT_FAILED: " + detail;
+            }
+        }
+    }
+
+    /**
+     * Algebraic per-HTTP transaction lifecycle state (eliminates scattered mutable {@code tx*} fields).
+     */
+    public sealed interface TxState {
+        record Idle() implements TxState {}
+
+        final class Active implements TxState {
+            private final long startTimeEpochMs;
+            private final AtomicLong bytesUpstream = new AtomicLong(0);
+            private final AtomicLong bytesDownstream = new AtomicLong(0);
+            private final Set<String> appliedToxics = ConcurrentHashMap.newKeySet();
+            private volatile String scope;
+            private volatile TerminationReason terminationReason = TerminationReason.NORMAL_EOF;
+
+            Active(long startTimeEpochMs, String initialScope) {
+                this.startTimeEpochMs = startTimeEpochMs;
+                this.scope = initialScope;
+            }
+
+            long startTimeEpochMs() {
+                return startTimeEpochMs;
+            }
+
+            void addBytesUpstream(long bytes) {
+                bytesUpstream.addAndGet(bytes);
+            }
+
+            void addBytesDownstream(long bytes) {
+                bytesDownstream.addAndGet(bytes);
+            }
+
+            long bytesUpstream() {
+                return bytesUpstream.get();
+            }
+
+            long bytesDownstream() {
+                return bytesDownstream.get();
+            }
+
+            void markToxicApplied(String toxicName) {
+                appliedToxics.add(toxicName);
+            }
+
+            boolean isImpaired() {
+                return !appliedToxics.isEmpty();
+            }
+
+            String appliedToxicsString() {
+                return String.join(", ", appliedToxics);
+            }
+
+            String scope() {
+                return scope;
+            }
+
+            void setScope(String scope) {
+                this.scope = scope;
+            }
+
+            TerminationReason terminationReason() {
+                return terminationReason;
+            }
+
+            void setTerminationReason(TerminationReason reason) {
+                this.terminationReason = reason;
+            }
+        }
+    }
+
+    private static final TxState IDLE = new TxState.Idle();
 
     private final long connectionId;
     private final String proxyName;
     private final Socket clientSocket;
     private final Socket targetSocket;
     private final NetEmStats stats;
-    private final ConcurrentMap<String, Object> attributes = new ConcurrentHashMap<>();
+    private final ConcurrentMap<String, Boolean> toxicityDecisions = new ConcurrentHashMap<>();
+    private final ConcurrentMap<String, AtomicLong> byteCounters = new ConcurrentHashMap<>();
     private final Set<String> appliedToxics = ConcurrentHashMap.newKeySet();
     private final AtomicLong bytesUpstream = new AtomicLong(0);
     private final AtomicLong bytesDownstream = new AtomicLong(0);
     private final long startTimeEpochMs = System.currentTimeMillis();
     private volatile String scope = "";
-    private volatile String terminationReason = "NORMAL_EOF";
+    private volatile TerminationReason terminationReason = TerminationReason.NORMAL_EOF;
 
     // Retain initial upstream bytes (up to 8192 bytes) for late-binding declarative stub toxic matching
     private final java.io.ByteArrayOutputStream upstreamBuffer = new java.io.ByteArrayOutputStream(8192);
@@ -37,13 +177,7 @@ public class NetEmContext {
     private final Set<String> matchedToxicNames = ConcurrentHashMap.newKeySet();
 
     // Per-HTTP transaction tracking (for keep-alive connection reuse)
-    private final AtomicBoolean txActive = new AtomicBoolean(false);
-    private final AtomicLong txBytesUpstream = new AtomicLong(0);
-    private final AtomicLong txBytesDownstream = new AtomicLong(0);
-    private final Set<String> txAppliedToxics = ConcurrentHashMap.newKeySet();
-    private volatile long txStartTimeEpochMs = System.currentTimeMillis();
-    private volatile String txScope = "";
-    private volatile String txTerminationReason = "NORMAL_EOF";
+    private final AtomicReference<TxState> txState = new AtomicReference<>(IDLE);
 
     public NetEmContext(long connectionId, Socket clientSocket, Socket targetSocket, NetEmStats stats) {
         this(connectionId, "default", clientSocket, targetSocket, stats);
@@ -83,9 +217,10 @@ public class NetEmContext {
     }
 
     public void setScope(String scope) {
-        this.scope = scope != null ? scope : "";
-        if (txActive.get()) {
-            this.txScope = this.scope;
+        String normalized = scope != null ? scope : "";
+        this.scope = normalized;
+        if (txState.get() instanceof TxState.Active active) {
+            active.setScope(normalized);
         }
     }
 
@@ -116,16 +251,16 @@ public class NetEmContext {
     public void addBytesUpstream(long bytes) {
         bytesUpstream.addAndGet(bytes);
         stats.addBytesUpstream(bytes);
-        if (txActive.get()) {
-            txBytesUpstream.addAndGet(bytes);
+        if (txState.get() instanceof TxState.Active active) {
+            active.addBytesUpstream(bytes);
         }
     }
 
     public void addBytesDownstream(long bytes) {
         bytesDownstream.addAndGet(bytes);
         stats.addBytesDownstream(bytes);
-        if (txActive.get()) {
-            txBytesDownstream.addAndGet(bytes);
+        if (txState.get() instanceof TxState.Active active) {
+            active.addBytesDownstream(bytes);
         }
     }
 
@@ -141,8 +276,8 @@ public class NetEmContext {
         if (toxicName != null && !toxicName.isBlank()) {
             appliedToxics.add(toxicName);
             stats.incrementImpairmentsInjected(toxicName);
-            if (txActive.get()) {
-                txAppliedToxics.add(toxicName);
+            if (txState.get() instanceof TxState.Active active) {
+                active.markToxicApplied(toxicName);
             }
         }
     }
@@ -159,14 +294,16 @@ public class NetEmContext {
         return String.join(", ", appliedToxics);
     }
 
-    public String getTerminationReason() {
+    public TerminationReason getTerminationReason() {
         return terminationReason;
     }
 
-    public void setTerminationReason(String terminationReason) {
+    public void setTerminationReason(TerminationReason terminationReason) {
         if (terminationReason != null) {
             this.terminationReason = terminationReason;
-            this.txTerminationReason = terminationReason;
+            if (txState.get() instanceof TxState.Active active) {
+                active.setTerminationReason(terminationReason);
+            }
         }
     }
 
@@ -182,8 +319,8 @@ public class NetEmContext {
         }
         if (pattern != null && !pattern.isBlank() && (this.scope == null || this.scope.isBlank())) {
             this.scope = pattern;
-            if (txActive.get()) {
-                this.txScope = pattern;
+            if (txState.get() instanceof TxState.Active active) {
+                active.setScope(pattern);
             }
         }
     }
@@ -218,15 +355,11 @@ public class NetEmContext {
     }
 
     public void startTransaction(String initialScope) {
-        txActive.set(true);
-        txStartTimeEpochMs = System.currentTimeMillis();
-        this.txScope = initialScope != null ? initialScope : "";
-        if (initialScope != null && !initialScope.isBlank()) {
-            this.scope = initialScope;
+        String normalizedScope = initialScope != null ? initialScope : "";
+        if (!normalizedScope.isBlank()) {
+            this.scope = normalizedScope;
         }
-        txBytesUpstream.set(0);
-        txBytesDownstream.set(0);
-        txAppliedToxics.clear();
+        txState.set(new TxState.Active(System.currentTimeMillis(), normalizedScope));
         matchedToxicNames.clear();
         synchronized (this) {
             upstreamBuffer.reset();
@@ -234,35 +367,50 @@ public class NetEmContext {
         for (ByteStreamMatcher.StreamScanner scanner : scanners.values()) {
             scanner.reset();
         }
-        txTerminationReason = "NORMAL_EOF";
+    }
+
+    /**
+     * Ensures a transaction is active for downstream/server-first traffic without clearing
+     * upstream pattern-match state or buffered request bytes (prevents keep-alive races).
+     */
+    public void ensureTransactionActive() {
+        txState.compareAndSet(IDLE, new TxState.Active(System.currentTimeMillis(), ""));
+    }
+
+    public TxState getTxState() {
+        return txState.get();
     }
 
     public boolean isTransactionActive() {
-        return txActive.get();
+        return txState.get() instanceof TxState.Active;
     }
 
-    public void completeTransaction(NetEmCircularJournal journal, String defaultReason) {
-        if (!txActive.compareAndSet(true, false)) {
+    public void completeTransaction(NetEmCircularJournal journal, TerminationReason defaultReason) {
+        TxState previous = txState.getAndSet(IDLE);
+        if (!(previous instanceof TxState.Active active)) {
             return;
         }
-        long duration = Math.max(0, System.currentTimeMillis() - txStartTimeEpochMs);
-        long up = txBytesUpstream.get();
-        long down = txBytesDownstream.get();
-        boolean impaired = !txAppliedToxics.isEmpty();
-        String applied = String.join(", ", txAppliedToxics);
-        String reason = "NORMAL_EOF".equals(txTerminationReason) ? defaultReason : txTerminationReason;
+        long duration = Math.max(0, System.currentTimeMillis() - active.startTimeEpochMs());
+        long up = active.bytesUpstream();
+        long down = active.bytesDownstream();
+        boolean impaired = active.isImpaired();
+        if (up == 0 && down == 0 && !impaired) {
+            return;
+        }
+        TerminationReason reason = active.terminationReason() instanceof TerminationReason.NormalEof
+                ? defaultReason
+                : active.terminationReason();
 
         stats.recordTransferCompletion(impaired, up, down);
 
         String clientAddr = clientSocket.getRemoteSocketAddress() != null
                 ? clientSocket.getRemoteSocketAddress().toString()
                 : "unknown";
-
-        String recordedScope = (txScope != null && !txScope.isBlank()) ? txScope : scope;
+        String recordedScope = !active.scope().isBlank() ? active.scope() : scope;
 
         NetEmJournalEntry entry = new NetEmJournalEntry(
                 journal.getTotalRecordedCount(),
-                txStartTimeEpochMs,
+                active.startTimeEpochMs(),
                 proxyName,
                 clientAddr,
                 recordedScope,
@@ -270,8 +418,8 @@ public class NetEmContext {
                 up,
                 down,
                 impaired,
-                applied,
-                reason);
+                active.appliedToxicsString(),
+                reason.label());
         journal.record(entry);
     }
 
@@ -283,16 +431,15 @@ public class NetEmContext {
         return direction == NetEmStreamDirection.UPSTREAM ? targetSocket : clientSocket;
     }
 
-    public Object getAttribute(String key) {
-        return attributes.get(key);
+    public boolean computeToxicityDecision(String toxicName, BooleanSupplier decision) {
+        Objects.requireNonNull(toxicName, "toxicName must not be null");
+        Objects.requireNonNull(decision, "decision must not be null");
+        return toxicityDecisions.computeIfAbsent(toxicName, k -> decision.getAsBoolean());
     }
 
-    public void setAttribute(String key, Object value) {
-        if (value != null) {
-            attributes.put(key, value);
-        } else {
-            attributes.remove(key);
-        }
+    public AtomicLong getOrCreateByteCounter(String key) {
+        Objects.requireNonNull(key, "key must not be null");
+        return byteCounters.computeIfAbsent(key, k -> new AtomicLong(0));
     }
 
     public boolean isClosed() {

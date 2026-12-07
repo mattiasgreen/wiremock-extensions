@@ -20,21 +20,36 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class TcpNetEmProxy implements AutoCloseable {
+
+    /**
+     * Algebraic proxy lifecycle state eliminating the {@code running x nullable ServerSocket x boundPort} product.
+     */
+    public sealed interface ProxyLifecycle {
+        record Stopped() implements ProxyLifecycle {}
+
+        record Running(ServerSocket socket, int boundPort) implements ProxyLifecycle {
+            public Running {
+                Objects.requireNonNull(socket, "socket must not be null");
+                if (boundPort <= 0) {
+                    throw new IllegalArgumentException("boundPort must be > 0, got: " + boundPort);
+                }
+            }
+        }
+    }
+
+    private static final ProxyLifecycle STOPPED = new ProxyLifecycle.Stopped();
 
     private volatile NetEmProxyConfig config;
     private final NetEmCircularJournal journal;
     private final NetEmStats stats = new NetEmStats();
     private final ConcurrentMap<String, NetEmImpairment> impairments = new ConcurrentHashMap<>();
     private final Set<Socket> activeSockets = ConcurrentHashMap.newKeySet();
-    private final AtomicBoolean running = new AtomicBoolean(false);
+    private final AtomicReference<ProxyLifecycle> lifecycle = new AtomicReference<>(STOPPED);
     private final AtomicLong connectionCounter = new AtomicLong(0);
-
-    private volatile ServerSocket serverSocket;
-    private volatile int boundPort;
 
     public TcpNetEmProxy(NetEmProxyConfig config) {
         this(config, new NetEmCircularJournal());
@@ -46,26 +61,26 @@ public class TcpNetEmProxy implements AutoCloseable {
     }
 
     public synchronized void start() throws IOException {
-        if (running.get()) {
+        if (lifecycle.get() instanceof ProxyLifecycle.Running) {
             return;
         }
 
         ServerSocket ss = new ServerSocket();
         ss.setReuseAddress(true);
         ss.bind(new InetSocketAddress(config.getListenPort()));
-        this.serverSocket = ss;
-        this.boundPort = ss.getLocalPort();
+        int boundPort = ss.getLocalPort();
         if (config.getListenPort() != boundPort) {
             this.config = config.withListenPort(boundPort);
         }
 
-        running.set(true);
-        Thread.ofVirtual().name("netem-" + config.getName() + "-accept").start(this::acceptLoop);
+        ProxyLifecycle.Running running = new ProxyLifecycle.Running(ss, boundPort);
+        lifecycle.set(running);
+        Thread.ofVirtual().name("netem-" + config.getName() + "-accept").start(() -> acceptLoop(running));
     }
 
-    private void acceptLoop() {
-        ServerSocket ss = this.serverSocket;
-        while (running.get() && ss != null && !ss.isClosed()) {
+    private void acceptLoop(ProxyLifecycle.Running running) {
+        ServerSocket ss = running.socket();
+        while (lifecycle.get() == running && !ss.isClosed()) {
             try {
                 Socket clientSocket = ss.accept();
                 if (!config.isEnabled()) {
@@ -76,7 +91,7 @@ public class TcpNetEmProxy implements AutoCloseable {
                         .name("netem-" + config.getName() + "-conn-" + connectionCounter.incrementAndGet())
                         .start(() -> handleConnection(clientSocket));
             } catch (IOException e) {
-                if (!running.get()) {
+                if (lifecycle.get() != running) {
                     break;
                 }
             }
@@ -101,29 +116,25 @@ public class TcpNetEmProxy implements AutoCloseable {
 
             Thread upThread = Thread.ofVirtual()
                     .name("netem-" + config.getName() + "-up-" + connId)
-                    .start(() -> {
-                        new NetEmPipe(
-                                        clientSocket,
-                                        targetSocket,
-                                        NetEmStreamDirection.UPSTREAM,
-                                        context,
-                                        impairments::values,
-                                        journal)
-                                .run();
-                    });
+                    .start(() -> new NetEmPipe(
+                                    clientSocket,
+                                    targetSocket,
+                                    NetEmStreamDirection.UPSTREAM,
+                                    context,
+                                    impairments::values,
+                                    journal)
+                            .run());
 
             Thread downThread = Thread.ofVirtual()
                     .name("netem-" + config.getName() + "-down-" + connId)
-                    .start(() -> {
-                        new NetEmPipe(
-                                        targetSocket,
-                                        clientSocket,
-                                        NetEmStreamDirection.DOWNSTREAM,
-                                        context,
-                                        impairments::values,
-                                        journal)
-                                .run();
-                    });
+                    .start(() -> new NetEmPipe(
+                                    targetSocket,
+                                    clientSocket,
+                                    NetEmStreamDirection.DOWNSTREAM,
+                                    context,
+                                    impairments::values,
+                                    journal)
+                            .run());
 
             try {
                 upThread.join();
@@ -131,74 +142,79 @@ public class TcpNetEmProxy implements AutoCloseable {
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             } finally {
-                stats.decrementActiveConnections();
-                activeSockets.remove(clientSocket);
-                activeSockets.remove(targetSocket);
-
-                if (context.isTransactionActive()) {
-                    context.completeTransaction(journal, context.getTerminationReason());
-                } else if (context.getBytesUpstream() == 0
-                        && context.getBytesDownstream() == 0
-                        && context.isImpaired()) {
-                    long connUpBytes = context.getBytesUpstream();
-                    long connDownBytes = context.getBytesDownstream();
-                    boolean impaired = context.isImpaired();
-                    stats.recordTransferCompletion(impaired, connUpBytes, connDownBytes);
-
-                    String clientAddr = clientSocket.getRemoteSocketAddress() != null
-                            ? clientSocket.getRemoteSocketAddress().toString()
-                            : "unknown";
-
-                    NetEmJournalEntry entry = new NetEmJournalEntry(
-                            journal.getTotalRecordedCount(),
-                            context.getStartTimeEpochMs(),
-                            config.getName(),
-                            clientAddr,
-                            context.getScope(),
-                            context.getDurationMs(),
-                            connUpBytes,
-                            connDownBytes,
-                            impaired,
-                            context.getAppliedToxicsString(),
-                            context.getTerminationReason());
-                    journal.record(entry);
-                }
+                finalizeConnection(clientSocket, targetSocket, context);
             }
 
         } catch (IOException e) {
-            closeQuietly(clientSocket);
-            closeQuietly(rawTargetSocket);
-            activeSockets.remove(clientSocket);
-            activeSockets.remove(rawTargetSocket);
-            String clientAddr = clientSocket.getRemoteSocketAddress() != null
-                    ? clientSocket.getRemoteSocketAddress().toString()
-                    : "unknown";
+            recordConnectFailure(clientSocket, rawTargetSocket, e);
+        }
+    }
+
+    private void finalizeConnection(Socket clientSocket, Socket targetSocket, NetEmContext context) {
+        stats.decrementActiveConnections();
+        activeSockets.remove(clientSocket);
+        activeSockets.remove(targetSocket);
+
+        if (context.isTransactionActive()) {
+            context.completeTransaction(journal, context.getTerminationReason());
+        } else if (context.getBytesUpstream() == 0 && context.getBytesDownstream() == 0 && context.isImpaired()) {
+            long connUpBytes = context.getBytesUpstream();
+            long connDownBytes = context.getBytesDownstream();
+            boolean impaired = context.isImpaired();
+            stats.recordTransferCompletion(impaired, connUpBytes, connDownBytes);
+
             NetEmJournalEntry entry = new NetEmJournalEntry(
                     journal.getTotalRecordedCount(),
-                    System.currentTimeMillis(),
+                    context.getStartTimeEpochMs(),
                     config.getName(),
-                    clientAddr,
-                    null,
-                    0,
-                    0,
-                    0,
-                    false,
-                    "",
-                    "CONNECT_FAILED: " + e.getMessage());
+                    formatRemoteAddress(clientSocket),
+                    context.getScope(),
+                    context.getDurationMs(),
+                    connUpBytes,
+                    connDownBytes,
+                    impaired,
+                    context.getAppliedToxicsString(),
+                    context.getTerminationReason().label());
             journal.record(entry);
         }
     }
 
+    private void recordConnectFailure(Socket clientSocket, Socket rawTargetSocket, IOException error) {
+        closeQuietly(clientSocket);
+        closeQuietly(rawTargetSocket);
+        activeSockets.remove(clientSocket);
+        activeSockets.remove(rawTargetSocket);
+        NetEmContext.TerminationReason reason = new NetEmContext.TerminationReason.ConnectFailed(error.getMessage());
+        NetEmJournalEntry entry = new NetEmJournalEntry(
+                journal.getTotalRecordedCount(),
+                System.currentTimeMillis(),
+                config.getName(),
+                formatRemoteAddress(clientSocket),
+                null,
+                0,
+                0,
+                0,
+                false,
+                "",
+                reason.label());
+        journal.record(entry);
+    }
+
+    private static String formatRemoteAddress(Socket socket) {
+        return socket.getRemoteSocketAddress() != null
+                ? socket.getRemoteSocketAddress().toString()
+                : "unknown";
+    }
+
     public synchronized void stop() {
-        if (!running.compareAndSet(true, false)) {
+        ProxyLifecycle previous = lifecycle.getAndSet(STOPPED);
+        if (!(previous instanceof ProxyLifecycle.Running running)) {
             return;
         }
-        if (serverSocket != null) {
-            try {
-                serverSocket.close();
-            } catch (IOException ignored) {
-                // Quiet close
-            }
+        try {
+            running.socket().close();
+        } catch (IOException ignored) {
+            // Quiet close
         }
         for (Socket s : activeSockets) {
             closeQuietly(s);
@@ -215,12 +231,16 @@ public class TcpNetEmProxy implements AutoCloseable {
         return config;
     }
 
-    public synchronized int getPort() {
-        return boundPort;
+    public ProxyLifecycle getLifecycle() {
+        return lifecycle.get();
+    }
+
+    public int getPort() {
+        return lifecycle.get() instanceof ProxyLifecycle.Running running ? running.boundPort() : 0;
     }
 
     public boolean isRunning() {
-        return running.get();
+        return lifecycle.get() instanceof ProxyLifecycle.Running;
     }
 
     public NetEmStats getStats() {

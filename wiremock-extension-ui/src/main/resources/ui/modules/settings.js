@@ -6,6 +6,7 @@
 import { elements, escapeHtml } from './dom.js';
 import { showToast } from './dialog.js';
 import { state, uiActions, setTargetUrlInLocation, getWireMockUri } from './state.js';
+import { notAsked, modalSettings, modalClosed, isModalOpen, getTargetConfig } from './core/app-state.js';
 import { renderTargetCapabilities } from './capabilities.js';
 import { enableDemoMode, disableDemoMode, isDemoModeActive } from './api.js';
 
@@ -300,6 +301,9 @@ export function switchSettingsTab(tab = 'target') {
   });
 
   const isTarget = activeTab === 'target';
+  if (isModalOpen(state.modal, 'settings')) {
+    state.modal = modalSettings(activeTab);
+  }
   if (elements.btnResetTargetHost) elements.btnResetTargetHost.classList.toggle('hidden', !isTarget);
   if (elements.btnDemoTargetHost) elements.btnDemoTargetHost.classList.toggle('hidden', !isTarget);
   if (elements.btnSaveTargetHost) elements.btnSaveTargetHost.classList.toggle('hidden', !isTarget);
@@ -312,8 +316,9 @@ export function openSettingsModal(initialTab = 'target') {
   if (!modal) return;
 
   // Populate Target Host controls
+  const targetConfig = getTargetConfig(state);
   if (elements.inputTargetHost) {
-    elements.inputTargetHost.value = (state.targetConfig && state.targetConfig.fullUrl) || state.apiBaseUrl || '';
+    elements.inputTargetHost.value = (targetConfig && targetConfig.fullUrl) || state.apiBaseUrl || '';
   }
   if (state.connectionStrategy === 'direct') {
     if (elements.radioStrategyDirect) elements.radioStrategyDirect.checked = true;
@@ -347,6 +352,7 @@ export function openSettingsModal(initialTab = 'target') {
     elements.settingsImportFeedback.textContent = '';
   }
 
+  state.modal = modalSettings(initialTab);
   switchSettingsTab(initialTab);
   modal.classList.remove('hidden');
 
@@ -359,6 +365,9 @@ export function closeSettingsModal() {
   const modal = elements.modalSettings || document.getElementById('modal-settings');
   if (modal) {
     modal.classList.add('hidden');
+  }
+  if (isModalOpen(state.modal, 'settings')) {
+    state.modal = modalClosed();
   }
 }
 
@@ -507,6 +516,7 @@ export function updateTargetHostDisplay() {
   }
 
   const demoActive = isDemoModeActive();
+  const targetConfig = getTargetConfig(state);
 
   if (elements.demoModeBadge) {
     elements.demoModeBadge.classList.toggle('hidden', !demoActive);
@@ -515,9 +525,9 @@ export function updateTargetHostDisplay() {
   if (elements.targetHostLabel) {
     if (demoActive) {
       elements.targetHostLabel.textContent = 'Target: ✨ Demo Mode (In-Browser)';
-    } else if (state.targetConfig) {
+    } else if (targetConfig) {
       const modeStr = state.connectionStrategy === 'direct' ? 'direct' : 'proxied';
-      elements.targetHostLabel.textContent = `Target: ${state.targetConfig.fullUrl} (${modeStr})`;
+      elements.targetHostLabel.textContent = `Target: ${targetConfig.fullUrl} (${modeStr})`;
     } else {
       elements.targetHostLabel.textContent = 'Target: (same-origin)';
     }
@@ -526,12 +536,12 @@ export function updateTargetHostDisplay() {
     if (demoActive) {
       elements.targetHostDot.className = 'target-host-dot demo';
     } else {
-      elements.targetHostDot.className = state.targetConfig
+      elements.targetHostDot.className = targetConfig
         ? 'target-host-dot remote'
         : 'target-host-dot';
     }
   }
-  const upstreamUrl = state.targetConfig ? state.targetConfig.fullUrl : '';
+  const upstreamUrl = targetConfig ? targetConfig.fullUrl : '';
   if (elements.linkSwaggerUi) {
     elements.linkSwaggerUi.href = upstreamUrl
       ? `${upstreamUrl}/__admin/swagger-ui/`
@@ -623,8 +633,7 @@ export function initTargetConnectionModal({ loadData, loadVersionInfo, onHeaders
   }
 
   const applyTargetHost = (newTarget, strategy) => {
-    state.capabilitiesDetected = false;
-    state.backendVersionInfo = null;
+    state.capabilitiesResource = notAsked();
     if (newTarget) {
       disableDemoMode();
     }

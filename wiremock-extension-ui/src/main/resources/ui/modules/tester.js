@@ -3,6 +3,7 @@
  * and execution history manager.
  */
 import { state, uiActions, registerUiActions } from './state.js';
+import { getCapabilities, getContextStub } from './core/app-state.js';
 import { elements, escapeHtml, formatBytes } from './dom.js';
 import { normalizeJsonPayload } from './base64.js';
 import { detectFormat } from './highlighter.js';
@@ -228,7 +229,7 @@ function syncProtocolSendCapability(proto) {
   if (sendBtn) {
     sendBtn.textContent = adapter.sendLabel;
     if (proto === 'casual') {
-      const ok = !(state.capabilities && state.capabilities.casual === false);
+      const ok = getCapabilities(state).casual !== false;
       applyControlState(sendBtn, ok, 'Casual Tester requires wiremock-extension-casual (/__admin/casual/config)');
       if (ok) sendBtn.title = adapter.sendTitle;
     } else {
@@ -614,7 +615,6 @@ export function restoreHistoryItem(item) {
 }
 
 export function setInspectorTab(tab) {
-  state.activeInspectorTab = tab;
   [elements.btnTesterTabResponse, elements.btnTesterTabRequest, elements.btnTesterTabBoth].forEach(b => b?.classList.remove('active'));
   const container = document.getElementById('tester-inspector-content');
   if (!container) return;
@@ -925,7 +925,7 @@ export function sendStubToTester(stub, switchTab = true) {
   renderLocalHeaderChips();
   setTesterBody(body);
 
-  state.contextStub = stub;
+  state.contextStubId = stub.id || stub.uuid || null;
   if (elements.testerContextBanner) {
     elements.testerContextBanner.classList.remove('hidden');
     if (elements.testerContextTitle) elements.testerContextTitle.textContent = `Pre-filled from stub: ${stub.name ? `"${stub.name}" (${method} ${path})` : `${method} ${path}`}`;
@@ -1081,9 +1081,12 @@ export function initTesterTab() {
     if (copyText) copyWithFeedback(copyText, copyRespBtn, 'Response copied to clipboard');
   });
 
-  elements.btnTesterResetStub?.addEventListener('click', () => { if (state.contextStub) sendStubToTester(state.contextStub); });
+  elements.btnTesterResetStub?.addEventListener('click', () => {
+    const ctxStub = getContextStub(state, state.currentStubs);
+    if (ctxStub) sendStubToTester(ctxStub);
+  });
   elements.btnTesterClearContext?.addEventListener('click', () => {
-    state.contextStub = null;
+    state.contextStubId = null;
     state.selectedStubId = null;
     document.querySelectorAll('.stub-card').forEach(el => el.classList.remove('selected'));
     elements.testerContextBanner?.classList.add('hidden');

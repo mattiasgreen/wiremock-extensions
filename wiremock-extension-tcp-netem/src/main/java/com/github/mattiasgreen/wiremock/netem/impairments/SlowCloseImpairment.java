@@ -24,7 +24,7 @@ public class SlowCloseImpairment implements NetEmImpairment {
     public void onEof(NetEmContext context, NetEmStreamDirection direction, ByteConsumer forwarder) throws IOException {
         if (shouldApply(context, direction) && delayMs > 0) {
             context.markToxicApplied(config.getName());
-            context.setTerminationReason("SLOW_CLOSE");
+            context.setTerminationReason(NetEmContext.TerminationReason.SLOW_CLOSE);
             try {
                 Thread.sleep(delayMs);
             } catch (InterruptedException e) {

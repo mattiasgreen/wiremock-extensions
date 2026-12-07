@@ -1,5 +1,6 @@
 package com.github.mattiasgreen.wiremock.openapi;
 
+import com.github.mattiasgreen.wiremock.openapi.core.GenerationStrategy;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -7,25 +8,18 @@ import java.util.Objects;
 
 /**
  * Options configuring how OpenAPI specifications are converted into WireMock stub mappings.
+ *
+ * <p>{@link GenerationStrategy} is the single source of truth for mode-specific settings,
+ * preventing cross-mode illegal state combinations.
  */
 public record OpenApiStubOptions(
-        boolean includeOnlySuccessResponses,
+        GenerationStrategy strategy,
         boolean matchRequiredQueryParams,
         boolean matchRequiredHeaders,
-        boolean useDefaultValues,
-        boolean useSyntheticExamples,
-        GenerationMode generationMode,
-        String proxyBaseUrl,
-        String targetProject,
-        Map<String, String> additionalProxyHeaders) {
+        String targetProject) {
 
     public OpenApiStubOptions {
-        Objects.requireNonNull(generationMode, "generationMode must not be null");
-        if (additionalProxyHeaders == null) {
-            additionalProxyHeaders = Collections.emptyMap();
-        } else {
-            additionalProxyHeaders = Collections.unmodifiableMap(new LinkedHashMap<>(additionalProxyHeaders));
-        }
+        Objects.requireNonNull(strategy, "strategy must not be null");
     }
 
     /**
@@ -38,15 +32,37 @@ public record OpenApiStubOptions(
             boolean useDefaultValues,
             boolean useSyntheticExamples) {
         this(
-                includeOnlySuccessResponses,
+                new GenerationStrategy.Synthetic(includeOnlySuccessResponses, useDefaultValues, useSyntheticExamples),
                 matchRequiredQueryParams,
                 matchRequiredHeaders,
-                useDefaultValues,
-                useSyntheticExamples,
-                GenerationMode.SYNTHETIC,
-                null,
-                null,
-                Collections.emptyMap());
+                null);
+    }
+
+    public GenerationMode generationMode() {
+        return switch (strategy) {
+            case GenerationStrategy.Synthetic ignored -> GenerationMode.SYNTHETIC;
+            case GenerationStrategy.Proxy ignored -> GenerationMode.PROXY;
+        };
+    }
+
+    public boolean includeOnlySuccessResponses() {
+        return strategy instanceof GenerationStrategy.Synthetic s && s.includeOnlySuccessResponses();
+    }
+
+    public boolean useDefaultValues() {
+        return strategy instanceof GenerationStrategy.Synthetic s && s.useDefaultValues();
+    }
+
+    public boolean useSyntheticExamples() {
+        return strategy instanceof GenerationStrategy.Synthetic s && s.useSyntheticExamples();
+    }
+
+    public String proxyBaseUrl() {
+        return strategy instanceof GenerationStrategy.Proxy p ? p.baseUrl().orElse(null) : null;
+    }
+
+    public Map<String, String> additionalProxyHeaders() {
+        return strategy instanceof GenerationStrategy.Proxy p ? p.additionalHeaders() : Collections.emptyMap();
     }
 
     public static Builder builder() {
@@ -58,6 +74,7 @@ public record OpenApiStubOptions(
     }
 
     public static class Builder {
+        private GenerationStrategy explicitStrategy = null;
         private boolean includeOnlySuccessResponses = false;
         private boolean matchRequiredQueryParams = true;
         private boolean matchRequiredHeaders = true;
@@ -66,7 +83,12 @@ public record OpenApiStubOptions(
         private GenerationMode generationMode = GenerationMode.SYNTHETIC;
         private String proxyBaseUrl = null;
         private String targetProject = null;
-        private Map<String, String> additionalProxyHeaders = new LinkedHashMap<>();
+        private final Map<String, String> additionalProxyHeaders = new LinkedHashMap<>();
+
+        public Builder strategy(GenerationStrategy strategy) {
+            this.explicitStrategy = Objects.requireNonNull(strategy, "strategy must not be null");
+            return this;
+        }
 
         public Builder includeOnlySuccessResponses(boolean includeOnlySuccessResponses) {
             this.includeOnlySuccessResponses = includeOnlySuccessResponses;
@@ -100,9 +122,6 @@ public record OpenApiStubOptions(
 
         public Builder proxyBaseUrl(String proxyBaseUrl) {
             this.proxyBaseUrl = proxyBaseUrl;
-            if (proxyBaseUrl != null && !proxyBaseUrl.isBlank() && this.generationMode == GenerationMode.SYNTHETIC) {
-                this.generationMode = GenerationMode.PROXY;
-            }
             return this;
         }
 
@@ -126,16 +145,20 @@ public record OpenApiStubOptions(
         }
 
         public OpenApiStubOptions build() {
+            GenerationStrategy resolvedStrategy = resolveStrategy();
             return new OpenApiStubOptions(
-                    includeOnlySuccessResponses,
-                    matchRequiredQueryParams,
-                    matchRequiredHeaders,
-                    useDefaultValues,
-                    useSyntheticExamples,
-                    generationMode,
-                    proxyBaseUrl,
-                    targetProject,
-                    additionalProxyHeaders);
+                    resolvedStrategy, matchRequiredQueryParams, matchRequiredHeaders, targetProject);
+        }
+
+        private GenerationStrategy resolveStrategy() {
+            if (explicitStrategy != null) {
+                return explicitStrategy;
+            }
+            if (generationMode == GenerationMode.PROXY) {
+                return GenerationStrategy.Proxy.of(proxyBaseUrl, additionalProxyHeaders);
+            }
+            return new GenerationStrategy.Synthetic(
+                    includeOnlySuccessResponses, useDefaultValues, useSyntheticExamples);
         }
     }
 }

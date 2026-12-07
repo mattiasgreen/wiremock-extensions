@@ -1292,7 +1292,6 @@ public class UiModuleUnitTest {
                         response: { status: 200 }
                     }
                 ];
-                state.selectedProject = null;
                 state.statusFilter = "all";
 
                 const allVisible = getVisibleCatalogStubs("");
@@ -1321,7 +1320,6 @@ public class UiModuleUnitTest {
                 const foundDisabled = findCatalogStubById("disabled-1");
 
                 // Reset state
-                state.selectedProject = null;
                 state.statusFilter = "all";
                 state.currentStubs = [];
 
@@ -3040,7 +3038,6 @@ public class UiModuleUnitTest {
                 const prevMappings = stubCatalog._mappings;
                 const prevSelected = new Set(state.selectedStubIds);
                 const prevStatus = state.statusFilter;
-                const prevProject = state.selectedProject;
                 const searchEl = document.getElementById('search-box');
                 const prevSearch = searchEl ? searchEl.value : '';
 
@@ -3053,7 +3050,6 @@ public class UiModuleUnitTest {
                     state.selectedStubIds = new Set(['s-1', 's-2', 's-3']);
 
                     state.statusFilter = 'all';
-                    state.selectedProject = null;
                     if (searchEl) searchEl.value = '';
                     const allVisible = getVisibleSelectedStubIds();
 
@@ -3073,7 +3069,6 @@ public class UiModuleUnitTest {
                     stubCatalog.setMappings(prevMappings);
                     state.selectedStubIds = prevSelected;
                     state.statusFilter = prevStatus;
-                    state.selectedProject = prevProject;
                     if (searchEl) searchEl.value = prevSearch;
                 }
             }
@@ -3350,5 +3345,225 @@ public class UiModuleUnitTest {
         assertThat(((Number) statsMap.get("total")).intValue()).isEqualTo(3);
         assertThat(((Number) result.get("syncedCount")).intValue()).isEqualTo(3);
         assertThat(result.get("foundViaSingleton")).isEqualTo("j-3");
+    }
+
+    @Test
+    @DisplayName("app-state: RemoteData ADT, ModalState tagged union, pure URL/strategy resolvers, and selectors")
+    void testAppStateCoreAdtsAndPureSelectors() {
+        String script =
+                """
+            async () => {
+                const core = await import('./modules/core/app-state.js');
+                const { state } = await import('./modules/state.js');
+                const { openSettingsModal, switchSettingsTab, closeSettingsModal } = await import('./modules/settings.js');
+                const { openDocumentWorkspace, closeDocumentWorkspace } = await import('./modules/document-workspace.js');
+
+                // 1. RemoteData ADT
+                const rdNotAsked = core.notAsked();
+                const rdLoading = core.loading();
+                const rdFail = core.failure(new Error('network timeout'));
+                const rdOk = core.success({ count: 42 });
+
+                // 2. ModalState tagged union
+                const mClosed = core.modalClosed();
+                const mWorkspace = core.modalDocumentWorkspace('Edit Stub', true, 'SECTION_EDITOR');
+                const mImport = core.modalImport('bundle');
+                const mSettings = core.modalSettings('headers');
+                const mNetem = core.modalNetemToxic();
+                const mBrokers = core.modalQueuesBrokers();
+
+                // 3. Pure URL & strategy resolvers
+                const parsed = core.parseTargetUrl('https://mock.corp.local:8443/prefix///');
+                const parsedNoScheme = core.parseTargetUrl('127.0.0.1:9090/');
+                const parsedEmpty = core.parseTargetUrl('   ');
+                const targetFromSearch = core.resolveTargetFromParams('?wiremock=http://wm:8080/', '');
+                const targetFromHash = core.resolveTargetFromParams('', '#stubs?target=http://hash-wm:9090/');
+                const stratFromSearch = core.resolveStrategyFromParams('?strategy=direct', '');
+                const stratFromHash = core.resolveStrategyFromParams('', '#stubs?strategy=direct');
+                const stratDefault = core.resolveStrategyFromParams('', '');
+                const uriFromTarget = core.computeWireMockUri(parsed, 'http://localhost:8080', '/__admin/ui/', '');
+                const uriFromLocation = core.computeWireMockUri(null, 'http://localhost:8080', '/app/__admin/ui/', '');
+                const uriFallback = core.computeWireMockUri(null, 'null', '', '');
+
+                // 4. Pure derived selectors
+                const sampleState = {
+                    apiBaseUrl: 'http://remote.local:8081/wm',
+                    capabilitiesResource: core.notAsked(),
+                    scenariosResource: core.notAsked(),
+                    journalResource: core.notAsked(),
+                    contextStubId: 'stub-2'
+                };
+                const capsBefore = core.getCapabilities(sampleState);
+                const detectedBefore = core.isCapabilitiesDetected(sampleState);
+                const versionBefore = core.getBackendVersionInfo(sampleState);
+
+                sampleState.capabilitiesResource = core.success({
+                    capabilities: { core: true, lifecycle: false, netem: false, metrics: false, casual: false, async: false, journal: false },
+                    versionInfo: { commit: 'abc1234', wiremockVersion: '3.13.0' }
+                });
+                const capsAfter = core.getCapabilities(sampleState);
+                const detectedAfter = core.isCapabilitiesDetected(sampleState);
+                const versionAfter = core.getBackendVersionInfo(sampleState);
+
+                sampleState.scenariosResource = core.success([{ name: 'OrderFlow', state: 'Started' }]);
+                sampleState.journalResource = core.success({ requests: [], meta: { total: 7 }, serverFiltered: true });
+                const ctxStub = core.getContextStub(sampleState, [
+                    { id: 'stub-1', name: 'First' },
+                    { id: 'stub-2', name: 'Second' }
+                ]);
+
+                // 5. Verify deleted redundant/dead fields are NOT present on live state
+                const deletedFields = [
+                    'targetConfig',
+                    'capabilities',
+                    'capabilitiesDetected',
+                    'backendVersionInfo',
+                    'selectedProject',
+                    'contextStub',
+                    'journalMeta',
+                    'journalServerFiltered',
+                    'journalTimeRange',
+                    'journalCurrentPage',
+                    'allScenarios',
+                    'activeInspectorTab'
+                ];
+                const leakedFields = deletedFields.filter(k => Object.prototype.hasOwnProperty.call(state, k));
+
+                // 6. Live ModalState transitions wired into UI controllers
+                openSettingsModal('target');
+                const modalAfterSettingsOpen = state.modal;
+                switchSettingsTab('exclusions');
+                const modalAfterSettingsTab = state.modal;
+                closeSettingsModal();
+                const modalAfterSettingsClose = state.modal;
+
+                openDocumentWorkspace({ title: 'Test Doc', text: '{}', format: 'json', editable: false });
+                const modalAfterWorkspaceOpen = state.modal;
+                closeDocumentWorkspace(true);
+                const modalAfterWorkspaceClose = state.modal;
+
+                return {
+                    rd: {
+                        notAsked: core.isNotAsked(rdNotAsked) && !core.isLoading(rdNotAsked),
+                        loading: core.isLoading(rdLoading) && !core.isSuccess(rdLoading),
+                        failure: core.isFailure(rdFail) && rdFail.error === 'network timeout',
+                        success: core.isSuccess(rdOk) && rdOk.data.count === 42
+                    },
+                    modals: {
+                        closedOpen: core.isModalOpen(mClosed),
+                        closedKind: core.getActiveModalKind(mClosed),
+                        workspaceOpen: core.isModalOpen(mWorkspace, 'document-workspace'),
+                        workspaceMode: mWorkspace.mode,
+                        importTab: mImport.activeTab,
+                        settingsTab: mSettings.activeTab,
+                        netemKind: mNetem.kind,
+                        brokersKind: mBrokers.kind
+                    },
+                    url: {
+                        parsedFull: parsed?.fullUrl,
+                        parsedPrefix: parsed?.prefix,
+                        parsedNoSchemeFull: parsedNoScheme?.fullUrl,
+                        parsedEmpty,
+                        targetFromSearch,
+                        targetFromHash,
+                        stratFromSearch,
+                        stratFromHash,
+                        stratDefault,
+                        uriFromTarget,
+                        uriFromLocation,
+                        uriFallback
+                    },
+                    selectors: {
+                        remoteFlag: core.isTargetingRemote(sampleState),
+                        derivedHost: core.getTargetConfig(sampleState)?.host,
+                        capsBeforeLifecycle: capsBefore.lifecycle,
+                        capsBeforeAsync: capsBefore.async,
+                        detectedBefore,
+                        versionBefore,
+                        capsAfterLifecycle: capsAfter.lifecycle,
+                        detectedAfter,
+                        versionAfterCommit: versionAfter?.commit,
+                        scenariosCount: core.getScenarios(sampleState).length,
+                        journalMetaTotal: core.getJournalMeta(sampleState)?.total,
+                        journalServerFiltered: core.isJournalServerFiltered(sampleState),
+                        ctxStubName: ctxStub?.name
+                    },
+                    leakedFields,
+                    liveModal: {
+                        settingsOpenKind: modalAfterSettingsOpen.kind,
+                        settingsOpenTab: modalAfterSettingsOpen.activeTab,
+                        settingsSwitchTab: modalAfterSettingsTab.activeTab,
+                        settingsCloseKind: modalAfterSettingsClose.kind,
+                        workspaceOpenKind: modalAfterWorkspaceOpen.kind,
+                        workspaceOpenTitle: modalAfterWorkspaceOpen.title,
+                        workspaceCloseKind: modalAfterWorkspaceClose.kind
+                    }
+                };
+            }
+        """;
+
+        @SuppressWarnings("unchecked")
+        java.util.Map<String, Object> result = (java.util.Map<String, Object>) evalJs(script);
+
+        @SuppressWarnings("unchecked")
+        java.util.Map<String, Object> rd = (java.util.Map<String, Object>) result.get("rd");
+        assertThat(rd.get("notAsked")).isEqualTo(true);
+        assertThat(rd.get("loading")).isEqualTo(true);
+        assertThat(rd.get("failure")).isEqualTo(true);
+        assertThat(rd.get("success")).isEqualTo(true);
+
+        @SuppressWarnings("unchecked")
+        java.util.Map<String, Object> modals = (java.util.Map<String, Object>) result.get("modals");
+        assertThat(modals.get("closedOpen")).isEqualTo(false);
+        assertThat(modals.get("closedKind")).isEqualTo("closed");
+        assertThat(modals.get("workspaceOpen")).isEqualTo(true);
+        assertThat(modals.get("workspaceMode")).isEqualTo("SECTION_EDITOR");
+        assertThat(modals.get("importTab")).isEqualTo("bundle");
+        assertThat(modals.get("settingsTab")).isEqualTo("headers");
+        assertThat(modals.get("netemKind")).isEqualTo("netem-toxic");
+        assertThat(modals.get("brokersKind")).isEqualTo("queues-brokers");
+
+        @SuppressWarnings("unchecked")
+        java.util.Map<String, Object> url = (java.util.Map<String, Object>) result.get("url");
+        assertThat(url.get("parsedFull")).isEqualTo("https://mock.corp.local:8443/prefix");
+        assertThat(url.get("parsedPrefix")).isEqualTo("/prefix");
+        assertThat(url.get("parsedNoSchemeFull")).isEqualTo("http://127.0.0.1:9090");
+        assertThat(url.get("parsedEmpty")).isNull();
+        assertThat(url.get("targetFromSearch")).isEqualTo("http://wm:8080");
+        assertThat(url.get("targetFromHash")).isEqualTo("http://hash-wm:9090");
+        assertThat(url.get("stratFromSearch")).isEqualTo("direct");
+        assertThat(url.get("stratFromHash")).isEqualTo("direct");
+        assertThat(url.get("stratDefault")).isEqualTo("proxy");
+        assertThat(url.get("uriFromTarget")).isEqualTo("https://mock.corp.local:8443/prefix");
+        assertThat(url.get("uriFromLocation")).isEqualTo("http://localhost:8080/app");
+        assertThat(url.get("uriFallback")).isEqualTo("http://localhost:8080");
+
+        @SuppressWarnings("unchecked")
+        java.util.Map<String, Object> selectors = (java.util.Map<String, Object>) result.get("selectors");
+        assertThat(selectors.get("remoteFlag")).isEqualTo(true);
+        assertThat(selectors.get("derivedHost")).isEqualTo("remote.local:8081");
+        assertThat(selectors.get("capsBeforeLifecycle")).isEqualTo(true);
+        assertThat(selectors.get("capsBeforeAsync")).isEqualTo(true);
+        assertThat(selectors.get("detectedBefore")).isEqualTo(false);
+        assertThat(selectors.get("versionBefore")).isNull();
+        assertThat(selectors.get("capsAfterLifecycle")).isEqualTo(false);
+        assertThat(selectors.get("detectedAfter")).isEqualTo(true);
+        assertThat(selectors.get("versionAfterCommit")).isEqualTo("abc1234");
+        assertThat(((Number) selectors.get("scenariosCount")).intValue()).isEqualTo(1);
+        assertThat(((Number) selectors.get("journalMetaTotal")).intValue()).isEqualTo(7);
+        assertThat(selectors.get("journalServerFiltered")).isEqualTo(true);
+        assertThat(selectors.get("ctxStubName")).isEqualTo("Second");
+
+        assertThat((List<?>) result.get("leakedFields")).isEmpty();
+
+        @SuppressWarnings("unchecked")
+        java.util.Map<String, Object> liveModal = (java.util.Map<String, Object>) result.get("liveModal");
+        assertThat(liveModal.get("settingsOpenKind")).isEqualTo("settings");
+        assertThat(liveModal.get("settingsOpenTab")).isEqualTo("target");
+        assertThat(liveModal.get("settingsSwitchTab")).isEqualTo("exclusions");
+        assertThat(liveModal.get("settingsCloseKind")).isEqualTo("closed");
+        assertThat(liveModal.get("workspaceOpenKind")).isEqualTo("document-workspace");
+        assertThat(liveModal.get("workspaceOpenTitle")).isEqualTo("Test Doc");
+        assertThat(liveModal.get("workspaceCloseKind")).isEqualTo("closed");
     }
 }

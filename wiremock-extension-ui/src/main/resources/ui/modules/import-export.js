@@ -3,6 +3,7 @@
  * Endpoint: POST /__admin/mappings/import
  */
 import { state, uiActions } from './state.js';
+import { modalImport, modalClosed, isModalOpen } from './core/app-state.js';
 import { elements } from './dom.js';
 import { showToast } from './dialog.js';
 import { importMappings } from './api.js';
@@ -268,6 +269,7 @@ export function openImportModal(initialTab = 'openapi') {
   initBundleImport();
   const modal = document.getElementById('openapi-modal');
   if (modal) {
+    state.modal = modalImport(initialTab);
     modal.classList.remove('hidden');
     switchImportTab(initialTab);
   }
@@ -276,6 +278,9 @@ export function openImportModal(initialTab = 'openapi') {
 export function closeImportModal() {
   const modal = document.getElementById('openapi-modal');
   if (modal) modal.classList.add('hidden');
+  if (isModalOpen(state.modal, 'import')) {
+    state.modal = modalClosed();
+  }
   setBundleContent('');
   const bundleFeedback = document.getElementById('bundle-import-feedback');
   if (bundleFeedback) {
@@ -289,6 +294,10 @@ export function switchImportTab(tabName) {
   const tabBundle = document.getElementById('import-tab-bundle');
   const viewOpenApi = document.getElementById('import-view-openapi');
   const viewBundle = document.getElementById('import-view-bundle');
+
+  if (isModalOpen(state.modal, 'import')) {
+    state.modal = modalImport(tabName);
+  }
 
   if (tabName === 'bundle') {
     if (tabBundle) tabBundle.classList.add('active');
