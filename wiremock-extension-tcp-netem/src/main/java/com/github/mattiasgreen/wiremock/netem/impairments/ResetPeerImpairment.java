@@ -46,7 +46,7 @@ public class ResetPeerImpairment implements NetEmImpairment {
 
     private void resetSocket(NetEmContext context, NetEmStreamDirection direction) throws IOException {
         context.markToxicApplied(config.getName());
-        context.setTerminationReason("RESET_PEER");
+        context.setTerminationReason(NetEmContext.TerminationReason.RESET_PEER);
         Socket clientSocket = context.getClientSocket();
         if (!clientSocket.isClosed()) {
             try {

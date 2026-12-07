@@ -17,6 +17,21 @@ public final class ByteStreamMatcher {
         HEX
     }
 
+    /**
+     * Algebraic state of a streaming KMP scan: either tracking a matched prefix length or permanently matched.
+     */
+    public sealed interface ScanState {
+        record Scanning(int prefixLen) implements ScanState {
+            public Scanning {
+                if (prefixLen < 0) {
+                    throw new IllegalArgumentException("prefixLen must be >= 0, got: " + prefixLen);
+                }
+            }
+        }
+
+        record Matched() implements ScanState {}
+    }
+
     private final byte[] patternBytes;
     private final int[] failureTable;
     private final PatternType patternType;
@@ -112,45 +127,54 @@ public final class ByteStreamMatcher {
      * Stateful streaming scanner maintaining KMP state across continuous TCP chunk boundaries.
      */
     public class StreamScanner {
-        private int matchedPrefix = 0;
-        private boolean matched = false;
+        private static final ScanState INITIAL = new ScanState.Scanning(0);
+        private static final ScanState MATCHED = new ScanState.Matched();
+
+        private ScanState state = INITIAL;
 
         public boolean update(byte[] buffer, int offset, int length) {
-            if (matched) {
+            if (state instanceof ScanState.Matched) {
                 return true;
             }
             if (patternBytes.length == 0) {
-                matched = true;
+                state = MATCHED;
                 return true;
             }
             if (buffer == null || length <= 0) {
                 return false;
             }
 
+            int prefix = ((ScanState.Scanning) state).prefixLen();
             int end = offset + length;
             for (int i = offset; i < end; i++) {
-                byte b = buffer[i];
-                while (matchedPrefix > 0 && patternBytes[matchedPrefix] != b) {
-                    matchedPrefix = failureTable[matchedPrefix - 1];
-                }
-                if (patternBytes[matchedPrefix] == b) {
-                    matchedPrefix++;
-                }
-                if (matchedPrefix == patternBytes.length) {
-                    matched = true;
+                prefix = advancePrefix(prefix, buffer[i]);
+                if (prefix == patternBytes.length) {
+                    state = MATCHED;
                     return true;
                 }
             }
+            state = new ScanState.Scanning(prefix);
             return false;
         }
 
+        private int advancePrefix(int prefix, byte b) {
+            int j = prefix;
+            while (j > 0 && patternBytes[j] != b) {
+                j = failureTable[j - 1];
+            }
+            return patternBytes[j] == b ? j + 1 : j;
+        }
+
+        public ScanState getState() {
+            return state;
+        }
+
         public boolean isMatched() {
-            return matched;
+            return state instanceof ScanState.Matched;
         }
 
         public void reset() {
-            matchedPrefix = 0;
-            matched = false;
+            state = INITIAL;
         }
     }
 }

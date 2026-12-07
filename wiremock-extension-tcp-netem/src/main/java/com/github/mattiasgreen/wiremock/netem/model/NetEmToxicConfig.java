@@ -1,21 +1,89 @@
 package com.github.mattiasgreen.wiremock.netem.model;
 
 import com.fasterxml.jackson.annotation.JsonCreator;
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 
 @JsonInclude(JsonInclude.Include.NON_NULL)
-public class NetEmToxicConfig {
+public final class NetEmToxicConfig {
+
+    /**
+     * Algebraic representation of a toxic's byte-stream filter pattern.
+     */
+    public sealed interface StreamPattern {
+        record Any() implements StreamPattern {}
+
+        record Ascii(String text) implements StreamPattern {
+            public Ascii {
+                Objects.requireNonNull(text, "text must not be null");
+                if (text.isBlank()) {
+                    throw new IllegalArgumentException("ASCII pattern text must not be blank");
+                }
+            }
+        }
+
+        record Hex(byte[] bytes) implements StreamPattern {
+            public Hex {
+                Objects.requireNonNull(bytes, "bytes must not be null");
+                if (bytes.length == 0) {
+                    throw new IllegalArgumentException("Hex pattern bytes must not be empty");
+                }
+                bytes = bytes.clone();
+            }
+
+            @Override
+            public byte[] bytes() {
+                return bytes.clone();
+            }
+
+            @Override
+            public boolean equals(Object o) {
+                return this == o || (o instanceof Hex other && Arrays.equals(bytes, other.bytes));
+            }
+
+            @Override
+            public int hashCode() {
+                return Arrays.hashCode(bytes);
+            }
+
+            @Override
+            public String toString() {
+                return "Hex[" + HexFormat.of().formatHex(bytes) + "]";
+            }
+        }
+    }
+
+    /**
+     * Validated toxicity probability in {@code [0.0, 1.0]}.
+     */
+    public record ToxicityRate(double value) {
+        public static final ToxicityRate ALWAYS = new ToxicityRate(1.0);
+        public static final ToxicityRate NEVER = new ToxicityRate(0.0);
+
+        public ToxicityRate {
+            if (Double.isNaN(value) || value < 0.0 || value > 1.0) {
+                throw new IllegalArgumentException("toxicity must be in [0.0, 1.0], got: " + value);
+            }
+        }
+
+        public static ToxicityRate of(Double value) {
+            return value == null ? ALWAYS : new ToxicityRate(value);
+        }
+    }
 
     private final String name;
     private final NetEmToxicType type;
     private final NetEmStreamDirection stream;
-    private final double toxicity;
+    private final ToxicityRate toxicityRate;
+    private final StreamPattern streamPattern;
     private final String pattern;
     private final String patternType;
     private final String clientIp;
@@ -33,30 +101,13 @@ public class NetEmToxicConfig {
             @JsonProperty("correlationId") String legacyCorrelationId,
             @JsonProperty("attributes") Map<String, Object> attributes) {
         this.name = Objects.requireNonNull(name, "name must not be null");
-        if (type instanceof NetEmToxicType toxicType) {
-            this.type = toxicType;
-        } else if (type instanceof String typeStr) {
-            this.type = NetEmToxicType.fromString(typeStr);
-        } else {
-            this.type = NetEmToxicType.LATENCY;
-        }
+        this.type = resolveType(type);
         this.stream = stream != null ? stream : NetEmStreamDirection.DOWNSTREAM;
-        this.toxicity = toxicity != null ? toxicity : 1.0;
-
-        if (pattern != null && !pattern.isBlank()) {
-            this.pattern = pattern;
-            this.patternType =
-                    (patternType != null && !patternType.isBlank()) ? patternType.toUpperCase(Locale.ROOT) : "ASCII";
-        } else if (legacyCorrelationId != null && !legacyCorrelationId.isBlank()) {
-            this.pattern = legacyCorrelationId;
-            this.patternType = "ASCII";
-        } else {
-            this.pattern = null;
-            this.patternType =
-                    (patternType != null && !patternType.isBlank()) ? patternType.toUpperCase(Locale.ROOT) : "ASCII";
-        }
-
-        this.clientIp = (clientIp != null && !clientIp.isBlank()) ? clientIp.trim() : null;
+        this.toxicityRate = ToxicityRate.of(toxicity);
+        this.pattern = resolvePatternText(pattern, legacyCorrelationId);
+        this.patternType = resolvePatternType(pattern, legacyCorrelationId, patternType);
+        this.streamPattern = resolveStreamPattern(this.pattern, this.patternType);
+        this.clientIp = normalizeOptional(clientIp);
         this.attributes = attributes != null ? new HashMap<>(attributes) : new HashMap<>();
     }
 
@@ -72,6 +123,59 @@ public class NetEmToxicConfig {
         this(name, type, stream, toxicity, pattern, patternType, clientIp, null, attributes);
     }
 
+    private static NetEmToxicType resolveType(Object type) {
+        if (type instanceof NetEmToxicType toxicType) {
+            return toxicType;
+        }
+        if (type instanceof String typeStr) {
+            return NetEmToxicType.fromString(typeStr);
+        }
+        return NetEmToxicType.LATENCY;
+    }
+
+    private static String resolvePatternText(String pattern, String legacyCorrelationId) {
+        if (isNonBlank(pattern)) {
+            return pattern;
+        }
+        return isNonBlank(legacyCorrelationId) ? legacyCorrelationId : null;
+    }
+
+    private static String resolvePatternType(String pattern, String legacyCorrelationId, String patternType) {
+        if (!isNonBlank(pattern) && isNonBlank(legacyCorrelationId)) {
+            return "ASCII";
+        }
+        return isNonBlank(patternType) ? patternType.toUpperCase(Locale.ROOT) : "ASCII";
+    }
+
+    private static StreamPattern resolveStreamPattern(String patternText, String normalizedType) {
+        if (patternText == null) {
+            return new StreamPattern.Any();
+        }
+        if ("HEX".equals(normalizedType) || "BYTES".equals(normalizedType)) {
+            return parseHexPattern(patternText);
+        }
+        return new StreamPattern.Ascii(patternText);
+    }
+
+    private static StreamPattern parseHexPattern(String patternText) {
+        String sanitized = patternText.replaceAll("[^0-9a-fA-F]", "");
+        if (sanitized.isEmpty()) {
+            return new StreamPattern.Any();
+        }
+        if (sanitized.length() % 2 != 0) {
+            throw new IllegalArgumentException("Hex pattern must contain an even number of hex digits: " + patternText);
+        }
+        return new StreamPattern.Hex(HexFormat.of().parseHex(sanitized));
+    }
+
+    private static boolean isNonBlank(String value) {
+        return value != null && !value.isBlank();
+    }
+
+    private static String normalizeOptional(String value) {
+        return isNonBlank(value) ? value.trim() : null;
+    }
+
     public String getName() {
         return name;
     }
@@ -85,7 +189,17 @@ public class NetEmToxicConfig {
     }
 
     public double getToxicity() {
-        return toxicity;
+        return toxicityRate.value();
+    }
+
+    @JsonIgnore
+    public ToxicityRate getToxicityRate() {
+        return toxicityRate;
+    }
+
+    @JsonIgnore
+    public StreamPattern getStreamPattern() {
+        return streamPattern;
     }
 
     public String getPattern() {
@@ -116,12 +230,9 @@ public class NetEmToxicConfig {
         Object val = attributes.get(key);
         if (val instanceof Number number) {
             return number.longValue();
-        } else if (val instanceof String str) {
-            try {
-                return Long.parseLong(str.trim());
-            } catch (NumberFormatException ignored) {
-                return defaultValue;
-            }
+        }
+        if (val instanceof String str) {
+            return parseLongOrDefault(str, defaultValue);
         }
         return defaultValue;
     }
@@ -130,14 +241,27 @@ public class NetEmToxicConfig {
         Object val = attributes.get(key);
         if (val instanceof Number number) {
             return number.intValue();
-        } else if (val instanceof String str) {
-            try {
-                return Integer.parseInt(str.trim());
-            } catch (NumberFormatException ignored) {
-                return defaultValue;
-            }
+        }
+        if (val instanceof String str) {
+            return parseIntOrDefault(str, defaultValue);
         }
         return defaultValue;
+    }
+
+    private static long parseLongOrDefault(String value, long defaultValue) {
+        try {
+            return Long.parseLong(value.trim());
+        } catch (NumberFormatException ignored) {
+            return defaultValue;
+        }
+    }
+
+    private static int parseIntOrDefault(String value, int defaultValue) {
+        try {
+            return Integer.parseInt(value.trim());
+        } catch (NumberFormatException ignored) {
+            return defaultValue;
+        }
     }
 
     public static Builder builder(String name, NetEmToxicType type) {

@@ -1,4 +1,4 @@
-package com.github.mattiasgreen.wiremock.netem.matcher;
+package com.github.mattiasgreen.wiremock.netem.engine;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -43,5 +43,14 @@ class SourceIpMatcherTest {
         InetAddress addr = InetAddress.getByName("127.0.0.1");
         assertThat(SourceIpMatcher.matches(addr, "127.0.0.1/abc")).isFalse();
         assertThat(SourceIpMatcher.matches(addr, "not-an-ip")).isFalse();
+    }
+
+    @Test
+    @DisplayName("Matches IPv6 loopback and CIDR blocks")
+    void shouldMatchIpv6() throws Exception {
+        InetAddress loopbackV6 = InetAddress.getByName("::1");
+        assertThat(SourceIpMatcher.matches(loopbackV6, "::1")).isTrue();
+        assertThat(SourceIpMatcher.matches(loopbackV6, "::1/128")).isTrue();
+        assertThat(SourceIpMatcher.matches(loopbackV6, "2001:db8::/32")).isFalse();
     }
 }

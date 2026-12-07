@@ -1,6 +1,6 @@
 package com.github.mattiasgreen.wiremock.netem.impairments;
 
-import com.github.mattiasgreen.wiremock.netem.matcher.SourceIpMatcher;
+import com.github.mattiasgreen.wiremock.netem.engine.SourceIpMatcher;
 import com.github.mattiasgreen.wiremock.netem.model.NetEmStreamDirection;
 import com.github.mattiasgreen.wiremock.netem.model.NetEmToxicConfig;
 import java.io.IOException;
@@ -12,32 +12,40 @@ public interface NetEmImpairment {
 
     default boolean shouldApply(NetEmContext context, NetEmStreamDirection direction) {
         NetEmToxicConfig config = getConfig();
+        return matchesDirection(config, direction)
+                && matchesClientIp(config, context)
+                && matchesStreamPattern(config, context)
+                && matchesToxicity(config, context);
+    }
 
-        // 1. Direction check
-        if (config.getStream() != NetEmStreamDirection.BOTH && config.getStream() != direction) {
-            return false;
+    private static boolean matchesDirection(NetEmToxicConfig config, NetEmStreamDirection direction) {
+        return config.getStream() == NetEmStreamDirection.BOTH || config.getStream() == direction;
+    }
+
+    private static boolean matchesClientIp(NetEmToxicConfig config, NetEmContext context) {
+        String clientIp = config.getClientIp();
+        if (clientIp == null || clientIp.isBlank()) {
+            return true;
         }
+        return SourceIpMatcher.matches(context.getClientSocket(), clientIp);
+    }
 
-        // 2. Client IP matching (Socket level)
-        if (config.getClientIp() != null && !config.getClientIp().isBlank()) {
-            if (!SourceIpMatcher.matches(context.getClientSocket(), config.getClientIp())) {
-                return false;
-            }
+    private static boolean matchesStreamPattern(NetEmToxicConfig config, NetEmContext context) {
+        if (config.getStreamPattern() instanceof NetEmToxicConfig.StreamPattern.Any) {
+            return true;
         }
-
-        // 3. Stream pattern matching (Byte stream level)
+        if (context.hasMatchedToxic(config.getName())) {
+            return true;
+        }
         String requiredPattern = config.getPattern();
-        if (requiredPattern != null && !requiredPattern.isBlank()) {
-            if (!context.hasMatchedToxic(config.getName())) {
-                if (context.matchesUpstreamPrefix(requiredPattern, config.getPatternType())) {
-                    context.markPatternMatched(config.getName(), requiredPattern);
-                } else {
-                    return false;
-                }
-            }
+        if (context.matchesUpstreamPrefix(requiredPattern, config.getPatternType())) {
+            context.markPatternMatched(config.getName(), requiredPattern);
+            return true;
         }
+        return false;
+    }
 
-        // 4. Toxicity probability (connection-scoped)
+    private static boolean matchesToxicity(NetEmToxicConfig config, NetEmContext context) {
         double toxicity = config.getToxicity();
         if (toxicity >= 1.0) {
             return true;
@@ -45,14 +53,8 @@ public interface NetEmImpairment {
         if (toxicity <= 0.0) {
             return false;
         }
-
-        String stateKey = "toxic_applied_" + config.getName();
-        Boolean applied = (Boolean) context.getAttribute(stateKey);
-        if (applied == null) {
-            applied = ThreadLocalRandom.current().nextDouble() < toxicity;
-            context.setAttribute(stateKey, applied);
-        }
-        return applied;
+        return context.computeToxicityDecision(
+                config.getName(), () -> ThreadLocalRandom.current().nextDouble() < toxicity);
     }
 
     default void onConnectionOpen(NetEmContext context, NetEmStreamDirection direction) throws IOException {}

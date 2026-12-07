@@ -33,7 +33,7 @@ public class TimeoutImpairment implements NetEmImpairment {
             throws IOException {
         if (shouldApply(context, direction)) {
             context.markToxicApplied(config.getName());
-            context.setTerminationReason("TIMEOUT");
+            context.setTerminationReason(NetEmContext.TerminationReason.TIMEOUT);
             try {
                 if (timeoutMs > 0) {
                     Thread.sleep(timeoutMs);
