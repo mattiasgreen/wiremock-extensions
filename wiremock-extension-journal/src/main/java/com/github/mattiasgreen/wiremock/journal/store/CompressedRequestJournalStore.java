@@ -1,5 +1,6 @@
 package com.github.mattiasgreen.wiremock.journal.store;
 
+import com.github.mattiasgreen.wiremock.journal.core.JournalConfigParser;
 import com.github.mattiasgreen.wiremock.journal.engine.AdaptiveJournalCompactor;
 import com.github.mattiasgreen.wiremock.journal.engine.DictionaryPool;
 import com.github.mattiasgreen.wiremock.journal.engine.JournalConfig;
@@ -24,6 +25,10 @@ import java.util.stream.Stream;
  * ingestion-time token indexing, and autonomous memory headroom governance.
  */
 public final class CompressedRequestJournalStore implements RequestJournalStore, IndexedBodyLookup {
+
+    private static final long REBALANCE_EVENT_THRESHOLD = 5_000L;
+    private static final long REBALANCE_EVICTION_THRESHOLD = 1_000L;
+    private static final long UNCOMPRESSED_OVERHEAD_BYTES = 512L;
 
     private final ConcurrentLinkedDeque<UUID> deque = new ConcurrentLinkedDeque<>();
     private final ConcurrentHashMap<UUID, ServeEvent> serveEvents = new ConcurrentHashMap<>();
@@ -64,10 +69,8 @@ public final class CompressedRequestJournalStore implements RequestJournalStore,
         this.governor = Objects.requireNonNull(governor, "governor must not be null");
         this.config = compactor.getConfig();
 
-        // Register emergency pruning listener with governor
         this.governor.registerLowMemoryListener(reason -> pruneOldestBatch(20));
 
-        // Listen for completed dictionary training to automatically upgrade cold-start events
         if (config.compressionEnabled()) {
             this.compactor.getDictionaryPool().onDictionaryTrained(this::rebalanceClusterAsync);
         }
@@ -116,34 +119,19 @@ public final class CompressedRequestJournalStore implements RequestJournalStore,
             return;
         }
 
-        // 1. Autonomous headroom check and batch eviction
         ensureMemoryHeadroom();
 
-        // 2. Compact event (compressed if enabled, raw otherwise)
-        ServeEvent eventToStore;
-        if (config.compressionEnabled()) {
-            eventToStore = compactor.compact(serveEvent);
-        } else {
-            eventToStore = serveEvent;
-            compactor.getSearchIndex().index(serveEvent.getId(), serveEvent);
-        }
-
+        ServeEvent eventToStore = prepareEventForStorage(serveEvent);
         UUID id = eventToStore.getId();
         serveEvents.put(id, eventToStore);
         deque.addFirst(id);
 
-        // Close race window: If the dictionary completed training while this event was being compacted,
-        // upgrade immediately so no event remains baseline-compressed in the cluster.
-        if (eventToStore instanceof CompressedServeEvent c && !c.isUsedDictionary()) {
-            if (compactor.getDictionaryPool().hasDictionary(c.getSignature())) {
-                upgradeEvent(id, c, c.getSignature());
-            }
-        }
+        upgradeIfDictionaryBecameReady(id, eventToStore);
 
         rawBytesTotal.addAndGet(calculateRawSize(eventToStore));
         compressedBytesTotal.addAndGet(calculateStoredSize(eventToStore));
 
-        if (config.compressionEnabled() && eventsSinceLastRebalance.incrementAndGet() >= 5000) {
+        if (config.compressionEnabled() && eventsSinceLastRebalance.incrementAndGet() >= REBALANCE_EVENT_THRESHOLD) {
             rebalanceAsync(false);
         }
     }
@@ -156,22 +144,17 @@ public final class CompressedRequestJournalStore implements RequestJournalStore,
     @Override
     public void removeLast() {
         UUID id = deque.pollLast();
-        if (id != null) {
-            ServeEvent removed;
-            synchronized (evictionStatsLock) {
-                removed = serveEvents.remove(id);
-                if (removed != null) {
-                    totalEvictions.incrementAndGet();
-                }
-            }
-            if (removed != null) {
-                rawBytesTotal.addAndGet(-calculateRawSize(removed));
-                compressedBytesTotal.addAndGet(-calculateStoredSize(removed));
-                compactor.getSearchIndex().remove(id);
-                if (config.compressionEnabled() && evictionsSinceLastRebalance.incrementAndGet() >= 1000) {
-                    rebalanceAsync(false);
-                }
-            }
+        if (id == null) {
+            return;
+        }
+        ServeEvent removed = removeAndCountEviction(id);
+        if (removed == null) {
+            return;
+        }
+        decrementCountersAndIndex(id, removed);
+        if (config.compressionEnabled()
+                && evictionsSinceLastRebalance.incrementAndGet() >= REBALANCE_EVICTION_THRESHOLD) {
+            rebalanceAsync(false);
         }
     }
 
@@ -193,9 +176,7 @@ public final class CompressedRequestJournalStore implements RequestJournalStore,
 
         ServeEvent old = serveEvents.get(id);
         if (old != null) {
-            rawBytesTotal.addAndGet(-calculateRawSize(old));
-            compressedBytesTotal.addAndGet(-calculateStoredSize(old));
-            compactor.getSearchIndex().remove(id);
+            decrementCountersAndIndex(id, old);
         }
 
         ServeEvent eventToStore = config.compressionEnabled() ? compactor.compact(serveEvent) : serveEvent;
@@ -217,9 +198,7 @@ public final class CompressedRequestJournalStore implements RequestJournalStore,
         deque.remove(id);
         ServeEvent removed = serveEvents.remove(id);
         if (removed != null) {
-            rawBytesTotal.addAndGet(-calculateRawSize(removed));
-            compressedBytesTotal.addAndGet(-calculateStoredSize(removed));
-            compactor.getSearchIndex().remove(id);
+            decrementCountersAndIndex(id, removed);
         }
     }
 
@@ -232,40 +211,6 @@ public final class CompressedRequestJournalStore implements RequestJournalStore,
         compactor.clear();
     }
 
-    private long calculateRawSize(ServeEvent event) {
-        if (event instanceof CompressedServeEvent c) {
-            return c.getRawRequestSize() + c.getRawResponseSize();
-        }
-        long reqLen = (event != null
-                        && event.getRequest() != null
-                        && event.getRequest().getBody() != null)
-                ? event.getRequest().getBody().length
-                : 0;
-        long respLen = (event != null
-                        && event.getResponse() != null
-                        && event.getResponse().getBody() != null)
-                ? event.getResponse().getBody().length
-                : 0;
-        return reqLen + respLen;
-    }
-
-    private long calculateStoredSize(ServeEvent event) {
-        if (event instanceof CompressedServeEvent c) {
-            return c.getStoredMemorySizeBytes();
-        }
-        return calculateRawSize(event) + 512;
-    }
-
-    private void ensureMemoryHeadroom() {
-        int eventCount = deque.size();
-        if (eventCount == 0) {
-            return;
-        }
-        long currentMem = Math.max(0, compressedBytesTotal.get());
-        long avgSize = Math.max(256, currentMem / eventCount);
-        governor.ensureHeadroom(currentMem, avgSize, eventCount, this::pruneOldestBatch);
-    }
-
     public void pruneOldestBatch(int count) {
         for (int i = 0; i < count && !deque.isEmpty(); i++) {
             removeLast();
@@ -276,25 +221,7 @@ public final class CompressedRequestJournalStore implements RequestJournalStore,
         if (!config.compressionEnabled() || signature == null) {
             return;
         }
-        Thread.ofVirtual().name("rebalance-" + signature.key()).start(() -> {
-            for (int pass = 0; pass < 2; pass++) {
-                for (UUID id : deque) {
-                    ServeEvent current = serveEvents.get(id);
-                    if (current instanceof CompressedServeEvent c && !c.isUsedDictionary()) {
-                        if (signature.equals(c.getSignature())
-                                && compactor.getDictionaryPool().hasDictionary(signature)) {
-                            upgradeEvent(id, c, signature);
-                        }
-                    }
-                }
-                if (pass == 0) {
-                    try {
-                        Thread.sleep(15);
-                    } catch (InterruptedException ignored) {
-                    }
-                }
-            }
-        });
+        Thread.ofVirtual().name("rebalance-" + signature.key()).start(() -> runClusterRebalancePasses(signature));
     }
 
     public void rebalanceAsync(boolean full) {
@@ -306,40 +233,21 @@ public final class CompressedRequestJournalStore implements RequestJournalStore,
 
         Thread.ofVirtual().name("rebalance-all").start(() -> {
             try {
-                for (UUID id : deque) {
-                    ServeEvent current = serveEvents.get(id);
-                    if (current instanceof CompressedServeEvent c) {
-                        ClusterSignature sig = full ? ClusterSignature.of(c) : c.getSignature();
-                        if (!c.isUsedDictionary()
-                                && compactor.getDictionaryPool().hasDictionary(sig)) {
-                            upgradeEvent(id, c, sig);
-                        } else if (full && !sig.equals(c.getSignature())) {
-                            upgradeEvent(id, c, sig);
-                        }
-                    }
-                }
+                rebalanceAllEvents(full);
             } finally {
                 isRebalancing.set(false);
             }
         });
     }
 
-    private void upgradeEvent(UUID id, CompressedServeEvent oldEvent, ClusterSignature targetSig) {
-        CompressedServeEvent upgraded = compactor.recompact(oldEvent, targetSig);
-        ServeEvent previous = serveEvents.computeIfPresent(id, (k, existing) -> upgraded);
-        if (previous != null) {
-            long delta = upgraded.getStoredMemorySizeBytes() - oldEvent.getStoredMemorySizeBytes();
-            compressedBytesTotal.addAndGet(delta);
-        }
-    }
-
     public JournalStats getStats() {
-        long raw = Math.max(0, rawBytesTotal.get());
-        long comp = Math.max(1, compressedBytesTotal.get());
-        double ratio = (double) raw / (double) comp;
+        long raw = Math.max(0L, rawBytesTotal.get());
+        long comp = Math.max(1L, compressedBytesTotal.get());
+        double ratio = JournalConfigParser.compressionRatio(raw, comp);
 
-        long maxMem = Runtime.getRuntime().maxMemory();
-        long usedMem = Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory();
+        Runtime runtime = Runtime.getRuntime();
+        long maxMem = runtime.maxMemory();
+        long usedMem = runtime.totalMemory() - runtime.freeMemory();
 
         int retainedEvents;
         long evictions;
@@ -368,40 +276,173 @@ public final class CompressedRequestJournalStore implements RequestJournalStore,
             return new ArrayList<>(deque);
         }
 
-        // 1. Try resolving via inverted token index (zero decompression)
         Optional<Set<UUID>> indexedMatches = compactor.getSearchIndex().search(query);
         if (indexedMatches.isPresent()) {
-            Set<UUID> hitSet = indexedMatches.get();
-            if (hitSet.isEmpty()) {
-                return Collections.emptyList();
-            }
-            List<UUID> ordered = new ArrayList<>(hitSet.size());
-            for (UUID id : deque) {
-                if (hitSet.contains(id)) {
-                    ordered.add(id);
-                }
-            }
-            return ordered;
+            return orderIndexedMatches(indexedMatches.get());
         }
+        return fallbackLinearSearch(query);
+    }
 
-        // 2. Fallback to transient decompression search for unindexed partial substrings
+    private ServeEvent prepareEventForStorage(ServeEvent serveEvent) {
+        if (config.compressionEnabled()) {
+            return compactor.compact(serveEvent);
+        }
+        compactor.getSearchIndex().index(serveEvent.getId(), serveEvent);
+        return serveEvent;
+    }
+
+    private void upgradeIfDictionaryBecameReady(UUID id, ServeEvent stored) {
+        if (stored instanceof CompressedServeEvent c
+                && !c.isUsedDictionary()
+                && compactor.getDictionaryPool().hasDictionary(c.getSignature())) {
+            upgradeEvent(id, c, c.getSignature());
+        }
+    }
+
+    private ServeEvent removeAndCountEviction(UUID id) {
+        synchronized (evictionStatsLock) {
+            ServeEvent removed = serveEvents.remove(id);
+            if (removed != null) {
+                totalEvictions.incrementAndGet();
+            }
+            return removed;
+        }
+    }
+
+    private void decrementCountersAndIndex(UUID id, ServeEvent removed) {
+        rawBytesTotal.addAndGet(-calculateRawSize(removed));
+        compressedBytesTotal.addAndGet(-calculateStoredSize(removed));
+        compactor.getSearchIndex().remove(id);
+    }
+
+    private void ensureMemoryHeadroom() {
+        int eventCount = deque.size();
+        if (eventCount == 0) {
+            return;
+        }
+        long currentMem = Math.max(0L, compressedBytesTotal.get());
+        long avgSize = JournalConfigParser.averageEventSizeBytes(currentMem, eventCount);
+        governor.ensureHeadroom(currentMem, avgSize, eventCount, this::pruneOldestBatch);
+    }
+
+    private void runClusterRebalancePasses(ClusterSignature signature) {
+        for (int pass = 0; pass < 2; pass++) {
+            upgradeClusterEvents(signature);
+            if (pass == 0) {
+                sleepQuietly(15L);
+            }
+        }
+    }
+
+    private void upgradeClusterEvents(ClusterSignature signature) {
+        if (!compactor.getDictionaryPool().hasDictionary(signature)) {
+            return;
+        }
+        for (UUID id : deque) {
+            ServeEvent current = serveEvents.get(id);
+            if (current instanceof CompressedServeEvent c
+                    && !c.isUsedDictionary()
+                    && signature.equals(c.getSignature())) {
+                upgradeEvent(id, c, signature);
+            }
+        }
+    }
+
+    private void rebalanceAllEvents(boolean full) {
+        for (UUID id : deque) {
+            ServeEvent current = serveEvents.get(id);
+            if (current instanceof CompressedServeEvent c) {
+                rebalanceSingleEvent(id, c, full);
+            }
+        }
+    }
+
+    private void rebalanceSingleEvent(UUID id, CompressedServeEvent event, boolean full) {
+        ClusterSignature targetSig = full ? ClusterSignature.of(event) : event.getSignature();
+        boolean needsDictUpgrade =
+                !event.isUsedDictionary() && compactor.getDictionaryPool().hasDictionary(targetSig);
+        boolean signatureChanged = full && !targetSig.equals(event.getSignature());
+        if (needsDictUpgrade || signatureChanged) {
+            upgradeEvent(id, event, targetSig);
+        }
+    }
+
+    private void upgradeEvent(UUID id, CompressedServeEvent oldEvent, ClusterSignature targetSig) {
+        CompressedServeEvent upgraded = compactor.recompact(oldEvent, targetSig);
+        ServeEvent previous = serveEvents.computeIfPresent(id, (k, existing) -> upgraded);
+        if (previous != null) {
+            long delta = upgraded.getStoredMemorySizeBytes() - oldEvent.getStoredMemorySizeBytes();
+            compressedBytesTotal.addAndGet(delta);
+        }
+    }
+
+    private List<UUID> orderIndexedMatches(Set<UUID> hitSet) {
+        if (hitSet.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<UUID> ordered = new ArrayList<>(hitSet.size());
+        for (UUID id : deque) {
+            if (hitSet.contains(id)) {
+                ordered.add(id);
+            }
+        }
+        return ordered;
+    }
+
+    private List<UUID> fallbackLinearSearch(String query) {
         List<UUID> matches = new ArrayList<>();
         for (UUID id : deque) {
             ServeEvent event = serveEvents.get(id);
-            if (event instanceof CompressedServeEvent c) {
-                compactor.getSearchIndex().recordTransientDecompression();
-                if (c.matchesText(query)) {
-                    matches.add(id);
-                }
-            } else if (event != null) {
-                String reqStr = event.getRequest() != null ? event.getRequest().getBodyAsString() : "";
-                String respStr =
-                        event.getResponse() != null ? event.getResponse().getBodyAsString() : "";
-                if (reqStr.contains(query) || respStr.contains(query)) {
-                    matches.add(id);
-                }
+            if (matchesUnindexedEvent(event, query)) {
+                matches.add(id);
             }
         }
         return matches;
+    }
+
+    private boolean matchesUnindexedEvent(ServeEvent event, String query) {
+        if (event instanceof CompressedServeEvent c) {
+            compactor.getSearchIndex().recordTransientDecompression();
+            return c.matchesText(query);
+        }
+        if (event == null) {
+            return false;
+        }
+        String reqStr = event.getRequest() != null ? event.getRequest().getBodyAsString() : "";
+        String respStr = event.getResponse() != null ? event.getResponse().getBodyAsString() : "";
+        return reqStr.contains(query) || respStr.contains(query);
+    }
+
+    private long calculateRawSize(ServeEvent event) {
+        if (event instanceof CompressedServeEvent c) {
+            return (long) c.getRawRequestSize() + (long) c.getRawResponseSize();
+        }
+        return bodyLength(
+                        event != null && event.getRequest() != null
+                                ? event.getRequest().getBody()
+                                : null)
+                + bodyLength(
+                        event != null && event.getResponse() != null
+                                ? event.getResponse().getBody()
+                                : null);
+    }
+
+    private long calculateStoredSize(ServeEvent event) {
+        if (event instanceof CompressedServeEvent c) {
+            return c.getStoredMemorySizeBytes();
+        }
+        return calculateRawSize(event) + UNCOMPRESSED_OVERHEAD_BYTES;
+    }
+
+    private static long bodyLength(byte[] body) {
+        return body != null ? body.length : 0L;
+    }
+
+    private static void sleepQuietly(long millis) {
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        }
     }
 }

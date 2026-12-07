@@ -2,18 +2,30 @@ package com.github.mattiasgreen.wiremock.journal.engine;
 
 import com.github.luben.zstd.ZstdDictCompress;
 import com.github.luben.zstd.ZstdDictDecompress;
+import com.github.mattiasgreen.wiremock.journal.core.DictionaryLifecycle;
+import com.github.mattiasgreen.wiremock.journal.core.JournalConfigParser;
 import com.github.mattiasgreen.wiremock.journal.model.ClusterSignature;
-import java.util.*;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 /**
- * Manages an LRU pool of cluster-specific Zstandard dictionaries and asynchronous training.
+ * Humble Shell managing an LRU pool of cluster-specific Zstandard dictionaries and asynchronous
+ * virtual-thread training, delegating per-cluster lifecycle transitions to {@link DictionaryLifecycle}.
  */
-public class DictionaryPool {
+public final class DictionaryPool {
 
     public static final int DEFAULT_MAX_DICTIONARIES = 64;
     public static final int DEFAULT_TRAINING_SAMPLE_THRESHOLD = 20;
     public static final int DEFAULT_DICT_SIZE_BYTES = 32 * 1024;
+
+    private static final System.Logger LOGGER = System.getLogger(DictionaryPool.class.getName());
 
     public record CompiledDictionary(ZstdDictCompress compressor, ZstdDictDecompress decompressor, byte[] rawDict) {}
 
@@ -22,31 +34,35 @@ public class DictionaryPool {
     private final int targetDictSizeBytes;
     private final ZstdCodec codec;
 
-    // LRU cache for compiled dictionaries
     private final Map<ClusterSignature, CompiledDictionary> dictionaryCache;
-
-    // Sample buffers for training
-    private final Map<ClusterSignature, List<byte[]>> sampleBuffers = new ConcurrentHashMap<>();
-    private final Set<ClusterSignature> trainingInProgress = ConcurrentHashMap.newKeySet();
-    private final java.util.List<java.util.function.Consumer<ClusterSignature>> trainingListeners =
-            new java.util.concurrent.CopyOnWriteArrayList<>();
+    private final ConcurrentHashMap<ClusterSignature, DictionaryLifecycle.ClusterState> clusterStates =
+            new ConcurrentHashMap<>();
+    private final List<Consumer<ClusterSignature>> trainingListeners = new CopyOnWriteArrayList<>();
 
     public DictionaryPool() {
         this(JournalConfig.loadDefault());
     }
 
     public DictionaryPool(JournalConfig config) {
-        this(config.maxDictionaries(), config.trainingSampleThreshold(), config.targetDictSizeBytes(), new ZstdCodec());
+        this(
+                Objects.requireNonNull(config, "config must not be null").maxDictionaries(),
+                config.trainingSampleThreshold(),
+                config.targetDictSizeBytes(),
+                new ZstdCodec());
     }
 
     public DictionaryPool(int maxDictionaries, int sampleThreshold, int targetDictSizeBytes, ZstdCodec codec) {
+        if (maxDictionaries < 1) {
+            throw new IllegalArgumentException("maxDictionaries must be >= 1, got: " + maxDictionaries);
+        }
+        if (sampleThreshold < 1) {
+            throw new IllegalArgumentException("sampleThreshold must be >= 1, got: " + sampleThreshold);
+        }
         this.maxDictionaries = maxDictionaries;
         this.sampleThreshold = sampleThreshold;
         this.targetDictSizeBytes = targetDictSizeBytes;
         this.codec = Objects.requireNonNull(codec, "codec must not be null");
-
-        // Thread-safe bounded LRU
-        this.dictionaryCache = Collections.synchronizedMap(new BoundedLruMap(maxDictionaries));
+        this.dictionaryCache = Collections.synchronizedMap(new BoundedLruMap(maxDictionaries, this::onEvicted));
     }
 
     public int getMaxDictionaries() {
@@ -56,19 +72,30 @@ public class DictionaryPool {
     private static final class BoundedLruMap extends LinkedHashMap<ClusterSignature, CompiledDictionary> {
         private static final long serialVersionUID = 1L;
         private final int maxCapacity;
+        private final transient Consumer<ClusterSignature> evictionCallback;
 
-        BoundedLruMap(int maxCapacity) {
+        BoundedLruMap(int maxCapacity, Consumer<ClusterSignature> evictionCallback) {
             super(16, 0.75f, true);
             this.maxCapacity = maxCapacity;
+            this.evictionCallback = evictionCallback;
         }
 
         @Override
         protected boolean removeEldestEntry(Map.Entry<ClusterSignature, CompiledDictionary> eldest) {
-            return size() > maxCapacity;
+            if (size() > maxCapacity) {
+                // Never call native .close() on evicted dictionaries; concurrent readers may still use them.
+                evictionCallback.accept(eldest.getKey());
+                return true;
+            }
+            return false;
+        }
+
+        private void readObject(java.io.ObjectInputStream in) throws java.io.NotSerializableException {
+            throw new java.io.NotSerializableException("BoundedLruMap is not serializable");
         }
     }
 
-    public void onDictionaryTrained(java.util.function.Consumer<ClusterSignature> listener) {
+    public void onDictionaryTrained(Consumer<ClusterSignature> listener) {
         if (listener != null) {
             trainingListeners.add(listener);
         }
@@ -91,66 +118,83 @@ public class DictionaryPool {
      * When sampleThreshold is reached, training triggers asynchronously on a virtual thread.
      */
     public void recordSample(ClusterSignature signature, byte[] payload) {
-        if (payload == null || payload.length == 0 || hasDictionary(signature)) {
+        if (signature == null || payload == null || payload.length == 0) {
             return;
         }
-
-        if (trainingInProgress.contains(signature)) {
-            return;
-        }
-
-        List<byte[]> samples =
-                sampleBuffers.computeIfAbsent(signature, k -> Collections.synchronizedList(new ArrayList<>()));
-        samples.add(payload);
-
-        if (samples.size() >= sampleThreshold) {
-            triggerAsyncTraining(signature);
-        }
+        applyEvent(signature, new DictionaryLifecycle.Event.SampleRecorded(payload));
     }
 
     public void triggerAsyncTraining(ClusterSignature signature) {
-        if (!trainingInProgress.add(signature)) {
+        if (signature == null) {
             return;
         }
-
-        List<byte[]> samples = sampleBuffers.remove(signature);
-        if (samples == null || samples.isEmpty()) {
-            trainingInProgress.remove(signature);
-            return;
-        }
-
-        Thread.ofVirtual().name("zstd-trainer-" + signature.key()).start(() -> {
-            try {
-                byte[] dictBytes = codec.trainDictionary(samples, targetDictSizeBytes);
-                if (dictBytes != null && dictBytes.length > 0) {
-                    ZstdDictCompress compress = new ZstdDictCompress(dictBytes, 3);
-                    ZstdDictDecompress decompress = new ZstdDictDecompress(dictBytes);
-                    dictionaryCache.put(signature, new CompiledDictionary(compress, decompress, dictBytes));
-                    for (java.util.function.Consumer<ClusterSignature> listener : trainingListeners) {
-                        try {
-                            listener.accept(signature);
-                        } catch (RuntimeException e) {
-                            System.getLogger(DictionaryPool.class.getName())
-                                    .log(
-                                            System.Logger.Level.DEBUG,
-                                            "Dictionary training listener threw exception: {0}",
-                                            e.getMessage());
-                        }
-                    }
-                }
-            } catch (Exception e) {
-                System.err.println("Async training failed: " + e.getMessage());
-            } finally {
-                trainingInProgress.remove(signature);
-            }
-        });
+        applyEvent(signature, new DictionaryLifecycle.Event.TriggerTraining());
     }
 
     public void clear() {
-        sampleBuffers.clear();
-        trainingInProgress.clear();
+        clusterStates.clear();
         synchronized (dictionaryCache) {
             dictionaryCache.clear();
+        }
+    }
+
+    private void onEvicted(ClusterSignature signature) {
+        applyEvent(signature, new DictionaryLifecycle.Event.EvictedFromCache());
+    }
+
+    private void applyEvent(ClusterSignature signature, DictionaryLifecycle.Event event) {
+        AtomicReference<List<DictionaryLifecycle.Effect>> effectsRef = new AtomicReference<>(List.of());
+        clusterStates.compute(signature, (sig, current) -> {
+            DictionaryLifecycle.ClusterState state =
+                    current != null ? current : DictionaryLifecycle.ClusterState.initial();
+            DictionaryLifecycle.Transition transition = DictionaryLifecycle.step(state, event, sampleThreshold);
+            effectsRef.set(transition.effects());
+            return transition.nextState();
+        });
+        executeEffects(signature, effectsRef.get());
+    }
+
+    private void executeEffects(ClusterSignature signature, List<DictionaryLifecycle.Effect> effects) {
+        for (DictionaryLifecycle.Effect effect : effects) {
+            switch (effect) {
+                case DictionaryLifecycle.Effect.StartAsyncTraining start -> spawnTrainer(signature, start.samples());
+                case DictionaryLifecycle.Effect.NotifyListeners ignored -> notifyListeners(signature);
+            }
+        }
+    }
+
+    private void spawnTrainer(ClusterSignature signature, List<byte[]> samples) {
+        Thread.ofVirtual().name("zstd-trainer-" + signature.key()).start(() -> trainAndInstall(signature, samples));
+    }
+
+    private void trainAndInstall(ClusterSignature signature, List<byte[]> samples) {
+        try {
+            byte[] dictBytes = codec.trainDictionary(samples, targetDictSizeBytes);
+            if (dictBytes != null && dictBytes.length > 0) {
+                ZstdDictCompress compress = new ZstdDictCompress(dictBytes, 3);
+                ZstdDictDecompress decompress = new ZstdDictDecompress(dictBytes);
+                dictionaryCache.put(signature, new CompiledDictionary(compress, decompress, dictBytes));
+                applyEvent(signature, new DictionaryLifecycle.Event.TrainingSucceeded());
+                return;
+            }
+            applyEvent(signature, new DictionaryLifecycle.Event.TrainingFailed());
+        } catch (RuntimeException e) {
+            String sanitized = JournalConfigParser.sanitizeLogMessage(
+                    e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName());
+            LOGGER.log(System.Logger.Level.DEBUG, "Async training failed: {0}", sanitized);
+            applyEvent(signature, new DictionaryLifecycle.Event.TrainingFailed());
+        }
+    }
+
+    private void notifyListeners(ClusterSignature signature) {
+        for (Consumer<ClusterSignature> listener : trainingListeners) {
+            try {
+                listener.accept(signature);
+            } catch (RuntimeException e) {
+                String sanitized = JournalConfigParser.sanitizeLogMessage(
+                        e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName());
+                LOGGER.log(System.Logger.Level.DEBUG, "Dictionary training listener threw exception: {0}", sanitized);
+            }
         }
     }
 }

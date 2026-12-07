@@ -1,9 +1,14 @@
 package com.github.mattiasgreen.wiremock.journal.engine;
 
+import com.github.mattiasgreen.wiremock.journal.core.EvictionPlan;
+import com.github.mattiasgreen.wiremock.journal.core.GovernancePolicy;
+import com.github.mattiasgreen.wiremock.journal.core.HeadroomEvaluator;
+import com.github.mattiasgreen.wiremock.journal.core.HeadroomStatus;
 import java.lang.management.ManagementFactory;
 import java.lang.management.MemoryNotificationInfo;
 import java.lang.management.MemoryPoolMXBean;
 import java.lang.management.MemoryType;
+import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
@@ -11,13 +16,12 @@ import javax.management.NotificationEmitter;
 import javax.management.NotificationListener;
 
 /**
- * Autonomous memory governor that tracks real-time JVM heap headroom and post-GC memory pool thresholds.
- * Calculates batch eviction requirements in a single evaluation to protect against OOM without
- * repetitive JMX polling loops.
+ * Humble Shell around {@link HeadroomEvaluator} that samples JVM heap headroom and JMX post-GC
+ * memory pool notifications, delegating all eviction decisions to the pure core.
  */
 public class JournalMemoryGovernor {
 
-    private final boolean enabled;
+    private final GovernancePolicy policy;
     private final long minHeadroomBytes;
     private final long maxJournalMemoryBytes;
     private final LongSupplier headroomSupplier;
@@ -28,7 +32,11 @@ public class JournalMemoryGovernor {
     }
 
     public JournalMemoryGovernor(JournalConfig config) {
-        this(config.adaptivePruningEnabled(), config.minHeadroomBytes(), config.maxJournalMemoryBytes(), null);
+        this(
+                Objects.requireNonNull(config, "config must not be null").adaptivePruningEnabled(),
+                config.minHeadroomBytes(),
+                config.maxJournalMemoryBytes(),
+                null);
     }
 
     public JournalMemoryGovernor(long minHeadroomBytes, long maxJournalMemoryBytes) {
@@ -37,22 +45,24 @@ public class JournalMemoryGovernor {
 
     public JournalMemoryGovernor(
             boolean enabled, long minHeadroomBytes, long maxJournalMemoryBytes, LongSupplier headroomSupplier) {
-        this.enabled = enabled;
+        this.policy = GovernancePolicy.of(enabled, minHeadroomBytes, maxJournalMemoryBytes);
         this.minHeadroomBytes = minHeadroomBytes;
         this.maxJournalMemoryBytes = maxJournalMemoryBytes;
         this.headroomSupplier = headroomSupplier != null ? headroomSupplier : JournalMemoryGovernor::defaultHeadroom;
     }
 
     private static long defaultHeadroom() {
-        long maxMem = Runtime.getRuntime().maxMemory();
-        long totalMem = Runtime.getRuntime().totalMemory();
-        long freeMem = Runtime.getRuntime().freeMemory();
-        long usedMem = totalMem - freeMem;
-        return Math.max(0, maxMem - usedMem);
+        Runtime runtime = Runtime.getRuntime();
+        long usedMem = runtime.totalMemory() - runtime.freeMemory();
+        return Math.max(0L, runtime.maxMemory() - usedMem);
+    }
+
+    public GovernancePolicy getPolicy() {
+        return policy;
     }
 
     public boolean isEnabled() {
-        return enabled;
+        return policy.isEnabled();
     }
 
     public long getAvailableHeadroomBytes() {
@@ -67,98 +77,81 @@ public class JournalMemoryGovernor {
         return maxJournalMemoryBytes;
     }
 
-    /**
-     * Determines whether memory conditions necessitate journal pruning.
-     */
-    public boolean isEvictionRequired(long currentJournalMemoryBytes) {
-        if (!enabled) {
-            return false;
-        }
-
-        if (maxJournalMemoryBytes > 0 && currentJournalMemoryBytes > maxJournalMemoryBytes) {
-            return true;
-        }
-
-        if (criticalLowMemory.get()) {
-            return true;
-        }
-
-        return getAvailableHeadroomBytes() < minHeadroomBytes;
+    public HeadroomStatus evaluateStatus(long currentJournalMemoryBytes) {
+        HeadroomEvaluator.MemorySnapshot snapshot = new HeadroomEvaluator.MemorySnapshot(
+                currentJournalMemoryBytes, 0L, 1, getAvailableHeadroomBytes(), criticalLowMemory.get());
+        return HeadroomEvaluator.evaluateStatus(policy, snapshot);
     }
 
-    /**
-     * Calculates the exact batch size of historical events to evict based on memory deficit
-     * and average event size, eliminating repetitive 1-by-1 eviction loops.
-     */
+    public boolean isEvictionRequired(long currentJournalMemoryBytes) {
+        return evaluateStatus(currentJournalMemoryBytes).requiresEviction();
+    }
+
+    public EvictionPlan planEviction(
+            long currentJournalMemoryBytes, long averageEventSizeBytes, int currentEventCount) {
+        HeadroomEvaluator.MemorySnapshot snapshot = new HeadroomEvaluator.MemorySnapshot(
+                currentJournalMemoryBytes,
+                averageEventSizeBytes,
+                currentEventCount,
+                getAvailableHeadroomBytes(),
+                criticalLowMemory.get());
+        return HeadroomEvaluator.planEviction(policy, snapshot);
+    }
+
     public int calculateRequiredEvictions(
             long currentJournalMemoryBytes, long averageEventSizeBytes, int currentEventCount) {
-        if (!enabled || currentEventCount == 0) {
-            return 0;
-        }
-
-        long avgSize = Math.max(256, averageEventSizeBytes);
-
-        // 1. Quota check against configured journal memory limit
-        if (maxJournalMemoryBytes > 0 && currentJournalMemoryBytes > maxJournalMemoryBytes) {
-            long deficit = currentJournalMemoryBytes - maxJournalMemoryBytes;
-            int evictionsNeeded = (int) Math.ceil((double) deficit / (double) avgSize);
-            return Math.min(currentEventCount, Math.max(1, evictionsNeeded));
-        }
-
-        // 2. Headroom and emergency GC pressure check
-        long availableHeadroom = getAvailableHeadroomBytes();
-        boolean lowHeadroom = availableHeadroom < minHeadroomBytes;
-        if (lowHeadroom || criticalLowMemory.get()) {
-            // Evict a bounded batch (up to 20% of current journal, between 10 and 50 events)
-            // to relieve memory pressure smoothly without panic-wiping the entire journal on transient GC spikes.
-            int batchSize = Math.min(currentEventCount, Math.max(10, currentEventCount / 5));
-            return Math.min(batchSize, 50);
-        }
-
-        return 0;
+        return planEviction(currentJournalMemoryBytes, averageEventSizeBytes, currentEventCount)
+                .countOrZero();
     }
 
-    /**
-     * Evaluates memory headroom and triggers batch eviction in a single step if required.
-     */
     public void ensureHeadroom(
             long currentJournalMemoryBytes,
             long averageEventSizeBytes,
             int currentEventCount,
             Consumer<Integer> batchEvictor) {
-        int count = calculateRequiredEvictions(currentJournalMemoryBytes, averageEventSizeBytes, currentEventCount);
-        if (count > 0 && batchEvictor != null) {
-            batchEvictor.accept(count);
+        EvictionPlan plan = planEviction(currentJournalMemoryBytes, averageEventSizeBytes, currentEventCount);
+        if (plan instanceof EvictionPlan.EvictBatch batch && batchEvictor != null) {
+            batchEvictor.accept(batch.count());
         }
     }
 
     public void registerLowMemoryListener(Consumer<String> emergencyPruner) {
-        if (!enabled) {
+        if (!policy.isEnabled()) {
             return;
         }
         try {
-            for (MemoryPoolMXBean pool : ManagementFactory.getMemoryPoolMXBeans()) {
-                if (pool.getType() == MemoryType.HEAP && pool.isCollectionUsageThresholdSupported()) {
-                    long max = pool.getUsage().getMax();
-                    if (max > 0) {
-                        pool.setCollectionUsageThreshold((long) (max * 0.85));
-                    }
-                }
-            }
-
+            configureHeapCollectionThresholds();
             NotificationEmitter emitter = (NotificationEmitter) ManagementFactory.getMemoryMXBean();
             NotificationListener listener = (notification, handback) -> {
                 if (MemoryNotificationInfo.MEMORY_COLLECTION_THRESHOLD_EXCEEDED.equals(notification.getType())) {
-                    criticalLowMemory.set(true);
-                    if (emergencyPruner != null) {
-                        emergencyPruner.accept("GC collection threshold exceeded");
-                    }
-                    criticalLowMemory.set(false);
+                    handleThresholdExceeded(emergencyPruner);
                 }
             };
             emitter.addNotificationListener(listener, null, null);
         } catch (SecurityException | UnsupportedOperationException | IllegalArgumentException ignored) {
             // Memory pool threshold notification not supported in all runtimes
+        }
+    }
+
+    private void configureHeapCollectionThresholds() {
+        for (MemoryPoolMXBean pool : ManagementFactory.getMemoryPoolMXBeans()) {
+            if (pool.getType() == MemoryType.HEAP && pool.isCollectionUsageThresholdSupported()) {
+                long max = pool.getUsage().getMax();
+                if (max > 0) {
+                    pool.setCollectionUsageThreshold((long) (max * 0.85));
+                }
+            }
+        }
+    }
+
+    private void handleThresholdExceeded(Consumer<String> emergencyPruner) {
+        criticalLowMemory.set(true);
+        try {
+            if (emergencyPruner != null) {
+                emergencyPruner.accept("GC collection threshold exceeded");
+            }
+        } finally {
+            criticalLowMemory.set(false);
         }
     }
 }

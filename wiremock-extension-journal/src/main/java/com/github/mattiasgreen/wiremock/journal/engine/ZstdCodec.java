@@ -4,15 +4,18 @@ import com.github.luben.zstd.Zstd;
 import com.github.luben.zstd.ZstdDictCompress;
 import com.github.luben.zstd.ZstdDictDecompress;
 import com.github.luben.zstd.ZstdDictTrainer;
+import com.github.mattiasgreen.wiremock.journal.core.DictionaryLifecycle;
+import com.github.mattiasgreen.wiremock.journal.core.JournalConfigParser;
 import java.util.Collection;
 
 /**
- * High-performance Zstandard codec supporting baseline and dictionary-backed operations.
+ * High-performance Zstandard codec adapter supporting baseline and dictionary-backed operations.
  */
 public class ZstdCodec {
 
     private static final int DEFAULT_LEVEL = 3;
     private static final byte[] EMPTY_BYTES = new byte[0];
+    private static final System.Logger LOGGER = System.getLogger(ZstdCodec.class.getName());
 
     public byte[] compressBaseline(byte[] src) {
         if (src == null || src.length == 0) {
@@ -56,32 +59,40 @@ public class ZstdCodec {
             return EMPTY_BYTES;
         }
 
-        int totalSampleSize = 0;
-        for (byte[] sample : samples) {
-            if (sample != null) {
-                totalSampleSize += sample.length;
-            }
-        }
-
-        if (totalSampleSize == 0) {
+        int totalSampleSize = computeTotalSampleSize(samples);
+        int effectiveDictSize = DictionaryLifecycle.effectiveDictionarySize(totalSampleSize, targetDictSizeBytes);
+        if (effectiveDictSize <= 0) {
             return EMPTY_BYTES;
         }
 
-        // Ensure dict size does not exceed sample size
-        int effectiveDictSize = Math.min(targetDictSizeBytes, Math.max(256, totalSampleSize / 2));
-
         ZstdDictTrainer trainer = new ZstdDictTrainer(totalSampleSize, effectiveDictSize);
+        addNonEmptySamples(trainer, samples);
+
+        try {
+            return trainer.trainSamples();
+        } catch (RuntimeException e) {
+            String sanitized = JournalConfigParser.sanitizeLogMessage(
+                    e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName());
+            LOGGER.log(System.Logger.Level.DEBUG, "Dictionary training failed: {0}", sanitized);
+            return EMPTY_BYTES;
+        }
+    }
+
+    private static int computeTotalSampleSize(Collection<byte[]> samples) {
+        int total = 0;
+        for (byte[] sample : samples) {
+            if (sample != null) {
+                total += sample.length;
+            }
+        }
+        return total;
+    }
+
+    private static void addNonEmptySamples(ZstdDictTrainer trainer, Collection<byte[]> samples) {
         for (byte[] sample : samples) {
             if (sample != null && sample.length > 0) {
                 trainer.addSample(sample);
             }
-        }
-
-        try {
-            return trainer.trainSamples();
-        } catch (Exception e) {
-            System.err.println("Dictionary training failed: " + e.getMessage());
-            return EMPTY_BYTES;
         }
     }
 }

@@ -1,6 +1,6 @@
 package com.github.mattiasgreen.wiremock.journal.model;
 
-import com.github.mattiasgreen.wiremock.journal.engine.AdaptiveJournalCompactor;
+import com.github.mattiasgreen.wiremock.journal.core.StoredPayload;
 import com.github.mattiasgreen.wiremock.journal.engine.DictionaryPool;
 import com.github.mattiasgreen.wiremock.journal.engine.ZstdCodec;
 import com.github.tomakehurst.wiremock.common.Limit;
@@ -11,9 +11,9 @@ import java.nio.charset.StandardCharsets;
 import java.util.*;
 
 /**
- * Memory-efficient ServeEvent that retains request and response payloads in Zstandard compressed form,
- * decompressing transiently on-the-fly when getters are accessed without re-caching raw bytes on the heap.
- * Designed as a pure value record containing zero heavy engine dependencies.
+ * Memory-efficient ServeEvent that retains request and response payloads as pure {@link StoredPayload}
+ * sum types, decompressing transiently on-the-fly when getters are accessed without re-caching raw bytes
+ * on the heap or retaining heavy engine references.
  */
 public class CompressedServeEvent extends ServeEvent {
 
@@ -22,22 +22,57 @@ public class CompressedServeEvent extends ServeEvent {
         byte[] decompress(byte[] compressed, int originalSize, ClusterSignature signature, boolean usedDictionary);
     }
 
+    @FunctionalInterface
+    public interface StoredPayloadDecompressor {
+        byte[] decompress(StoredPayload payload);
+    }
+
     private final ClusterSignature signature;
-    private final boolean usedDictionary;
-    private final int rawRequestSize;
-    private final int rawResponseSize;
-    private final byte[] compressedRequestBody;
-    private final byte[] compressedResponseBody;
+    private final StoredPayload requestPayload;
+    private final StoredPayload responsePayload;
+    private final StoredPayload.CompressionMode compressionMode;
 
     private final Request requestMetadata;
     private final int responseStatus;
     private final HttpHeaders responseHeaders;
     private final Fault responseFault;
 
-    private final PayloadDecompressor decompressor;
+    private final StoredPayloadDecompressor decompressor;
 
     /**
-     * Primary pure value constructor. Does not perform compression or side-effects.
+     * Primary ADT value constructor. Does not perform compression or side-effects.
+     */
+    public CompressedServeEvent(
+            ServeEvent original,
+            ClusterSignature signature,
+            StoredPayload requestPayload,
+            StoredPayload responsePayload,
+            StoredPayload.CompressionMode compressionMode,
+            StoredPayloadDecompressor decompressor) {
+        super(
+                original.getId(),
+                createEmptyRequestShell(original.getRequest()),
+                original.getStubMapping(),
+                resolveResponseDefinition(original),
+                createEmptyResponseShell(original.getResponse()),
+                original.getResponseDefinition() != null && original.getWasMatched(),
+                original.getTiming(),
+                copySubEvents(original));
+
+        this.signature = Objects.requireNonNull(signature, "signature must not be null");
+        this.requestPayload = Objects.requireNonNull(requestPayload, "requestPayload must not be null");
+        this.responsePayload = Objects.requireNonNull(responsePayload, "responsePayload must not be null");
+        this.compressionMode = Objects.requireNonNull(compressionMode, "compressionMode must not be null");
+        this.decompressor = decompressor != null ? decompressor : StoredPayload::copyStoredBytes;
+
+        this.requestMetadata = original.getRequest();
+        this.responseStatus = resolveResponseStatus(original);
+        this.responseHeaders = resolveResponseHeaders(original);
+        this.responseFault = resolveResponseFault(original);
+    }
+
+    /**
+     * Backwards-compatible pure value constructor adapting raw byte/flag inputs into {@link StoredPayload}.
      */
     public CompressedServeEvent(
             ServeEvent original,
@@ -48,38 +83,19 @@ public class CompressedServeEvent extends ServeEvent {
             int rawResponseSize,
             boolean usedDictionary,
             PayloadDecompressor decompressor) {
-        super(
-                original.getId(),
-                createEmptyRequestShell(original.getRequest()),
-                original.getStubMapping(),
-                original.getResponseDefinition() != null
-                        ? original.getResponseDefinition()
-                        : ResponseDefinition.notConfigured(),
-                createEmptyResponseShell(original.getResponse()),
-                original.getResponseDefinition() != null ? original.getWasMatched() : false,
-                original.getTiming(),
-                original.getSubEvents() != null ? new LinkedList<>(original.getSubEvents()) : new LinkedList<>());
-
-        this.signature = Objects.requireNonNull(signature, "signature must not be null");
-        this.compressedRequestBody = compressedRequestBody != null ? compressedRequestBody : new byte[0];
-        this.compressedResponseBody = compressedResponseBody != null ? compressedResponseBody : new byte[0];
-        this.rawRequestSize = rawRequestSize;
-        this.rawResponseSize = rawResponseSize;
-        this.usedDictionary = usedDictionary;
-        this.decompressor = decompressor != null ? decompressor : (bytes, origSize, sig, used) -> bytes;
-
-        this.requestMetadata = original.getRequest();
-        this.responseStatus =
-                original.getResponse() != null ? original.getResponse().getStatus() : 200;
-        this.responseHeaders =
-                original.getResponse() != null ? original.getResponse().getHeaders() : new HttpHeaders();
-        this.responseFault =
-                original.getResponse() != null ? original.getResponse().getFault() : null;
+        this(
+                original,
+                signature,
+                toStoredPayload(compressedRequestBody, rawRequestSize, signature, usedDictionary),
+                toStoredPayload(compressedResponseBody, rawResponseSize, signature, usedDictionary),
+                usedDictionary
+                        ? new StoredPayload.CompressionMode.DictionaryBacked(signature.key())
+                        : new StoredPayload.CompressionMode.Baseline(),
+                adaptLegacyDecompressor(decompressor, signature));
     }
 
     /**
      * Legacy constructor preserved for backwards-compatibility.
-     * Delegates compaction orchestration to {@link AdaptiveJournalCompactor}.
      */
     public CompressedServeEvent(
             ServeEvent original, ClusterSignature signature, ZstdCodec codec, DictionaryPool dictionaryPool) {
@@ -87,53 +103,125 @@ public class CompressedServeEvent extends ServeEvent {
     }
 
     private record CompactedData(
-            byte[] req, byte[] resp, int reqLen, int respLen, boolean usedDict, PayloadDecompressor decompressor) {}
+            StoredPayload req,
+            StoredPayload resp,
+            StoredPayload.CompressionMode mode,
+            StoredPayloadDecompressor decompressor) {}
+
+    private CompressedServeEvent(ServeEvent original, ClusterSignature signature, CompactedData data) {
+        this(original, signature, data.req(), data.resp(), data.mode(), data.decompressor());
+    }
 
     private static CompactedData createCompacted(
             ServeEvent original, ClusterSignature signature, ZstdCodec codec, DictionaryPool dictionaryPool) {
-        byte[] rawReq = original.getRequest() != null && original.getRequest().getBody() != null
-                ? original.getRequest().getBody()
-                : new byte[0];
-        byte[] rawResp =
-                original.getResponse() != null && original.getResponse().getBody() != null
-                        ? original.getResponse().getBody()
-                        : new byte[0];
+        byte[] rawReq = extractRequestBytes(original);
+        byte[] rawResp = extractResponseBytes(original);
         DictionaryPool.CompiledDictionary dict =
                 dictionaryPool != null ? dictionaryPool.getDictionary(signature) : null;
-        boolean usedDict = dict != null;
-        byte[] compReq = usedDict ? codec.compressWithDict(rawReq, dict.compressor()) : codec.compressBaseline(rawReq);
-        byte[] compResp =
-                usedDict ? codec.compressWithDict(rawResp, dict.compressor()) : codec.compressBaseline(rawResp);
-        return new CompactedData(
-                compReq, compResp, rawReq.length, rawResp.length, usedDict, (bytes, origSize, sig, used) -> {
-                    if (!used) {
-                        return codec.decompressBaseline(bytes, origSize);
-                    }
-                    DictionaryPool.CompiledDictionary d =
-                            dictionaryPool != null ? dictionaryPool.getDictionary(sig) : null;
-                    return d != null
-                            ? codec.decompressWithDict(bytes, d.decompressor(), origSize)
-                            : codec.decompressBaseline(bytes, origSize);
-                });
+
+        StoredPayload reqPayload = compressOne(rawReq, signature, codec, dict);
+        StoredPayload respPayload = compressOne(rawResp, signature, codec, dict);
+        StoredPayload.CompressionMode mode = dict != null
+                ? new StoredPayload.CompressionMode.DictionaryBacked(signature.key())
+                : new StoredPayload.CompressionMode.Baseline();
+
+        StoredPayloadDecompressor decoder = payload -> decompressWithPool(payload, codec, dictionaryPool);
+        return new CompactedData(reqPayload, respPayload, mode, decoder);
     }
 
-    private CompressedServeEvent(ServeEvent original, ClusterSignature signature, CompactedData data) {
-        this(
-                original,
-                signature,
-                data.req(),
-                data.resp(),
-                data.reqLen(),
-                data.respLen(),
-                data.usedDict(),
-                data.decompressor());
+    private static StoredPayload compressOne(
+            byte[] raw, ClusterSignature signature, ZstdCodec codec, DictionaryPool.CompiledDictionary dict) {
+        if (raw.length == 0) {
+            return new StoredPayload.Empty();
+        }
+        if (dict != null) {
+            return StoredPayload.fromDictionary(
+                    codec.compressWithDict(raw, dict.compressor()), raw.length, signature.key());
+        }
+        return StoredPayload.fromBaseline(codec.compressBaseline(raw), raw.length);
+    }
+
+    private static byte[] decompressWithPool(StoredPayload payload, ZstdCodec codec, DictionaryPool dictionaryPool) {
+        return switch (payload) {
+            case StoredPayload.Empty ignored -> StoredPayload.EMPTY_BYTES;
+            case StoredPayload.Raw raw -> raw.bytes();
+            case StoredPayload.ZstdBaseline b -> codec.decompressBaseline(b.compressedBytes(), b.originalSize());
+            case StoredPayload.ZstdDictionary d -> {
+                DictionaryPool.CompiledDictionary dict = dictionaryPool != null
+                        ? dictionaryPool.getDictionary(new ClusterSignature(d.clusterKey()))
+                        : null;
+                yield dict != null
+                        ? codec.decompressWithDict(d.compressedBytes(), dict.decompressor(), d.originalSize())
+                        : codec.decompressBaseline(d.compressedBytes(), d.originalSize());
+            }
+        };
+    }
+
+    private static StoredPayload toStoredPayload(
+            byte[] bytes, int rawSize, ClusterSignature signature, boolean usedDictionary) {
+        byte[] safeBytes = bytes != null ? bytes : StoredPayload.EMPTY_BYTES;
+        if (usedDictionary) {
+            return StoredPayload.fromDictionary(safeBytes, rawSize, signature.key());
+        }
+        return StoredPayload.fromBaseline(safeBytes, rawSize);
+    }
+
+    private static StoredPayloadDecompressor adaptLegacyDecompressor(
+            PayloadDecompressor legacy, ClusterSignature signature) {
+        if (legacy == null) {
+            return StoredPayload::copyStoredBytes;
+        }
+        return payload -> switch (payload) {
+            case StoredPayload.Empty ignored -> StoredPayload.EMPTY_BYTES;
+            case StoredPayload.Raw raw -> raw.bytes();
+            case StoredPayload.ZstdBaseline b -> legacy.decompress(
+                    b.compressedBytes(), b.originalSize(), signature, false);
+            case StoredPayload.ZstdDictionary d -> legacy.decompress(
+                    d.compressedBytes(), d.originalSize(), new ClusterSignature(d.clusterKey()), true);
+        };
+    }
+
+    private static byte[] extractRequestBytes(ServeEvent original) {
+        if (original.getRequest() != null && original.getRequest().getBody() != null) {
+            return original.getRequest().getBody();
+        }
+        return StoredPayload.EMPTY_BYTES;
+    }
+
+    private static byte[] extractResponseBytes(ServeEvent original) {
+        if (original.getResponse() != null && original.getResponse().getBody() != null) {
+            return original.getResponse().getBody();
+        }
+        return StoredPayload.EMPTY_BYTES;
+    }
+
+    private static ResponseDefinition resolveResponseDefinition(ServeEvent original) {
+        return original.getResponseDefinition() != null
+                ? original.getResponseDefinition()
+                : ResponseDefinition.notConfigured();
+    }
+
+    private static Queue<com.github.tomakehurst.wiremock.stubbing.SubEvent> copySubEvents(ServeEvent original) {
+        return original.getSubEvents() != null ? new LinkedList<>(original.getSubEvents()) : new LinkedList<>();
+    }
+
+    private static int resolveResponseStatus(ServeEvent original) {
+        return original.getResponse() != null ? original.getResponse().getStatus() : 200;
+    }
+
+    private static HttpHeaders resolveResponseHeaders(ServeEvent original) {
+        return original.getResponse() != null ? original.getResponse().getHeaders() : new HttpHeaders();
+    }
+
+    private static Fault resolveResponseFault(ServeEvent original) {
+        return original.getResponse() != null ? original.getResponse().getFault() : null;
     }
 
     private static LoggedRequest createEmptyRequestShell(LoggedRequest req) {
         if (req == null) {
             return null;
         }
-        return LoggedRequest.createFrom(new DelegatingRequest(req, new byte[0]));
+        return LoggedRequest.createFrom(new DelegatingRequest(req, StoredPayload.EMPTY_BYTES));
     }
 
     private static LoggedResponse createEmptyResponseShell(LoggedResponse resp) {
@@ -148,14 +236,13 @@ public class CompressedServeEvent extends ServeEvent {
         if (requestMetadata == null) {
             return null;
         }
-        byte[] decompressed = decompressor.decompress(compressedRequestBody, rawRequestSize, signature, usedDictionary);
+        byte[] decompressed = decompressor.decompress(requestPayload);
         return LoggedRequest.createFrom(new DelegatingRequest(requestMetadata, decompressed));
     }
 
     @Override
     public LoggedResponse getResponse() {
-        byte[] decompressed =
-                decompressor.decompress(compressedResponseBody, rawResponseSize, signature, usedDictionary);
+        byte[] decompressed = decompressor.decompress(responsePayload);
         Response response = Response.response()
                 .status(responseStatus)
                 .headers(responseHeaders)
@@ -169,37 +256,48 @@ public class CompressedServeEvent extends ServeEvent {
         return signature;
     }
 
+    public StoredPayload getRequestPayload() {
+        return requestPayload;
+    }
+
+    public StoredPayload getResponsePayload() {
+        return responsePayload;
+    }
+
+    public StoredPayload.CompressionMode getCompressionMode() {
+        return compressionMode;
+    }
+
     public boolean isUsedDictionary() {
-        return usedDictionary;
+        return compressionMode.usesDictionary();
     }
 
     public int getRawRequestSize() {
-        return rawRequestSize;
+        return requestPayload.originalSize();
     }
 
     public int getRawResponseSize() {
-        return rawResponseSize;
+        return responsePayload.originalSize();
     }
 
     public int getCompressedRequestSize() {
-        return compressedRequestBody != null ? compressedRequestBody.length : 0;
+        return requestPayload.storedSize();
     }
 
     public int getCompressedResponseSize() {
-        return compressedResponseBody != null ? compressedResponseBody.length : 0;
+        return responsePayload.storedSize();
     }
 
     public byte[] getCompressedRequestBody() {
-        return compressedRequestBody.clone();
+        return requestPayload.copyStoredBytes();
     }
 
     public byte[] getCompressedResponseBody() {
-        return compressedResponseBody.clone();
+        return responsePayload.copyStoredBytes();
     }
 
     public long getStoredMemorySizeBytes() {
-        return (compressedRequestBody != null ? compressedRequestBody.length : 0)
-                + (compressedResponseBody != null ? compressedResponseBody.length : 0);
+        return (long) requestPayload.storedSize() + (long) responsePayload.storedSize();
     }
 
     /**
@@ -209,44 +307,48 @@ public class CompressedServeEvent extends ServeEvent {
         if (searchTerm == null || searchTerm.isBlank()) {
             return true;
         }
+        return matchesRequestMetadata(searchTerm)
+                || matchesPayload(requestPayload, searchTerm)
+                || matchesPayload(responsePayload, searchTerm);
+    }
 
-        // 1. Check URL
-        if (requestMetadata != null
-                && requestMetadata.getUrl() != null
-                && requestMetadata.getUrl().contains(searchTerm)) {
+    private boolean matchesRequestMetadata(String searchTerm) {
+        if (requestMetadata == null) {
+            return false;
+        }
+        if (requestMetadata.getUrl() != null && requestMetadata.getUrl().contains(searchTerm)) {
             return true;
         }
+        return matchesHeaders(requestMetadata.getHeaders(), searchTerm);
+    }
 
-        // 2. Check headers
-        if (requestMetadata != null && requestMetadata.getHeaders() != null) {
-            for (HttpHeader header : requestMetadata.getHeaders().all()) {
-                if (header.key().contains(searchTerm)
-                        || header.values().stream().anyMatch(v -> v.contains(searchTerm))) {
-                    return true;
-                }
-            }
+    private static boolean matchesHeaders(HttpHeaders headers, String searchTerm) {
+        if (headers == null) {
+            return false;
         }
-
-        // 3. Transiently decompress request body
-        if (rawRequestSize > 0) {
-            byte[] reqBytes = decompressor.decompress(compressedRequestBody, rawRequestSize, signature, usedDictionary);
-            String reqStr = new String(reqBytes, StandardCharsets.UTF_8);
-            if (reqStr.contains(searchTerm)) {
+        for (HttpHeader header : headers.all()) {
+            if (header.key().contains(searchTerm) || headerValuesContain(header, searchTerm)) {
                 return true;
             }
         }
-
-        // 4. Transiently decompress response body
-        if (rawResponseSize > 0) {
-            byte[] respBytes =
-                    decompressor.decompress(compressedResponseBody, rawResponseSize, signature, usedDictionary);
-            String respStr = new String(respBytes, StandardCharsets.UTF_8);
-            if (respStr.contains(searchTerm)) {
-                return true;
-            }
-        }
-
         return false;
+    }
+
+    private static boolean headerValuesContain(HttpHeader header, String searchTerm) {
+        for (String value : header.values()) {
+            if (value.contains(searchTerm)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean matchesPayload(StoredPayload payload, String searchTerm) {
+        if (payload.originalSize() == 0) {
+            return false;
+        }
+        byte[] bytes = decompressor.decompress(payload);
+        return new String(bytes, StandardCharsets.UTF_8).contains(searchTerm);
     }
 
     private static class DelegatingRequest implements Request {
@@ -255,7 +357,7 @@ public class CompressedServeEvent extends ServeEvent {
 
         DelegatingRequest(Request delegate, byte[] body) {
             this.delegate = delegate;
-            this.body = body != null ? body : new byte[0];
+            this.body = body != null ? body : StoredPayload.EMPTY_BYTES;
         }
 
         @Override
