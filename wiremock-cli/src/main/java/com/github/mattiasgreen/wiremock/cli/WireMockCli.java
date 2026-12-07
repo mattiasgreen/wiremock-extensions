@@ -12,8 +12,19 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
-import java.util.*;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
 import java.util.regex.Pattern;
+import java.util.regex.PatternSyntaxException;
 
 /**
  * Lightweight, zero-compile CLI for WireMock Standalone &amp; Extensions suite.
@@ -29,6 +40,9 @@ public final class WireMockCli {
     public static final String DEFAULT_SERVER_URL = "http://localhost:8080";
     private static final DateTimeFormatter TIME_FORMATTER =
             DateTimeFormatter.ofPattern("HH:mm:ss", Locale.ROOT).withZone(ZoneId.systemDefault());
+    private static final Set<String> VALUE_FLAGS = Set.of("-s", "--server", "-n", "--limit", "--interval");
+
+    private WireMockCli() {}
 
     public static void main(String[] args) {
         int exitCode = run(args, System.out, System.err);
@@ -38,35 +52,42 @@ public final class WireMockCli {
     }
 
     public static int run(String[] args, PrintStream out, PrintStream err) {
-        if (args.length == 0 || isHelpArg(args[0])) {
-            printUsage(out);
-            return 0;
-        }
+        CliCommand command = CliCommand.parse(args);
+        return switch (command) {
+            case CliCommand.Help ignored -> {
+                printUsage(out);
+                yield 0;
+            }
+            case CliCommand.Version ignored -> {
+                out.println("wiremock-cli v0.1.0 (JDK 21)");
+                yield 0;
+            }
+            case CliCommand.Unknown u -> {
+                err.println("Unknown command: '" + sanitize(u.rawCommand()) + "'. Run 'wm --help' for usage.");
+                yield 1;
+            }
+            case CliCommand.Proxy p -> executeProxy(p.proxyArgs().toArray(String[]::new), out, err);
+            case CliCommand.Info i -> executeWithClient(
+                    i.serverUrl(), out, err, client -> executeInfo(client, i, out, err));
+            case CliCommand.Stubs s -> executeWithClient(
+                    s.serverUrl(), out, err, client -> executeStubs(client, s, out, err));
+            case CliCommand.Tail t -> executeWithClient(
+                    t.serverUrl(), out, err, client -> executeTail(client, t, out, err));
+            case CliCommand.Toxics tx -> executeWithClient(
+                    tx.serverUrl(), out, err, client -> executeToxics(client, tx, out, err));
+        };
+    }
 
-        String command = args[0].toLowerCase(Locale.ROOT);
-        String serverUrl = resolveServerUrl(args);
-        boolean noColor = hasFlag(args, "--no-color") || System.getenv("NO_COLOR") != null;
-        ConsoleFormatter fmt = new ConsoleFormatter(!noColor);
+    @FunctionalInterface
+    private interface ClientAction {
+        int run(HttpClient client) throws Exception;
+    }
 
+    private static int executeWithClient(String serverUrl, PrintStream out, PrintStream err, ClientAction action) {
         HttpClient client =
                 HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
-
         try {
-            return switch (command) {
-                case "info", "status" -> executeInfo(client, serverUrl, fmt, out, err);
-                case "stubs", "list", "ls" -> executeStubs(client, serverUrl, args, fmt, out, err);
-                case "tail", "traffic", "journal" -> executeTail(client, serverUrl, args, fmt, out, err);
-                case "toxics", "chaos", "netem" -> executeToxics(client, serverUrl, args, fmt, out, err);
-                case "proxy", "ui" -> executeProxy(stripFirstArg(args), out, err);
-                case "--version", "-v" -> {
-                    out.println("wiremock-cli v0.1.0 (JDK 21)");
-                    yield 0;
-                }
-                default -> {
-                    err.println("Unknown command: '" + sanitize(command) + "'. Run 'wm --help' for usage.");
-                    yield 1;
-                }
-            };
+            return action.run(client);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             out.println("\nOperation cancelled.");
@@ -78,17 +99,817 @@ public final class WireMockCli {
     }
 
     // =========================================================================
+    // DMMF Sealed ADTs: CliCommand, TailMode, QueryExpr, JsonValue, Domain Rows
+    // =========================================================================
+
+    public sealed interface TailMode permits TailMode.Snapshot, TailMode.Follow {
+        int limit();
+
+        record Snapshot(int limit) implements TailMode {
+            public Snapshot {
+                if (limit <= 0) {
+                    throw new IllegalArgumentException("limit must be positive: " + limit);
+                }
+            }
+        }
+
+        record Follow(int limit, long intervalMs) implements TailMode {
+            public Follow {
+                if (limit <= 0) {
+                    throw new IllegalArgumentException("limit must be positive: " + limit);
+                }
+                if (intervalMs <= 0) {
+                    throw new IllegalArgumentException("intervalMs must be positive: " + intervalMs);
+                }
+            }
+        }
+    }
+
+    public sealed interface CliCommand
+            permits CliCommand.Help,
+                    CliCommand.Version,
+                    CliCommand.Unknown,
+                    CliCommand.Info,
+                    CliCommand.Stubs,
+                    CliCommand.Tail,
+                    CliCommand.Toxics,
+                    CliCommand.Proxy {
+
+        record Help() implements CliCommand {}
+
+        record Version() implements CliCommand {}
+
+        record Unknown(String rawCommand) implements CliCommand {
+            public Unknown {
+                Objects.requireNonNull(rawCommand, "rawCommand");
+            }
+        }
+
+        record Info(String serverUrl, boolean colorsEnabled) implements CliCommand {
+            public Info {
+                Objects.requireNonNull(serverUrl, "serverUrl");
+            }
+        }
+
+        record Stubs(String serverUrl, boolean colorsEnabled, boolean jsonOutput, String rawFilter, QueryExpr filter)
+                implements CliCommand {
+            public Stubs {
+                Objects.requireNonNull(serverUrl, "serverUrl");
+                Objects.requireNonNull(rawFilter, "rawFilter");
+                Objects.requireNonNull(filter, "filter");
+            }
+        }
+
+        record Tail(
+                String serverUrl,
+                boolean colorsEnabled,
+                TailMode mode,
+                boolean unmatchedOnly,
+                boolean showDiff,
+                String rawFilter,
+                QueryExpr filter)
+                implements CliCommand {
+            public Tail {
+                Objects.requireNonNull(serverUrl, "serverUrl");
+                Objects.requireNonNull(mode, "mode");
+                Objects.requireNonNull(rawFilter, "rawFilter");
+                Objects.requireNonNull(filter, "filter");
+            }
+        }
+
+        record Toxics(String serverUrl, boolean colorsEnabled, boolean jsonOutput) implements CliCommand {
+            public Toxics {
+                Objects.requireNonNull(serverUrl, "serverUrl");
+            }
+        }
+
+        record Proxy(List<String> proxyArgs) implements CliCommand {
+            public Proxy {
+                proxyArgs = List.copyOf(Objects.requireNonNull(proxyArgs, "proxyArgs"));
+            }
+        }
+
+        Map<String, String> COMMAND_ALIASES = Map.ofEntries(
+                Map.entry("--version", "version"),
+                Map.entry("-v", "version"),
+                Map.entry("info", "info"),
+                Map.entry("status", "info"),
+                Map.entry("stubs", "stubs"),
+                Map.entry("list", "stubs"),
+                Map.entry("ls", "stubs"),
+                Map.entry("tail", "tail"),
+                Map.entry("traffic", "tail"),
+                Map.entry("journal", "tail"),
+                Map.entry("toxics", "toxics"),
+                Map.entry("chaos", "toxics"),
+                Map.entry("netem", "toxics"),
+                Map.entry("proxy", "proxy"),
+                Map.entry("ui", "proxy"));
+
+        static CliCommand parse(String[] args) {
+            return parse(args, System.getenv());
+        }
+
+        static CliCommand parse(String[] args, Map<String, String> env) {
+            if (args == null || args.length == 0 || isHelpArg(args[0])) {
+                return new Help();
+            }
+            String command = args[0].toLowerCase(Locale.ROOT);
+            String canonical = COMMAND_ALIASES.get(command);
+            if (canonical == null) {
+                return new Unknown(command);
+            }
+            String serverUrl = resolveServerUrl(args, env);
+            boolean colorsEnabled = !hasFlag(args, "--no-color") && (env == null || !env.containsKey("NO_COLOR"));
+
+            return switch (canonical) {
+                case "version" -> new Version();
+                case "info" -> new Info(serverUrl, colorsEnabled);
+                case "stubs" -> parseStubs(args, serverUrl, colorsEnabled);
+                case "tail" -> parseTail(args, serverUrl, colorsEnabled);
+                case "toxics" -> new Toxics(serverUrl, colorsEnabled, hasFlag(args, "--json"));
+                case "proxy" -> new Proxy(List.of(stripFirstArg(args)));
+                default -> new Unknown(command);
+            };
+        }
+
+        private static Stubs parseStubs(String[] args, String serverUrl, boolean colorsEnabled) {
+            boolean jsonOutput = hasFlag(args, "--json");
+            String rawFilter = extractFilterExpression(args, "stubs", "list", "ls");
+            return new Stubs(serverUrl, colorsEnabled, jsonOutput, rawFilter, QueryExpr.compile(rawFilter));
+        }
+
+        private static Tail parseTail(String[] args, String serverUrl, boolean colorsEnabled) {
+            boolean follow = hasFlag(args, "-f", "--follow");
+            boolean unmatchedOnly = hasFlag(args, "-u", "--unmatched");
+            boolean showDiff = hasFlag(args, "--diff");
+            int limit = parsePositiveIntOption(args, "-n", "--limit", follow ? 10 : 20);
+            TailMode mode = follow
+                    ? new TailMode.Follow(limit, parsePositiveLongOption(args, "--interval", 1000L))
+                    : new TailMode.Snapshot(limit);
+            String rawFilter = extractFilterExpression(args, "tail", "traffic", "journal");
+            return new Tail(
+                    serverUrl, colorsEnabled, mode, unmatchedOnly, showDiff, rawFilter, QueryExpr.compile(rawFilter));
+        }
+    }
+
+    public sealed interface JsonValue
+            permits JsonValue.JsonNull,
+                    JsonValue.JsonBool,
+                    JsonValue.JsonNumber,
+                    JsonValue.JsonString,
+                    JsonValue.JsonArray,
+                    JsonValue.JsonObject {
+
+        default Optional<JsonObject> asObject() {
+            return this instanceof JsonObject o ? Optional.of(o) : Optional.empty();
+        }
+
+        default Optional<JsonArray> asArray() {
+            return this instanceof JsonArray a ? Optional.of(a) : Optional.empty();
+        }
+
+        default Optional<String> asString() {
+            return this instanceof JsonString s ? Optional.of(s.value()) : Optional.empty();
+        }
+
+        default Optional<Boolean> asBool() {
+            return this instanceof JsonBool b ? Optional.of(b.value()) : Optional.empty();
+        }
+
+        default Optional<Number> asNumber() {
+            return this instanceof JsonNumber n ? Optional.of(n.value()) : Optional.empty();
+        }
+
+        default String asDisplayString() {
+            return switch (this) {
+                case JsonNull ignored -> "";
+                case JsonBool b -> Boolean.toString(b.value());
+                case JsonNumber n -> n.value().toString();
+                case JsonString s -> s.value();
+                case JsonArray a -> MiniJson.toJson(a);
+                case JsonObject o -> MiniJson.toJson(o);
+            };
+        }
+
+        default Object toRaw() {
+            return switch (this) {
+                case JsonNull ignored -> null;
+                case JsonBool b -> b.value();
+                case JsonNumber n -> n.value();
+                case JsonString s -> s.value();
+                case JsonArray a -> {
+                    List<Object> list = new ArrayList<>(a.elements().size());
+                    for (JsonValue el : a.elements()) {
+                        list.add(el.toRaw());
+                    }
+                    yield list;
+                }
+                case JsonObject o -> {
+                    Map<String, Object> map = new LinkedHashMap<>();
+                    for (Map.Entry<String, JsonValue> entry : o.fields().entrySet()) {
+                        map.put(entry.getKey(), entry.getValue().toRaw());
+                    }
+                    yield map;
+                }
+            };
+        }
+
+        static JsonValue fromRaw(Object obj) {
+            if (obj == null) {
+                return JsonNull.INSTANCE;
+            }
+            return switch (obj) {
+                case JsonValue jv -> jv;
+                case Boolean b -> new JsonBool(b);
+                case Number n -> new JsonNumber(n);
+                case String s -> new JsonString(s);
+                case List<?> list -> fromRawList(list);
+                case Map<?, ?> map -> fromRawMap(map);
+                default -> new JsonString(obj.toString());
+            };
+        }
+
+        private static JsonArray fromRawList(List<?> list) {
+            List<JsonValue> elements = new ArrayList<>(list.size());
+            for (Object item : list) {
+                elements.add(fromRaw(item));
+            }
+            return new JsonArray(elements);
+        }
+
+        private static JsonObject fromRawMap(Map<?, ?> map) {
+            Map<String, JsonValue> fields = new LinkedHashMap<>();
+            for (Map.Entry<?, ?> entry : map.entrySet()) {
+                if (entry.getKey() != null) {
+                    fields.put(entry.getKey().toString(), fromRaw(entry.getValue()));
+                }
+            }
+            return new JsonObject(fields);
+        }
+
+        record JsonNull() implements JsonValue {
+            public static final JsonNull INSTANCE = new JsonNull();
+        }
+
+        record JsonBool(boolean value) implements JsonValue {}
+
+        record JsonNumber(Number value) implements JsonValue {
+            public JsonNumber {
+                Objects.requireNonNull(value, "value");
+            }
+
+            public int intValue() {
+                return value.intValue();
+            }
+
+            public long longValue() {
+                return value.longValue();
+            }
+
+            public double doubleValue() {
+                return value.doubleValue();
+            }
+        }
+
+        record JsonString(String value) implements JsonValue {
+            public JsonString {
+                Objects.requireNonNull(value, "value");
+            }
+        }
+
+        record JsonArray(List<JsonValue> elements) implements JsonValue {
+            public static final JsonArray EMPTY = new JsonArray(List.of());
+
+            public JsonArray {
+                Objects.requireNonNull(elements, "elements");
+                elements = List.copyOf(elements);
+            }
+
+            public int size() {
+                return elements.size();
+            }
+
+            public boolean isEmpty() {
+                return elements.isEmpty();
+            }
+
+            public JsonValue get(int index) {
+                return elements.get(index);
+            }
+
+            public List<JsonObject> objectElements() {
+                List<JsonObject> result = new ArrayList<>();
+                for (JsonValue el : elements) {
+                    if (el instanceof JsonObject obj) {
+                        result.add(obj);
+                    }
+                }
+                return result;
+            }
+        }
+
+        record JsonObject(Map<String, JsonValue> fields) implements JsonValue {
+            public static final JsonObject EMPTY = new JsonObject(Map.of());
+
+            public JsonObject {
+                Objects.requireNonNull(fields, "fields");
+                Map<String, JsonValue> copy = new LinkedHashMap<>();
+                for (Map.Entry<String, JsonValue> entry : fields.entrySet()) {
+                    String key = Objects.requireNonNull(entry.getKey(), "key");
+                    JsonValue val = entry.getValue() == null ? JsonNull.INSTANCE : entry.getValue();
+                    copy.put(key, val);
+                }
+                fields = Collections.unmodifiableMap(copy);
+            }
+
+            public JsonValue get(String key) {
+                return fields.getOrDefault(key, JsonNull.INSTANCE);
+            }
+
+            public Optional<JsonObject> getObject(String key) {
+                return get(key).asObject();
+            }
+
+            public Optional<JsonArray> getArray(String key) {
+                return get(key).asArray();
+            }
+
+            public Optional<String> getString(String key) {
+                return get(key).asString();
+            }
+
+            public Optional<Boolean> getBool(String key) {
+                return get(key).asBool();
+            }
+
+            public Optional<Number> getNumber(String key) {
+                return get(key).asNumber();
+            }
+
+            public String getStringOrDefault(String key, String defaultVal) {
+                String text = get(key).asDisplayString();
+                return text.isEmpty() ? defaultVal : text;
+            }
+        }
+    }
+
+    public record QueryTarget(String method, String url, String name, String status, boolean disabled, String source) {
+        public QueryTarget {
+            method = method == null ? "" : method;
+            url = url == null ? "" : url;
+            name = name == null ? "" : name;
+            status = status == null ? "" : status;
+            source = source == null ? "" : source;
+        }
+    }
+
+    public enum QueryField {
+        METHOD,
+        STATUS,
+        PATH,
+        NAME,
+        SOURCE
+    }
+
+    public sealed interface QueryExpr
+            permits QueryExpr.MatchAll,
+                    QueryExpr.MatchNone,
+                    QueryExpr.Or,
+                    QueryExpr.And,
+                    QueryExpr.Not,
+                    QueryExpr.FieldMatch,
+                    QueryExpr.RegexPath,
+                    QueryExpr.HttpMethod,
+                    QueryExpr.LifecycleStatus,
+                    QueryExpr.StatusCode,
+                    QueryExpr.FreeText {
+
+        Pattern OR_SPLIT = Pattern.compile("(?i)\\s+(or|\\|\\|)\\s+");
+        Pattern AND_SPLIT = Pattern.compile("(?i)\\s+(and|&&)\\s+");
+        Pattern STATUS_CODE_PATTERN = Pattern.compile("^\\d{3}$");
+        Set<String> HTTP_METHODS = Set.of("GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD");
+
+        default boolean matches(QueryTarget target) {
+            return switch (this) {
+                case MatchAll ignored -> true;
+                case MatchNone ignored -> false;
+                case Or or -> matchesAny(or.branches(), target);
+                case And and -> matchesAll(and.terms(), target);
+                case Not not -> !not.inner().matches(target);
+                case FieldMatch fm -> evaluateField(fm, target);
+                case RegexPath rp -> rp.pattern().matcher(target.url()).find();
+                case HttpMethod hm -> target.method().equalsIgnoreCase(hm.methodUpper());
+                case LifecycleStatus ls -> target.disabled() == ls.expectDisabled();
+                case StatusCode sc -> target.status().equals(sc.code());
+                case FreeText ft -> matchesFreeText(ft.needleLower(), target);
+            };
+        }
+
+        static QueryExpr compile(String raw) {
+            if (raw == null || raw.isBlank()) {
+                return MatchAll.INSTANCE;
+            }
+            String clean = raw.trim();
+            String[] orParts = OR_SPLIT.split(clean);
+            if (orParts.length > 1) {
+                List<QueryExpr> branches = new ArrayList<>(orParts.length);
+                for (String part : orParts) {
+                    branches.add(compileAnd(part));
+                }
+                return new Or(branches);
+            }
+            return compileAnd(clean);
+        }
+
+        private static QueryExpr compileAnd(String expr) {
+            String[] andParts = AND_SPLIT.split(expr.trim());
+            if (andParts.length == 1) {
+                return compileTerm(andParts[0].trim());
+            }
+            List<QueryExpr> terms = new ArrayList<>(andParts.length);
+            for (String part : andParts) {
+                terms.add(compileTerm(part.trim()));
+            }
+            return new And(terms);
+        }
+
+        private static QueryExpr compileTerm(String term) {
+            if (term.isEmpty()) {
+                return MatchAll.INSTANCE;
+            }
+            if (term.toLowerCase(Locale.ROOT).startsWith("not ")) {
+                return new Not(compileTerm(term.substring(4).trim()));
+            }
+            if (term.startsWith("!")) {
+                return new Not(compileTerm(term.substring(1).trim()));
+            }
+            if (term.contains("=") || term.contains(":")) {
+                return compileKeyValue(term);
+            }
+            if (term.contains("~")) {
+                return compileRegex(term);
+            }
+            return compileToken(term);
+        }
+
+        Map<String, QueryField> FIELD_ALIASES = Map.of(
+                "method", QueryField.METHOD,
+                "status", QueryField.STATUS,
+                "path", QueryField.PATH,
+                "url", QueryField.PATH,
+                "name", QueryField.NAME,
+                "src", QueryField.SOURCE,
+                "source", QueryField.SOURCE,
+                "ip", QueryField.SOURCE,
+                "host", QueryField.SOURCE,
+                "clientip", QueryField.SOURCE);
+
+        private static QueryExpr compileKeyValue(String term) {
+            String[] kv = term.split("[=:]", 2);
+            String key = kv[0].trim().toLowerCase(Locale.ROOT);
+            String val = kv[1].trim();
+            String valLower = val.toLowerCase(Locale.ROOT);
+            QueryField field = FIELD_ALIASES.get(key);
+            if (field == null) {
+                return MatchNone.INSTANCE;
+            }
+            if (field == QueryField.STATUS) {
+                return compileStatusValue(val, valLower);
+            }
+            if (field == QueryField.SOURCE && valLower.isEmpty()) {
+                return MatchNone.INSTANCE;
+            }
+            return new FieldMatch(field, valLower);
+        }
+
+        private static QueryExpr compileStatusValue(String val, String valLower) {
+            if ("disabled".equals(valLower)) {
+                return new LifecycleStatus(true);
+            }
+            if ("active".equals(valLower)) {
+                return new LifecycleStatus(false);
+            }
+            return new FieldMatch(QueryField.STATUS, val);
+        }
+
+        private static QueryExpr compileRegex(String term) {
+            String[] kv = term.split("~", 2);
+            try {
+                return new RegexPath(Pattern.compile(kv[1].trim(), Pattern.CASE_INSENSITIVE));
+            } catch (PatternSyntaxException e) {
+                return MatchNone.INSTANCE;
+            }
+        }
+
+        private static QueryExpr compileToken(String term) {
+            String upper = term.toUpperCase(Locale.ROOT);
+            if (HTTP_METHODS.contains(upper)) {
+                return new HttpMethod(upper);
+            }
+            if ("disabled".equalsIgnoreCase(term)) {
+                return new LifecycleStatus(true);
+            }
+            if ("active".equalsIgnoreCase(term)) {
+                return new LifecycleStatus(false);
+            }
+            if (STATUS_CODE_PATTERN.matcher(term).matches()) {
+                return new StatusCode(term);
+            }
+            return new FreeText(term.toLowerCase(Locale.ROOT));
+        }
+
+        private static boolean matchesAny(List<QueryExpr> branches, QueryTarget target) {
+            for (QueryExpr branch : branches) {
+                if (branch.matches(target)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static boolean matchesAll(List<QueryExpr> terms, QueryTarget target) {
+            for (QueryExpr term : terms) {
+                if (!term.matches(target)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static boolean evaluateField(FieldMatch fm, QueryTarget target) {
+            return switch (fm.field()) {
+                case METHOD -> target.method().equalsIgnoreCase(fm.valueLower());
+                case STATUS -> target.status().equalsIgnoreCase(fm.valueLower());
+                case PATH -> target.url().toLowerCase(Locale.ROOT).contains(fm.valueLower());
+                case NAME -> target.name().toLowerCase(Locale.ROOT).contains(fm.valueLower());
+                case SOURCE -> target.source().toLowerCase(Locale.ROOT).contains(fm.valueLower());
+            };
+        }
+
+        private static boolean matchesFreeText(String needleLower, QueryTarget target) {
+            return target.url().toLowerCase(Locale.ROOT).contains(needleLower)
+                    || target.name().toLowerCase(Locale.ROOT).contains(needleLower)
+                    || target.method().toLowerCase(Locale.ROOT).contains(needleLower)
+                    || target.source().toLowerCase(Locale.ROOT).contains(needleLower);
+        }
+
+        record MatchAll() implements QueryExpr {
+            public static final MatchAll INSTANCE = new MatchAll();
+        }
+
+        record MatchNone() implements QueryExpr {
+            public static final MatchNone INSTANCE = new MatchNone();
+        }
+
+        record Or(List<QueryExpr> branches) implements QueryExpr {
+            public Or {
+                branches = List.copyOf(Objects.requireNonNull(branches, "branches"));
+            }
+        }
+
+        record And(List<QueryExpr> terms) implements QueryExpr {
+            public And {
+                terms = List.copyOf(Objects.requireNonNull(terms, "terms"));
+            }
+        }
+
+        record Not(QueryExpr inner) implements QueryExpr {
+            public Not {
+                Objects.requireNonNull(inner, "inner");
+            }
+        }
+
+        record FieldMatch(QueryField field, String valueLower) implements QueryExpr {
+            public FieldMatch {
+                Objects.requireNonNull(field, "field");
+                Objects.requireNonNull(valueLower, "valueLower");
+            }
+        }
+
+        record RegexPath(Pattern pattern) implements QueryExpr {
+            public RegexPath {
+                Objects.requireNonNull(pattern, "pattern");
+            }
+        }
+
+        record HttpMethod(String methodUpper) implements QueryExpr {
+            public HttpMethod {
+                Objects.requireNonNull(methodUpper, "methodUpper");
+            }
+        }
+
+        record LifecycleStatus(boolean expectDisabled) implements QueryExpr {}
+
+        record StatusCode(String code) implements QueryExpr {
+            public StatusCode {
+                Objects.requireNonNull(code, "code");
+            }
+        }
+
+        record FreeText(String needleLower) implements QueryExpr {
+            public FreeText {
+                Objects.requireNonNull(needleLower, "needleLower");
+            }
+        }
+    }
+
+    public record StubRow(
+            String id,
+            String name,
+            String method,
+            String url,
+            String responseStatus,
+            boolean disabled,
+            JsonValue.JsonObject rawJson) {
+
+        public StubRow {
+            Objects.requireNonNull(id, "id");
+            Objects.requireNonNull(name, "name");
+            Objects.requireNonNull(method, "method");
+            Objects.requireNonNull(url, "url");
+            Objects.requireNonNull(responseStatus, "responseStatus");
+            Objects.requireNonNull(rawJson, "rawJson");
+        }
+
+        public static StubRow fromJson(JsonValue.JsonObject obj) {
+            JsonValue.JsonObject req = obj.getObject("request").orElse(JsonValue.JsonObject.EMPTY);
+            JsonValue.JsonObject res = obj.getObject("response").orElse(JsonValue.JsonObject.EMPTY);
+            String id = obj.getStringOrDefault("id", "");
+            String name = obj.getStringOrDefault("name", "");
+            String method = req.getStringOrDefault("method", "ANY");
+            String url = extractStubUrl(req);
+            String status = res.getStringOrDefault("status", "200");
+            boolean disabled = obj.getBool("_disabled").orElse(false)
+                    || obj.getNumber("priority").map(n -> n.intValue() >= 100).orElse(false);
+            return new StubRow(id, name, method, url, status, disabled, obj);
+        }
+
+        public static List<StubRow> listFromMappingsResponse(JsonValue parsed) {
+            List<StubRow> rows = new ArrayList<>();
+            parsed.asObject().flatMap(map -> map.getArray("mappings")).ifPresent(arr -> {
+                for (JsonValue.JsonObject item : arr.objectElements()) {
+                    rows.add(fromJson(item));
+                }
+            });
+            return rows;
+        }
+
+        public String displayName() {
+            if (!name.isEmpty()) {
+                return name;
+            }
+            if (!id.isEmpty()) {
+                return id.length() >= 8 ? id.substring(0, 8) + "..." : id;
+            }
+            return "-";
+        }
+
+        public QueryTarget toQueryTarget() {
+            return new QueryTarget(method, url, name, responseStatus, disabled, "");
+        }
+    }
+
+    public record RequestSource(String ip, String host) {
+        public static final RequestSource EMPTY = new RequestSource("", "");
+
+        public RequestSource {
+            ip = ip == null ? "" : ip;
+            host = host == null ? "" : host;
+        }
+
+        public String combinedText() {
+            return (ip + " " + host).trim();
+        }
+
+        public String displayLabel() {
+            String shortHost = !host.isEmpty() ? host.split("\\.", 2)[0] : "";
+            if (!shortHost.isEmpty()) {
+                return shortHost;
+            }
+            return !ip.isEmpty() ? ip : "-";
+        }
+    }
+
+    public record JournalRow(
+            String id,
+            Optional<Instant> loggedDate,
+            String method,
+            String url,
+            String responseStatus,
+            String latency,
+            boolean wasMatched,
+            RequestSource source) {
+
+        public JournalRow {
+            Objects.requireNonNull(id, "id");
+            Objects.requireNonNull(loggedDate, "loggedDate");
+            Objects.requireNonNull(method, "method");
+            Objects.requireNonNull(url, "url");
+            Objects.requireNonNull(responseStatus, "responseStatus");
+            Objects.requireNonNull(latency, "latency");
+            Objects.requireNonNull(source, "source");
+        }
+
+        public static JournalRow fromJson(JsonValue.JsonObject entry) {
+            JsonValue.JsonObject req = entry.getObject("request").orElse(JsonValue.JsonObject.EMPTY);
+            JsonValue.JsonObject res = entry.getObject("response").orElse(JsonValue.JsonObject.EMPTY);
+            JsonValue.JsonObject timing = entry.getObject("timing").orElse(JsonValue.JsonObject.EMPTY);
+
+            String id = entry.getStringOrDefault("id", "");
+            Optional<Instant> loggedDate = parseEpochInstant(req.get("loggedDate"));
+            String method = req.getStringOrDefault("method", "GET");
+            String url = req.getStringOrDefault("url", "/");
+            boolean wasMatched = entry.getBool("wasMatched").orElse(true);
+            String status = res.getStringOrDefault("status", wasMatched ? "200" : "404");
+            String totalTime = timing.get("totalTime").asDisplayString();
+            String latency = totalTime.isEmpty() ? "-" : totalTime + "ms";
+            RequestSource source = extractRequestSource(entry);
+            return new JournalRow(id, loggedDate, method, url, status, latency, wasMatched, source);
+        }
+
+        public static List<JournalRow> listFromResponse(JsonValue parsed) {
+            List<JournalRow> rows = new ArrayList<>();
+            parsed.asObject().flatMap(map -> map.getArray("requests")).ifPresent(arr -> {
+                for (JsonValue.JsonObject item : arr.objectElements()) {
+                    rows.add(fromJson(item));
+                }
+            });
+            return rows;
+        }
+
+        public QueryTarget toQueryTarget() {
+            return new QueryTarget(method, url, "", responseStatus, false, source.combinedText());
+        }
+    }
+
+    public record ToxicRow(String type, String name, String stream, String attributesJson) {
+        public ToxicRow {
+            Objects.requireNonNull(type, "type");
+            Objects.requireNonNull(name, "name");
+            Objects.requireNonNull(stream, "stream");
+            Objects.requireNonNull(attributesJson, "attributesJson");
+        }
+
+        public static ToxicRow fromJson(JsonValue.JsonObject obj) {
+            String type = obj.getStringOrDefault("type", "-");
+            String name = obj.getStringOrDefault("name", "-");
+            String stream = obj.getStringOrDefault("stream", "DOWNSTREAM");
+            JsonValue attrs = obj.get("attributes");
+            String attrStr = attrs instanceof JsonValue.JsonNull ? "-" : MiniJson.toJson(attrs);
+            return new ToxicRow(type, name, stream, attrStr);
+        }
+    }
+
+    public record ProxyRow(String name, String listenPort, String targetPort, List<ToxicRow> toxics) {
+        public ProxyRow {
+            Objects.requireNonNull(name, "name");
+            Objects.requireNonNull(listenPort, "listenPort");
+            Objects.requireNonNull(targetPort, "targetPort");
+            toxics = List.copyOf(Objects.requireNonNull(toxics, "toxics"));
+        }
+
+        public static ProxyRow fromJson(JsonValue.JsonObject obj) {
+            String name = obj.getStringOrDefault("name", "default");
+            String listen = obj.getStringOrDefault("listenPort", "null");
+            String target = obj.getStringOrDefault("targetPort", "null");
+            List<ToxicRow> toxics = new ArrayList<>();
+            obj.getArray("toxics").ifPresent(arr -> {
+                for (JsonValue.JsonObject toxicObj : arr.objectElements()) {
+                    toxics.add(ToxicRow.fromJson(toxicObj));
+                }
+            });
+            return new ProxyRow(name, listen, target, toxics);
+        }
+
+        public static List<ProxyRow> listFromJson(JsonValue parsed) {
+            List<JsonValue.JsonObject> proxyObjects =
+                    switch (parsed) {
+                        case JsonValue.JsonArray arr -> arr.objectElements();
+                        case JsonValue.JsonObject obj -> obj.getArray("proxies")
+                                .map(JsonValue.JsonArray::objectElements)
+                                .orElse(List.of());
+                        default -> List.of();
+                    };
+            List<ProxyRow> rows = new ArrayList<>(proxyObjects.size());
+            for (JsonValue.JsonObject proxyObj : proxyObjects) {
+                rows.add(fromJson(proxyObj));
+            }
+            return rows;
+        }
+    }
+
+    // =========================================================================
     // Subcommand: info
     // =========================================================================
 
-    private static int executeInfo(
-            HttpClient client, String serverUrl, ConsoleFormatter fmt, PrintStream out, PrintStream err)
+    private static int executeInfo(HttpClient client, CliCommand.Info cmd, PrintStream out, PrintStream err)
             throws Exception {
-        out.println(fmt.bold("WireMock Instance Probe: ") + serverUrl);
+        ConsoleFormatter fmt = new ConsoleFormatter(cmd.colorsEnabled());
+        out.println(fmt.bold("WireMock Instance Probe: ") + cmd.serverUrl());
         out.println();
 
-        // 1. Probe core server
-        HttpResponse<String> coreResp = sendGet(client, serverUrl, "/__admin/mappings");
+        HttpResponse<String> coreResp = sendGet(client, cmd.serverUrl(), "/__admin/mappings");
         if (coreResp.statusCode() != 200) {
             err.println(fmt.red(
                     "✗ Server unreachable or not a valid WireMock instance (status: " + coreResp.statusCode() + ")"));
@@ -101,11 +922,10 @@ public final class WireMockCli {
         out.println("  " + fmt.green("✓") + " FSM Scenarios        " + fmt.dim("/__admin/scenarios"));
         out.println();
 
-        // 2. Probe extension endpoints
         out.println(fmt.bold("Extensions Suite Matrix:"));
-        probeExtension(client, serverUrl, "tcp-netem", "/__admin/tcp-netem/proxies", fmt, out);
-        probeExtension(client, serverUrl, "otel metrics", "/__admin/metrics/prometheus", fmt, out);
-        probeExtension(client, serverUrl, "console ui", "/__admin/ui/", fmt, out);
+        probeExtension(client, cmd.serverUrl(), "tcp-netem", "/__admin/tcp-netem/proxies", fmt, out);
+        probeExtension(client, cmd.serverUrl(), "otel metrics", "/__admin/metrics/prometheus", fmt, out);
+        probeExtension(client, cmd.serverUrl(), "console ui", "/__admin/ui/", fmt, out);
         out.println();
 
         return 0;
@@ -130,102 +950,83 @@ public final class WireMockCli {
     // Subcommand: stubs
     // =========================================================================
 
-    @SuppressWarnings("unchecked")
-    private static int executeStubs(
-            HttpClient client, String serverUrl, String[] args, ConsoleFormatter fmt, PrintStream out, PrintStream err)
+    private static int executeStubs(HttpClient client, CliCommand.Stubs cmd, PrintStream out, PrintStream err)
             throws Exception {
-        boolean jsonOutput = hasFlag(args, "--json");
-        String filterExpr = extractFilterExpression(args, "stubs", "list", "ls");
-
-        HttpResponse<String> resp = sendGet(client, serverUrl, "/__admin/mappings");
+        ConsoleFormatter fmt = new ConsoleFormatter(cmd.colorsEnabled());
+        HttpResponse<String> resp = sendGet(client, cmd.serverUrl(), "/__admin/mappings");
         if (resp.statusCode() != 200) {
-            err.println(fmt.red("Failed to fetch stubs from " + serverUrl + " (HTTP " + resp.statusCode() + ")"));
+            err.println(fmt.red("Failed to fetch stubs from " + cmd.serverUrl() + " (HTTP " + resp.statusCode() + ")"));
             return 1;
         }
 
-        Object parsed = MiniJson.parse(resp.body());
-        List<Map<String, Object>> stubs = new ArrayList<>();
+        List<StubRow> stubs = StubRow.listFromMappingsResponse(MiniJson.parseValue(resp.body()));
+        List<StubRow> matched = filterStubs(stubs, cmd.filter());
 
-        if (parsed instanceof Map<?, ?> map) {
-            Object mappingsObj = map.get("mappings");
-            if (mappingsObj instanceof List<?> list) {
-                for (Object item : list) {
-                    if (item instanceof Map<?, ?> itemMap) {
-                        Map<String, Object> copy = new LinkedHashMap<>((Map<String, Object>) itemMap);
-                        if (copy.get("priority") instanceof Number n && n.intValue() >= 100) {
-                            copy.put("_disabled", Boolean.TRUE);
-                        }
-                        stubs.add(copy);
-                    }
-                }
+        if (cmd.jsonOutput()) {
+            List<JsonValue> rawMatched = new ArrayList<>(matched.size());
+            for (StubRow row : matched) {
+                rawMatched.add(row.rawJson());
             }
-        }
-
-        // Filter stubs
-        List<Map<String, Object>> matched = new ArrayList<>();
-        for (Map<String, Object> stub : stubs) {
-            if (filterExpr.isBlank() || QueryEvaluator.matchesStub(filterExpr, stub)) {
-                matched.add(stub);
-            }
-        }
-
-        if (jsonOutput) {
-            out.println(MiniJson.toJson(matched));
+            out.println(MiniJson.toJson(new JsonValue.JsonArray(rawMatched)));
             return 0;
         }
 
         if (matched.isEmpty()) {
-            if (stubs.isEmpty()) {
-                out.println(fmt.dim("No stubs registered at " + serverUrl));
-            } else {
-                out.println(fmt.dim(
-                        "No stubs matched query: '" + filterExpr + "' (total registered: " + stubs.size() + ")"));
-            }
+            printEmptyStubsNotice(stubs.size(), cmd, fmt, out);
             return 0;
         }
 
-        // Print table header
+        printStubsTable(matched, stubs.size(), fmt, out);
+        return 0;
+    }
+
+    private static List<StubRow> filterStubs(List<StubRow> stubs, QueryExpr filter) {
+        List<StubRow> matched = new ArrayList<>();
+        for (StubRow stub : stubs) {
+            if (filter.matches(stub.toQueryTarget())) {
+                matched.add(stub);
+            }
+        }
+        return matched;
+    }
+
+    private static void printEmptyStubsNotice(
+            int totalStubs, CliCommand.Stubs cmd, ConsoleFormatter fmt, PrintStream out) {
+        if (totalStubs == 0) {
+            out.println(fmt.dim("No stubs registered at " + cmd.serverUrl()));
+        } else {
+            out.println(fmt.dim(
+                    "No stubs matched query: '" + cmd.rawFilter() + "' (total registered: " + totalStubs + ")"));
+        }
+    }
+
+    private static void printStubsTable(List<StubRow> matched, int totalStubs, ConsoleFormatter fmt, PrintStream out) {
         out.println(fmt.bold(
                 String.format("%-10s %-7s %-6s %-40s %s", "STATUS", "METHOD", "RESP", "URL / PATTERN", "NAME / ID")));
         out.println(fmt.dim("─".repeat(85)));
 
-        for (Map<String, Object> stub : matched) {
-            boolean isDisabled = Boolean.TRUE.equals(stub.get("_disabled"));
-            String statusBadge = isDisabled ? fmt.dim("[DISABLED]") : fmt.green("[ACTIVE]  ");
-
-            Map<String, Object> req = (Map<String, Object>) stub.get("request");
-            String method =
-                    req != null && req.get("method") != null ? req.get("method").toString() : "ANY";
-            String url = extractStubUrl(req);
-
-            Map<String, Object> res = (Map<String, Object>) stub.get("response");
-            String respStatus =
-                    res != null && res.get("status") != null ? res.get("status").toString() : "200";
-
-            String name = stub.get("name") != null
-                    ? stub.get("name").toString()
-                    : (stub.get("id") != null ? stub.get("id").toString().substring(0, 8) + "..." : "-");
-
+        for (StubRow stub : matched) {
+            String statusBadge = stub.disabled() ? fmt.dim("[DISABLED]") : fmt.green("[ACTIVE]  ");
             out.println(String.format(
                     "%s %s %-6s %-40s %s",
                     statusBadge,
-                    fmt.methodBadge(method),
-                    fmt.statusBadge(respStatus),
-                    truncate(url, 40),
-                    fmt.dim(truncate(name, 30))));
+                    fmt.methodBadge(stub.method()),
+                    fmt.statusBadge(stub.responseStatus()),
+                    truncate(stub.url(), 40),
+                    fmt.dim(truncate(stub.displayName(), 30))));
         }
 
         out.println();
-        out.println(fmt.dim("Showing " + matched.size() + " of " + stubs.size() + " stubs."));
-        return 0;
+        out.println(fmt.dim("Showing " + matched.size() + " of " + totalStubs + " stubs."));
     }
 
-    private static String extractStubUrl(Map<String, Object> req) {
-        if (req == null) return "/";
-        if (req.get("url") != null) return req.get("url").toString();
-        if (req.get("urlPattern") != null) return req.get("urlPattern").toString();
-        if (req.get("urlPath") != null) return req.get("urlPath").toString();
-        if (req.get("urlPathPattern") != null) return req.get("urlPathPattern").toString();
+    private static String extractStubUrl(JsonValue.JsonObject req) {
+        for (String key : List.of("url", "urlPattern", "urlPath", "urlPathPattern")) {
+            String val = req.get(key).asDisplayString();
+            if (!val.isEmpty()) {
+                return val;
+            }
+        }
         return "/";
     }
 
@@ -233,136 +1034,137 @@ public final class WireMockCli {
     // Subcommand: tail
     // =========================================================================
 
-    @SuppressWarnings("unchecked")
-    private static int executeTail(
-            HttpClient client, String serverUrl, String[] args, ConsoleFormatter fmt, PrintStream out, PrintStream err)
+    private static int executeTail(HttpClient client, CliCommand.Tail cmd, PrintStream out, PrintStream err)
             throws Exception {
-        boolean follow = hasFlag(args, "-f", "--follow");
-        boolean unmatchedOnly = hasFlag(args, "-u", "--unmatched");
-        boolean showDiff = hasFlag(args, "--diff");
-        int limit = parseIntOption(args, "-n", "--limit", follow ? 10 : 20);
-        long intervalMs = parseLongOption(args, "--interval", 1000L);
-        String filterExpr = extractFilterExpression(args, "tail", "traffic", "journal");
+        ConsoleFormatter fmt = new ConsoleFormatter(cmd.colorsEnabled());
+        return switch (cmd.mode()) {
+            case TailMode.Snapshot snapshot -> executeTailSnapshot(client, cmd, snapshot, fmt, out, err);
+            case TailMode.Follow follow -> executeTailFollow(client, cmd, follow, fmt, out, err);
+        };
+    }
 
-        Set<String> seenIds = new HashSet<>();
-        boolean useUiEndpoint = true;
-
-        if (follow) {
-            out.println(fmt.bold("Streaming traffic from: ") + serverUrl + fmt.dim(" (Ctrl+C to stop)"));
-            if (unmatchedOnly) {
-                out.println(fmt.yellow("Filtering: Unmatched (404) requests only"));
-            }
-            if (!filterExpr.isBlank()) {
-                out.println(fmt.cyan("Filter: " + filterExpr));
-            }
-            out.println();
+    private static int executeTailSnapshot(
+            HttpClient client,
+            CliCommand.Tail cmd,
+            TailMode.Snapshot snapshot,
+            ConsoleFormatter fmt,
+            PrintStream out,
+            PrintStream err)
+            throws Exception {
+        JournalFetchResult fetched =
+                fetchJournalBatch(client, cmd.serverUrl(), snapshot.limit(), cmd.rawFilter(), true);
+        if (fetched.statusCode() != 200) {
+            err.println(fmt.red("Failed to fetch journal: HTTP " + fetched.statusCode()));
+            return 1;
         }
-
-        do {
-            String summarySuffix = filterExpr.isBlank() ? "&summary=true" : "";
-            String endpoint = useUiEndpoint
-                    ? "/__admin/ui/api/requests?limit=" + limit + summarySuffix
-                    : "/__admin/requests?limit=" + limit;
-            HttpResponse<String> resp = sendGet(client, serverUrl, endpoint);
-            if (useUiEndpoint && resp.statusCode() == 404) {
-                useUiEndpoint = false;
-                resp = sendGet(client, serverUrl, "/__admin/requests?limit=" + limit);
-            }
-            if (resp.statusCode() != 200) {
-                err.println(fmt.red("Failed to fetch journal: HTTP " + resp.statusCode()));
-                if (!follow) return 1;
-            } else {
-                Object parsed = MiniJson.parse(resp.body());
-                List<Map<String, Object>> requests = new ArrayList<>();
-                if (parsed instanceof Map<?, ?> map && map.get("requests") instanceof List<?> list) {
-                    for (Object item : list) {
-                        if (item instanceof Map<?, ?> itemMap) {
-                            requests.add((Map<String, Object>) itemMap);
-                        }
-                    }
-                }
-
-                // Reverse so oldest arrivals print first
-                Collections.reverse(requests);
-
-                for (Map<String, Object> reqEntry : requests) {
-                    String id = reqEntry.get("id") != null ? reqEntry.get("id").toString() : "";
-                    if (follow && seenIds.contains(id)) {
-                        continue;
-                    }
-                    seenIds.add(id);
-
-                    boolean wasMatched = !Boolean.FALSE.equals(reqEntry.get("wasMatched"));
-                    if (unmatchedOnly && wasMatched) {
-                        continue;
-                    }
-
-                    if (!filterExpr.isBlank() && !QueryEvaluator.matchesRequest(filterExpr, reqEntry)) {
-                        continue;
-                    }
-
-                    renderJournalEntry(reqEntry, wasMatched, showDiff, fmt, out);
-                }
-            }
-
-            if (follow) {
-                Thread.sleep(intervalMs);
-            }
-        } while (follow);
-
+        renderJournalBatch(fetched.rows(), cmd, null, fmt, out);
         return 0;
     }
 
-    @SuppressWarnings("unchecked")
-    private static void renderJournalEntry(
-            Map<String, Object> entry, boolean wasMatched, boolean showDiff, ConsoleFormatter fmt, PrintStream out) {
-        String timestamp = "";
-        Object loggedDate = entry.get("request");
-        if (loggedDate instanceof Map<?, ?> reqMap && reqMap.get("loggedDate") != null) {
-            try {
-                long epoch = Long.parseLong(reqMap.get("loggedDate").toString());
-                timestamp = TIME_FORMATTER.format(Instant.ofEpochMilli(epoch));
-            } catch (NumberFormatException ignored) {
-                // Ignore timestamp parse errors
+    private static int executeTailFollow(
+            HttpClient client,
+            CliCommand.Tail cmd,
+            TailMode.Follow follow,
+            ConsoleFormatter fmt,
+            PrintStream out,
+            PrintStream err)
+            throws Exception {
+        printFollowHeader(cmd, fmt, out);
+        Set<String> seenIds = new HashSet<>();
+        boolean useUiEndpoint = true;
+
+        while (!Thread.currentThread().isInterrupted()) {
+            JournalFetchResult fetched =
+                    fetchJournalBatch(client, cmd.serverUrl(), follow.limit(), cmd.rawFilter(), useUiEndpoint);
+            useUiEndpoint = fetched.usedUiEndpoint();
+            if (fetched.statusCode() != 200) {
+                err.println(fmt.red("Failed to fetch journal: HTTP " + fetched.statusCode()));
+            } else {
+                renderJournalBatch(fetched.rows(), cmd, seenIds, fmt, out);
             }
+            Thread.sleep(follow.intervalMs());
         }
-        if (timestamp.isEmpty()) {
-            timestamp = TIME_FORMATTER.format(Instant.now());
+        return 0;
+    }
+
+    private static void printFollowHeader(CliCommand.Tail cmd, ConsoleFormatter fmt, PrintStream out) {
+        out.println(fmt.bold("Streaming traffic from: ") + cmd.serverUrl() + fmt.dim(" (Ctrl+C to stop)"));
+        if (cmd.unmatchedOnly()) {
+            out.println(fmt.yellow("Filtering: Unmatched (404) requests only"));
         }
+        if (!cmd.rawFilter().isBlank()) {
+            out.println(fmt.cyan("Filter: " + cmd.rawFilter()));
+        }
+        out.println();
+    }
 
-        Map<String, Object> req = (Map<String, Object>) entry.get("request");
-        String method =
-                req != null && req.get("method") != null ? req.get("method").toString() : "GET";
-        String url = req != null && req.get("url") != null ? req.get("url").toString() : "/";
+    private record JournalFetchResult(int statusCode, boolean usedUiEndpoint, List<JournalRow> rows) {}
 
-        Map<String, Object> res = (Map<String, Object>) entry.get("response");
-        String status =
-                res != null && res.get("status") != null ? res.get("status").toString() : "404";
+    private static JournalFetchResult fetchJournalBatch(
+            HttpClient client, String serverUrl, int limit, String rawFilter, boolean useUiEndpoint) throws Exception {
+        String summarySuffix = rawFilter.isBlank() ? "&summary=true" : "";
+        String endpoint = useUiEndpoint
+                ? "/__admin/ui/api/requests?limit=" + limit + summarySuffix
+                : "/__admin/requests?limit=" + limit;
+        HttpResponse<String> resp = sendGet(client, serverUrl, endpoint);
+        boolean nextUseUi = useUiEndpoint;
+        if (useUiEndpoint && resp.statusCode() == 404) {
+            nextUseUi = false;
+            resp = sendGet(client, serverUrl, "/__admin/requests?limit=" + limit);
+        }
+        if (resp.statusCode() != 200) {
+            return new JournalFetchResult(resp.statusCode(), nextUseUi, List.of());
+        }
+        List<JournalRow> rows = new ArrayList<>(JournalRow.listFromResponse(MiniJson.parseValue(resp.body())));
+        Collections.reverse(rows);
+        return new JournalFetchResult(200, nextUseUi, rows);
+    }
 
-        Map<String, Object> timing = (Map<String, Object>) entry.get("timing");
-        String latency = timing != null && timing.get("totalTime") != null ? timing.get("totalTime") + "ms" : "-";
+    private static void renderJournalBatch(
+            List<JournalRow> rows, CliCommand.Tail cmd, Set<String> seenIds, ConsoleFormatter fmt, PrintStream out) {
+        for (JournalRow row : rows) {
+            if (seenIds != null && !seenIds.add(row.id())) {
+                continue;
+            }
+            if (cmd.unmatchedOnly() && row.wasMatched()) {
+                continue;
+            }
+            if (!cmd.filter().matches(row.toQueryTarget())) {
+                continue;
+            }
+            renderJournalEntry(row, cmd.showDiff(), fmt, out);
+        }
+    }
 
-        String matchBadge = wasMatched ? "" : "  " + fmt.red(fmt.bold("⚠️ UNMATCHED"));
-
-        String[] src = extractRequestSource(entry);
-        String srcIp = src[0];
-        String srcHost = src[1];
-        String shortHost = !srcHost.isEmpty() ? srcHost.split("\\.", 2)[0] : "";
-        String sourceLabel = !shortHost.isEmpty() ? shortHost : (!srcIp.isEmpty() ? srcIp : "-");
-        String sourceCol = String.format("%-18s", truncate(sourceLabel, 18));
+    private static void renderJournalEntry(JournalRow row, boolean showDiff, ConsoleFormatter fmt, PrintStream out) {
+        String timestamp = TIME_FORMATTER.format(row.loggedDate().orElseGet(Instant::now));
+        String matchBadge = row.wasMatched() ? "" : "  " + fmt.red(fmt.bold("⚠️ UNMATCHED"));
+        String sourceCol = String.format("%-18s", truncate(row.source().displayLabel(), 18));
 
         out.printf(
                 "[%s] %s %s %-6s %6s  %-35s%s%n",
                 fmt.dim(timestamp),
                 fmt.cyan(sourceCol),
-                fmt.methodBadge(method),
-                fmt.statusBadge(status),
-                fmt.dim(latency),
-                url,
+                fmt.methodBadge(row.method()),
+                fmt.statusBadge(row.responseStatus()),
+                fmt.dim(row.latency()),
+                row.url(),
                 matchBadge);
 
-        if (!wasMatched && showDiff) {
+        if (!row.wasMatched() && showDiff) {
             out.println(fmt.dim("       └─ Nearest stub match candidate / diff available in Web UI"));
+        }
+    }
+
+    private static Optional<Instant> parseEpochInstant(JsonValue val) {
+        String text = val.asDisplayString();
+        if (text.isEmpty()) {
+            return Optional.empty();
+        }
+        try {
+            return Optional.of(Instant.ofEpochMilli(Long.parseLong(text)));
+        } catch (NumberFormatException ignored) {
+            return Optional.empty();
         }
     }
 
@@ -370,75 +1172,85 @@ public final class WireMockCli {
         if (entry == null) {
             return new String[] {"", ""};
         }
-        String srcIp = entry.get("sourceIp") != null
-                ? normalizeSourceIp(entry.get("sourceIp").toString())
-                : "";
-        String srcHost = entry.get("sourceHost") != null
-                ? entry.get("sourceHost").toString().trim()
-                : "";
+        RequestSource source =
+                extractRequestSource(JsonValue.fromRaw(entry).asObject().orElse(JsonValue.JsonObject.EMPTY));
+        return new String[] {source.ip(), source.host()};
+    }
 
-        Object reqObj = entry.get("request");
-        if (reqObj instanceof Map<?, ?> reqMap) {
-            Object headersObj = reqMap.get("headers");
-            if (srcIp.isEmpty() && headersObj instanceof Map<?, ?> headersMap) {
-                String xff = extractHeaderFirstValue(headersMap, "x-forwarded-for");
-                if (!xff.isEmpty()) {
-                    srcIp = normalizeSourceIp(xff.split(",", 2)[0]);
-                }
-                if (srcIp.isEmpty()) {
-                    srcIp = normalizeSourceIp(extractHeaderFirstValue(headersMap, "x-real-ip"));
-                }
-            }
-            if (srcIp.isEmpty() && reqMap.get("clientIp") != null) {
-                srcIp = normalizeSourceIp(reqMap.get("clientIp").toString());
-            }
+    static RequestSource extractRequestSource(JsonValue.JsonObject entry) {
+        String srcIp = normalizeSourceIp(entry.get("sourceIp").asDisplayString());
+        String srcHost = entry.get("sourceHost").asDisplayString().trim();
+
+        if (srcIp.isEmpty()) {
+            srcIp = extractIpFromRequest(entry.getObject("request").orElse(JsonValue.JsonObject.EMPTY));
         }
-
         if (srcHost.isEmpty() && isLoopbackIp(srcIp)) {
             srcHost = "localhost";
         }
-        return new String[] {srcIp, srcHost};
+        return new RequestSource(srcIp, srcHost);
     }
 
-    private static String extractHeaderFirstValue(Map<?, ?> headers, String targetLower) {
-        for (Map.Entry<?, ?> e : headers.entrySet()) {
-            if (e.getKey() != null
-                    && e.getKey().toString().toLowerCase(Locale.ROOT).equals(targetLower)) {
-                Object val = e.getValue();
-                if (val instanceof List<?> list && !list.isEmpty() && list.get(0) != null) {
-                    return list.get(0).toString();
-                }
-                return val != null ? val.toString() : "";
+    private static String extractIpFromRequest(JsonValue.JsonObject req) {
+        JsonValue.JsonObject headers = req.getObject("headers").orElse(JsonValue.JsonObject.EMPTY);
+        String xff = extractHeaderFirstValue(headers, "x-forwarded-for");
+        if (!xff.isEmpty()) {
+            String normalized = normalizeSourceIp(xff.split(",", 2)[0]);
+            if (!normalized.isEmpty()) {
+                return normalized;
+            }
+        }
+        String realIp = normalizeSourceIp(extractHeaderFirstValue(headers, "x-real-ip"));
+        if (!realIp.isEmpty()) {
+            return realIp;
+        }
+        return normalizeSourceIp(req.get("clientIp").asDisplayString());
+    }
+
+    private static String extractHeaderFirstValue(JsonValue.JsonObject headers, String targetLower) {
+        for (Map.Entry<String, JsonValue> entry : headers.fields().entrySet()) {
+            if (entry.getKey().toLowerCase(Locale.ROOT).equals(targetLower)) {
+                return switch (entry.getValue()) {
+                    case JsonValue.JsonArray arr -> arr.isEmpty()
+                            ? ""
+                            : arr.get(0).asDisplayString();
+                    default -> entry.getValue().asDisplayString();
+                };
             }
         }
         return "";
     }
 
     private static String normalizeSourceIp(String raw) {
-        if (raw == null) return "";
+        if (raw == null) {
+            return "";
+        }
         String trimmed = raw.trim();
-        if (trimmed.isEmpty() || "unknown".equalsIgnoreCase(trimmed)) return "";
-        if (trimmed.startsWith("[")) {
-            int closeIdx = trimmed.indexOf(']');
-            if (closeIdx > 1) {
-                trimmed = trimmed.substring(1, closeIdx);
-            } else {
-                return "";
-            }
-        } else if (trimmed.indexOf('.') >= 0) {
-            int firstColon = trimmed.indexOf(':');
-            if (firstColon > 0 && trimmed.indexOf(':', firstColon + 1) < 0) {
-                trimmed = trimmed.substring(0, firstColon);
-            }
+        if (trimmed.isEmpty() || "unknown".equalsIgnoreCase(trimmed)) {
+            return "";
         }
-        int zoneIdx = trimmed.indexOf('%');
+        String hostOnly = stripIpPort(trimmed);
+        if (hostOnly.isEmpty()) {
+            return "";
+        }
+        int zoneIdx = hostOnly.indexOf('%');
         if (zoneIdx > 0) {
-            trimmed = trimmed.substring(0, zoneIdx);
+            hostOnly = hostOnly.substring(0, zoneIdx);
         }
-        if ("0:0:0:0:0:0:0:1".equals(trimmed)) {
-            trimmed = "::1";
+        return "0:0:0:0:0:0:0:1".equals(hostOnly) ? "::1" : hostOnly;
+    }
+
+    private static String stripIpPort(String ip) {
+        if (ip.startsWith("[")) {
+            int closeIdx = ip.indexOf(']');
+            return closeIdx > 1 ? ip.substring(1, closeIdx) : "";
         }
-        return trimmed;
+        if (ip.indexOf('.') >= 0) {
+            int firstColon = ip.indexOf(':');
+            if (firstColon > 0 && ip.indexOf(':', firstColon + 1) < 0) {
+                return ip.substring(0, firstColon);
+            }
+        }
+        return ip;
     }
 
     private static boolean isLoopbackIp(String ip) {
@@ -452,91 +1264,55 @@ public final class WireMockCli {
     // Subcommand: toxics
     // =========================================================================
 
-    @SuppressWarnings("unchecked")
-    private static int executeToxics(
-            HttpClient client, String serverUrl, String[] args, ConsoleFormatter fmt, PrintStream out, PrintStream err)
+    private static int executeToxics(HttpClient client, CliCommand.Toxics cmd, PrintStream out, PrintStream err)
             throws Exception {
-        boolean jsonOutput = hasFlag(args, "--json");
-
-        HttpResponse<String> resp = sendGet(client, serverUrl, "/__admin/tcp-netem/proxies");
+        ConsoleFormatter fmt = new ConsoleFormatter(cmd.colorsEnabled());
+        HttpResponse<String> resp = sendGet(client, cmd.serverUrl(), "/__admin/tcp-netem/proxies");
         if (resp.statusCode() == 404) {
             out.println(fmt.yellow("Notice: ")
                     + "wiremock-extension-tcp-netem is not installed on "
-                    + serverUrl
+                    + cmd.serverUrl()
                     + fmt.dim(" (/__admin/tcp-netem/proxies returned 404)."));
             return 0;
         }
-
         if (resp.statusCode() != 200) {
             err.println(fmt.red("Failed to fetch NetEm toxics: HTTP " + resp.statusCode()));
             return 1;
         }
-
-        if (jsonOutput) {
+        if (cmd.jsonOutput()) {
             out.println(resp.body());
             return 0;
         }
 
-        Object parsed = MiniJson.parse(resp.body());
-        List<Map<String, Object>> proxies = new ArrayList<>();
-        if (parsed instanceof List<?> list) {
-            for (Object item : list) {
-                if (item instanceof Map<?, ?> itemMap) {
-                    proxies.add((Map<String, Object>) itemMap);
-                }
-            }
-        } else if (parsed instanceof Map<?, ?> map && map.get("proxies") instanceof List<?> list) {
-            for (Object item : list) {
-                if (item instanceof Map<?, ?> itemMap) {
-                    proxies.add((Map<String, Object>) itemMap);
-                }
-            }
-        }
-
+        List<ProxyRow> proxies = ProxyRow.listFromJson(MiniJson.parseValue(resp.body()));
         if (proxies.isEmpty()) {
-            out.println(fmt.dim("No NetEm proxies configured at " + serverUrl));
+            out.println(fmt.dim("No NetEm proxies configured at " + cmd.serverUrl()));
             return 0;
         }
-
-        for (Map<String, Object> proxy : proxies) {
-            String name = proxy.get("name") != null ? proxy.get("name").toString() : "default";
-            Object listen = proxy.get("listenPort");
-            Object target = proxy.get("targetPort");
-
-            out.printf(
-                    "%s %s %s%n",
-                    fmt.bold("Proxy:"),
-                    fmt.cyan(name),
-                    fmt.dim(String.format("[Listen: %s -> Target: %s]", listen, target)));
-
-            List<Map<String, Object>> toxics = new ArrayList<>();
-            if (proxy.get("toxics") instanceof List<?> tList) {
-                for (Object t : tList) {
-                    if (t instanceof Map<?, ?> tMap) {
-                        toxics.add((Map<String, Object>) tMap);
-                    }
-                }
-            }
-
-            if (toxics.isEmpty()) {
-                out.println("  " + fmt.dim("No active toxics (normal traffic flow)."));
-            } else {
-                out.println(fmt.bold(String.format("  %-12s %-16s %-12s %s", "TYPE", "NAME", "STREAM", "ATTRIBUTES")));
-                for (Map<String, Object> toxic : toxics) {
-                    String type = toxic.get("type") != null ? toxic.get("type").toString() : "-";
-                    String tName = toxic.get("name") != null ? toxic.get("name").toString() : "-";
-                    String stream =
-                            toxic.get("stream") != null ? toxic.get("stream").toString() : "DOWNSTREAM";
-                    Object attrs = toxic.get("attributes");
-                    String attrStr = attrs != null ? MiniJson.toJson(attrs) : "-";
-
-                    out.printf("  %-12s %-16s %-12s %s%n", fmt.yellow(type), tName, fmt.dim(stream), attrStr);
-                }
-            }
-            out.println();
+        for (ProxyRow proxy : proxies) {
+            renderProxyRow(proxy, fmt, out);
         }
-
         return 0;
+    }
+
+    private static void renderProxyRow(ProxyRow proxy, ConsoleFormatter fmt, PrintStream out) {
+        out.printf(
+                "%s %s %s%n",
+                fmt.bold("Proxy:"),
+                fmt.cyan(proxy.name()),
+                fmt.dim(String.format("[Listen: %s -> Target: %s]", proxy.listenPort(), proxy.targetPort())));
+
+        if (proxy.toxics().isEmpty()) {
+            out.println("  " + fmt.dim("No active toxics (normal traffic flow)."));
+        } else {
+            out.println(fmt.bold(String.format("  %-12s %-16s %-12s %s", "TYPE", "NAME", "STREAM", "ATTRIBUTES")));
+            for (ToxicRow toxic : proxy.toxics()) {
+                out.printf(
+                        "  %-12s %-16s %-12s %s%n",
+                        fmt.yellow(toxic.type()), toxic.name(), fmt.dim(toxic.stream()), toxic.attributesJson());
+            }
+        }
+        out.println();
     }
 
     // =========================================================================
@@ -544,193 +1320,89 @@ public final class WireMockCli {
     // =========================================================================
 
     private static int executeProxy(String[] proxyArgs, PrintStream out, PrintStream err) {
-        // 1. Try invoking directly via classpath reflection if bundled
         try {
             Class<?> proxyClass = Class.forName("com.github.mattiasgreen.wiremock.ui.WireMockConsoleProxy");
             Method mainMethod = proxyClass.getMethod("main", String[].class);
             mainMethod.invoke(null, (Object) proxyArgs);
             return 0;
         } catch (ClassNotFoundException e) {
-            // 2. Try launching WireMockConsoleProxy.java via ProcessBuilder (JEP 330 mode)
-            try {
-                List<String> cmd = new ArrayList<>();
-                cmd.add("java");
-
-                File candidate1 = new File(
-                        "wiremock-extension-ui/src/main/java/com/github/mattiasgreen/wiremock/ui/WireMockConsoleProxy.java");
-                File candidate2 = new File(
-                        "../wiremock-extension-ui/src/main/java/com/github/mattiasgreen/wiremock/ui/WireMockConsoleProxy.java");
-
-                if (candidate1.isFile()) {
-                    cmd.add(candidate1.getPath());
-                } else if (candidate2.isFile()) {
-                    cmd.add(candidate2.getPath());
-                } else {
-                    err.println("Could not locate WireMockConsoleProxy.java in "
-                            + "wiremock-extension-ui/src/main/java/com/github/mattiasgreen/wiremock/ui/.");
-                    return 1;
-                }
-
-                Collections.addAll(cmd, proxyArgs);
-                Process proc = new ProcessBuilder(cmd).inheritIO().start();
-                return proc.waitFor();
-            } catch (Exception ex) {
-                err.println("Failed to start WireMockConsoleProxy: " + sanitize(ex.getMessage()));
-                return 1;
-            }
+            return launchProxyViaJep330(proxyArgs, err);
         } catch (Exception ex) {
             err.println("Failed to invoke WireMockConsoleProxy: " + sanitize(ex.getMessage()));
             return 1;
         }
     }
 
+    private static int launchProxyViaJep330(String[] proxyArgs, PrintStream err) {
+        try {
+            Optional<File> sourceFile = locateConsoleProxySource();
+            if (sourceFile.isEmpty()) {
+                err.println("Could not locate WireMockConsoleProxy.java in "
+                        + "wiremock-extension-ui/src/main/java/com/github/mattiasgreen/wiremock/ui/.");
+                return 1;
+            }
+            List<String> cmd = new ArrayList<>();
+            cmd.add("java");
+            cmd.add(sourceFile.get().getPath());
+            Collections.addAll(cmd, proxyArgs);
+            Process proc = new ProcessBuilder(cmd).inheritIO().start();
+            return proc.waitFor();
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            err.println("Interrupted while running WireMockConsoleProxy: " + sanitize(ex.getMessage()));
+            return 130;
+        } catch (java.io.IOException ex) {
+            err.println("Failed to start WireMockConsoleProxy: " + sanitize(ex.getMessage()));
+            return 1;
+        }
+    }
+
+    private static Optional<File> locateConsoleProxySource() {
+        File candidate1 = new File(
+                "wiremock-extension-ui/src/main/java/com/github/mattiasgreen/wiremock/ui/WireMockConsoleProxy.java");
+        if (candidate1.isFile()) {
+            return Optional.of(candidate1);
+        }
+        File candidate2 = new File(
+                "../wiremock-extension-ui/src/main/java/com/github/mattiasgreen/wiremock/ui/WireMockConsoleProxy.java");
+        return candidate2.isFile() ? Optional.of(candidate2) : Optional.empty();
+    }
+
     // =========================================================================
-    // QueryEvaluator (Supports AND / OR / Predicates)
+    // QueryEvaluator (Backward-Compatible Facade Over QueryExpr AST)
     // =========================================================================
 
     public static final class QueryEvaluator {
+        private QueryEvaluator() {}
 
-        @SuppressWarnings("unchecked")
+        public static QueryExpr compile(String query) {
+            return QueryExpr.compile(query);
+        }
+
         public static boolean matchesStub(String query, Map<String, Object> stub) {
-            if (query == null || query.isBlank()) return true;
-
-            Map<String, Object> req = (Map<String, Object>) stub.get("request");
-            String method =
-                    req != null && req.get("method") != null ? req.get("method").toString() : "ANY";
-            String url = extractStubUrl(req);
-            String name = stub.get("name") != null ? stub.get("name").toString() : "";
-            boolean isDisabled = Boolean.TRUE.equals(stub.get("_disabled"))
-                    || (stub.get("priority") instanceof Number n && n.intValue() >= 100);
-
-            Map<String, Object> res = (Map<String, Object>) stub.get("response");
-            String status =
-                    res != null && res.get("status") != null ? res.get("status").toString() : "200";
-
-            return evaluateExpression(query, method, url, name, status, isDisabled);
+            if (query == null || query.isBlank()) {
+                return true;
+            }
+            JsonValue.JsonObject obj = JsonValue.fromRaw(stub).asObject().orElse(JsonValue.JsonObject.EMPTY);
+            return QueryExpr.compile(query).matches(StubRow.fromJson(obj).toQueryTarget());
         }
 
-        @SuppressWarnings("unchecked")
         public static boolean matchesRequest(String query, Map<String, Object> reqEntry) {
-            if (query == null || query.isBlank()) return true;
-
-            Map<String, Object> req = (Map<String, Object>) reqEntry.get("request");
-            String method =
-                    req != null && req.get("method") != null ? req.get("method").toString() : "GET";
-            String url = req != null && req.get("url") != null ? req.get("url").toString() : "/";
-
-            Map<String, Object> res = (Map<String, Object>) reqEntry.get("response");
-            String status =
-                    res != null && res.get("status") != null ? res.get("status").toString() : "200";
-
-            String[] src = extractRequestSource(reqEntry);
-            String sourceText = (src[0] + " " + src[1]).trim();
-            return evaluateExpression(query, method, url, "", status, false, sourceText);
-        }
-
-        static boolean evaluateExpression(
-                String expr, String method, String url, String name, String status, boolean isDisabled) {
-            return evaluateExpression(expr, method, url, name, status, isDisabled, "");
-        }
-
-        static boolean evaluateExpression(
-                String expr, String method, String url, String name, String status, boolean isDisabled, String source) {
-            String clean = expr.trim();
-            // Handle OR expressions
-            String[] orParts = clean.split("(?i)\\s+(or|\\|\\|)\\s+");
-            if (orParts.length > 1) {
-                for (String part : orParts) {
-                    if (evaluateExpression(part, method, url, name, status, isDisabled, source)) {
-                        return true;
-                    }
-                }
-                return false;
+            if (query == null || query.isBlank()) {
+                return true;
             }
-
-            // Handle AND expressions (explicit 'and', '&&', or space-delimited terms)
-            String[] andParts = clean.split("(?i)\\s+(and|&&)\\s+");
-            for (String part : andParts) {
-                if (!evaluateSingleTerm(part.trim(), method, url, name, status, isDisabled, source)) {
-                    return false;
-                }
-            }
-            return true;
-        }
-
-        private static boolean evaluateSingleTerm(
-                String term, String method, String url, String name, String status, boolean isDisabled, String source) {
-            if (term.isEmpty()) return true;
-
-            // Handle NOT
-            if (term.toLowerCase(Locale.ROOT).startsWith("not ")) {
-                return !evaluateSingleTerm(term.substring(4).trim(), method, url, name, status, isDisabled, source);
-            }
-            if (term.startsWith("!")) {
-                return !evaluateSingleTerm(term.substring(1).trim(), method, url, name, status, isDisabled, source);
-            }
-
-            // Key-value matcher (method=GET, status=200, status=disabled, path=/api, src=10.0.0.1)
-            if (term.contains("=") || term.contains(":")) {
-                String[] kv = term.split("[=:]", 2);
-                String key = kv[0].trim().toLowerCase(Locale.ROOT);
-                String val = kv[1].trim();
-
-                return switch (key) {
-                    case "method" -> method.equalsIgnoreCase(val);
-                    case "status" -> {
-                        if ("disabled".equalsIgnoreCase(val)) yield isDisabled;
-                        if ("active".equalsIgnoreCase(val)) yield !isDisabled;
-                        yield status.equalsIgnoreCase(val);
-                    }
-                    case "path", "url" -> url.toLowerCase(Locale.ROOT).contains(val.toLowerCase(Locale.ROOT));
-                    case "name" -> name.toLowerCase(Locale.ROOT).contains(val.toLowerCase(Locale.ROOT));
-                    case "src", "source", "ip", "host", "clientip" -> !val.isEmpty()
-                            && source.toLowerCase(Locale.ROOT).contains(val.toLowerCase(Locale.ROOT));
-                    default -> false;
-                };
-            }
-
-            // Regex matcher (path~/regex/)
-            if (term.contains("~")) {
-                String[] kv = term.split("~", 2);
-                try {
-                    Pattern p = Pattern.compile(kv[1].trim(), Pattern.CASE_INSENSITIVE);
-                    return p.matcher(url).find();
-                } catch (Exception e) {
-                    return false;
-                }
-            }
-
-            // Standard HTTP method token (GET, POST, etc.)
-            Set<String> methods = Set.of("GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD");
-            if (methods.contains(term.toUpperCase(Locale.ROOT))) {
-                return method.equalsIgnoreCase(term);
-            }
-
-            // Lifecycle status tokens
-            if ("disabled".equalsIgnoreCase(term)) return isDisabled;
-            if ("active".equalsIgnoreCase(term)) return !isDisabled;
-
-            // Numeric status token (200, 404, etc.)
-            if (term.matches("^\\d{3}$")) {
-                return status.equals(term);
-            }
-
-            // Default: case-insensitive substring search on url, name, method, or source
-            String lower = term.toLowerCase(Locale.ROOT);
-            return url.toLowerCase(Locale.ROOT).contains(lower)
-                    || name.toLowerCase(Locale.ROOT).contains(lower)
-                    || method.toLowerCase(Locale.ROOT).contains(lower)
-                    || source.toLowerCase(Locale.ROOT).contains(lower);
+            JsonValue.JsonObject obj = JsonValue.fromRaw(reqEntry).asObject().orElse(JsonValue.JsonObject.EMPTY);
+            return QueryExpr.compile(query).matches(JournalRow.fromJson(obj).toQueryTarget());
         }
     }
 
     // =========================================================================
-    // MiniJson (Zero-Dependency JSON Scanner & AST)
+    // MiniJson (Zero-Dependency JSON Scanner & Typed JsonValue AST)
     // =========================================================================
 
     public static final class MiniJson {
         private final String src;
-        private int pos = 0;
+        private int pos;
         private final int len;
 
         private MiniJson(String src) {
@@ -738,102 +1410,107 @@ public final class WireMockCli {
             this.len = src.length();
         }
 
-        public static Object parse(String json) {
-            if (json == null || json.isBlank()) return null;
+        public static JsonValue parseValue(String json) {
+            if (json == null || json.isBlank()) {
+                return JsonValue.JsonNull.INSTANCE;
+            }
             MiniJson parser = new MiniJson(json);
             parser.skipWhitespace();
-            return parser.parseValue();
+            return parser.readValue();
         }
 
-        private Object parseValue() {
+        public static Object parse(String json) {
+            return parseValue(json).toRaw();
+        }
+
+        private JsonValue readValue() {
             skipWhitespace();
-            if (pos >= len) return null;
+            if (pos >= len) {
+                return JsonValue.JsonNull.INSTANCE;
+            }
             char c = src.charAt(pos);
-            if (c == '{') return parseObject();
-            if (c == '[') return parseArray();
-            if (c == '"') return parseString();
-            if (c == 't' || c == 'f') return parseBoolean();
-            if (c == 'n') return parseNull();
-            if (c == '-' || Character.isDigit(c)) return parseNumber();
+            return switch (c) {
+                case '{' -> readObject();
+                case '[' -> readArray();
+                case '"' -> new JsonValue.JsonString(readString());
+                case 't', 'f' -> readBoolean();
+                case 'n' -> readNull();
+                default -> readNumberOrFail(c);
+            };
+        }
+
+        private JsonValue readNumberOrFail(char c) {
+            if (c == '-' || Character.isDigit(c)) {
+                return readNumber();
+            }
             throw new IllegalArgumentException("Unexpected JSON char '" + c + "' at pos " + pos);
         }
 
-        private Map<String, Object> parseObject() {
-            Map<String, Object> map = new LinkedHashMap<>();
+        private JsonValue.JsonObject readObject() {
+            Map<String, JsonValue> map = new LinkedHashMap<>();
             pos++; // consume '{'
             skipWhitespace();
-            if (pos < len && src.charAt(pos) == '}') {
-                pos++;
-                return map;
+            if (consumeIf('}')) {
+                return new JsonValue.JsonObject(map);
             }
             while (pos < len) {
                 skipWhitespace();
-                String key = parseString();
+                String key = readString();
                 skipWhitespace();
-                if (pos < len && src.charAt(pos) == ':') {
-                    pos++;
+                consumeIf(':');
+                map.put(key, readValue());
+                skipWhitespace();
+                if (consumeIf(',')) {
+                    continue;
                 }
-                Object val = parseValue();
-                map.put(key, val);
-                skipWhitespace();
-                if (pos < len && src.charAt(pos) == ',') {
-                    pos++;
-                } else if (pos < len && src.charAt(pos) == '}') {
-                    pos++;
+                if (consumeIf('}')) {
                     break;
                 }
             }
-            return map;
+            return new JsonValue.JsonObject(map);
         }
 
-        private List<Object> parseArray() {
-            List<Object> list = new ArrayList<>();
+        private JsonValue.JsonArray readArray() {
+            List<JsonValue> list = new ArrayList<>();
             pos++; // consume '['
             skipWhitespace();
-            if (pos < len && src.charAt(pos) == ']') {
-                pos++;
-                return list;
+            if (consumeIf(']')) {
+                return new JsonValue.JsonArray(list);
             }
             while (pos < len) {
-                list.add(parseValue());
+                list.add(readValue());
                 skipWhitespace();
-                if (pos < len && src.charAt(pos) == ',') {
-                    pos++;
-                } else if (pos < len && src.charAt(pos) == ']') {
-                    pos++;
+                if (consumeIf(',')) {
+                    continue;
+                }
+                if (consumeIf(']')) {
                     break;
                 }
             }
-            return list;
+            return new JsonValue.JsonArray(list);
         }
 
-        private String parseString() {
+        private boolean consumeIf(char expected) {
+            if (pos < len && src.charAt(pos) == expected) {
+                pos++;
+                return true;
+            }
+            return false;
+        }
+
+        private String readString() {
+            if (pos >= len || src.charAt(pos) != '"') {
+                throw new IllegalArgumentException("Expected '\"' at pos " + pos);
+            }
             pos++; // consume initial '"'
             StringBuilder sb = new StringBuilder();
             while (pos < len) {
                 char c = src.charAt(pos++);
-                if (c == '"') return sb.toString();
+                if (c == '"') {
+                    return sb.toString();
+                }
                 if (c == '\\') {
-                    if (pos >= len) break;
-                    char esc = src.charAt(pos++);
-                    switch (esc) {
-                        case '"' -> sb.append('"');
-                        case '\\' -> sb.append('\\');
-                        case '/' -> sb.append('/');
-                        case 'b' -> sb.append('\b');
-                        case 'f' -> sb.append('\f');
-                        case 'n' -> sb.append('\n');
-                        case 'r' -> sb.append('\r');
-                        case 't' -> sb.append('\t');
-                        case 'u' -> {
-                            if (pos + 4 <= len) {
-                                String hex = src.substring(pos, pos + 4);
-                                sb.append((char) Integer.parseInt(hex, 16));
-                                pos += 4;
-                            }
-                        }
-                        default -> sb.append(esc);
-                    }
+                    appendEscapedChar(sb);
                 } else {
                     sb.append(c);
                 }
@@ -841,87 +1518,129 @@ public final class WireMockCli {
             return sb.toString();
         }
 
-        private Boolean parseBoolean() {
+        private void appendEscapedChar(StringBuilder sb) {
+            if (pos >= len) {
+                return;
+            }
+            char esc = src.charAt(pos++);
+            switch (esc) {
+                case '"' -> sb.append('"');
+                case '\\' -> sb.append('\\');
+                case '/' -> sb.append('/');
+                case 'b' -> sb.append('\b');
+                case 'f' -> sb.append('\f');
+                case 'n' -> sb.append('\n');
+                case 'r' -> sb.append('\r');
+                case 't' -> sb.append('\t');
+                case 'u' -> appendUnicodeEscape(sb);
+                default -> sb.append(esc);
+            }
+        }
+
+        private void appendUnicodeEscape(StringBuilder sb) {
+            if (pos + 4 <= len) {
+                String hex = src.substring(pos, pos + 4);
+                sb.append((char) Integer.parseInt(hex, 16));
+                pos += 4;
+            }
+        }
+
+        private JsonValue.JsonBool readBoolean() {
             if (src.startsWith("true", pos)) {
                 pos += 4;
-                return Boolean.TRUE;
+                return new JsonValue.JsonBool(true);
             }
             if (src.startsWith("false", pos)) {
                 pos += 5;
-                return Boolean.FALSE;
+                return new JsonValue.JsonBool(false);
             }
             throw new IllegalArgumentException("Expected boolean at pos " + pos);
         }
 
-        private Object parseNull() {
+        private JsonValue.JsonNull readNull() {
             if (src.startsWith("null", pos)) {
                 pos += 4;
-                return null;
+                return JsonValue.JsonNull.INSTANCE;
             }
             throw new IllegalArgumentException("Expected null at pos " + pos);
         }
 
-        private Number parseNumber() {
+        private JsonValue.JsonNumber readNumber() {
             int start = pos;
-            if (src.charAt(pos) == '-') pos++;
-            while (pos < len
-                    && (Character.isDigit(src.charAt(pos))
-                            || src.charAt(pos) == '.'
-                            || src.charAt(pos) == 'e'
-                            || src.charAt(pos) == 'E'
-                            || src.charAt(pos) == '+'
-                            || src.charAt(pos) == '-')) {
+            if (src.charAt(pos) == '-') {
+                pos++;
+            }
+            while (pos < len && isNumberChar(src.charAt(pos))) {
                 pos++;
             }
             String numStr = src.substring(start, pos);
-            if (numStr.contains(".") || numStr.contains("e") || numStr.contains("E")) {
-                return Double.parseDouble(numStr);
+            if (isFloatingLiteral(numStr)) {
+                return new JsonValue.JsonNumber(Double.parseDouble(numStr));
             }
-            return Long.parseLong(numStr);
+            return new JsonValue.JsonNumber(Long.parseLong(numStr));
+        }
+
+        private static boolean isNumberChar(char c) {
+            return Character.isDigit(c) || c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-';
+        }
+
+        private static boolean isFloatingLiteral(String numStr) {
+            return numStr.indexOf('.') >= 0 || numStr.indexOf('e') >= 0 || numStr.indexOf('E') >= 0;
         }
 
         private void skipWhitespace() {
-            while (pos < len) {
-                char c = src.charAt(pos);
-                if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
-                    pos++;
-                } else {
-                    break;
-                }
+            while (pos < len && isJsonWhitespace(src.charAt(pos))) {
+                pos++;
             }
         }
 
-        @SuppressWarnings("unchecked")
+        private static boolean isJsonWhitespace(char c) {
+            return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+        }
+
+        public static String toJson(JsonValue value) {
+            JsonValue safe = value == null ? JsonValue.JsonNull.INSTANCE : value;
+            return switch (safe) {
+                case JsonValue.JsonNull ignored -> "null";
+                case JsonValue.JsonBool b -> Boolean.toString(b.value());
+                case JsonValue.JsonNumber n -> n.value().toString();
+                case JsonValue.JsonString s -> "\"" + escapeJson(s.value()) + "\"";
+                case JsonValue.JsonArray a -> serializeArray(a);
+                case JsonValue.JsonObject o -> serializeObject(o);
+            };
+        }
+
         public static String toJson(Object obj) {
-            if (obj == null) return "null";
-            if (obj instanceof String s) return "\"" + escapeJson(s) + "\"";
-            if (obj instanceof Number || obj instanceof Boolean) return obj.toString();
-            if (obj instanceof Map<?, ?> map) {
-                StringBuilder sb = new StringBuilder("{");
-                boolean first = true;
-                for (Map.Entry<?, ?> entry : map.entrySet()) {
-                    if (!first) sb.append(", ");
-                    sb.append("\"")
-                            .append(escapeJson(entry.getKey().toString()))
-                            .append("\": ");
-                    sb.append(toJson(entry.getValue()));
-                    first = false;
+            return toJson(JsonValue.fromRaw(obj));
+        }
+
+        private static String serializeObject(JsonValue.JsonObject obj) {
+            StringBuilder sb = new StringBuilder("{");
+            boolean first = true;
+            for (Map.Entry<String, JsonValue> entry : obj.fields().entrySet()) {
+                if (!first) {
+                    sb.append(", ");
                 }
-                sb.append("}");
-                return sb.toString();
+                sb.append("\"").append(escapeJson(entry.getKey())).append("\": ");
+                sb.append(toJson(entry.getValue()));
+                first = false;
             }
-            if (obj instanceof List<?> list) {
-                StringBuilder sb = new StringBuilder("[");
-                boolean first = true;
-                for (Object item : list) {
-                    if (!first) sb.append(", ");
-                    sb.append(toJson(item));
-                    first = false;
+            sb.append("}");
+            return sb.toString();
+        }
+
+        private static String serializeArray(JsonValue.JsonArray arr) {
+            StringBuilder sb = new StringBuilder("[");
+            boolean first = true;
+            for (JsonValue item : arr.elements()) {
+                if (!first) {
+                    sb.append(", ");
                 }
-                sb.append("]");
-                return sb.toString();
+                sb.append(toJson(item));
+                first = false;
             }
-            return "\"" + escapeJson(obj.toString()) + "\"";
+            sb.append("]");
+            return sb.toString();
         }
 
         private static String escapeJson(String s) {
@@ -979,8 +1698,9 @@ public final class WireMockCli {
         }
 
         public String methodBadge(String method) {
-            String m = String.format("%-7s", method.toUpperCase(Locale.ROOT));
-            return switch (method.toUpperCase(Locale.ROOT)) {
+            String upper = method.toUpperCase(Locale.ROOT);
+            String m = String.format("%-7s", upper);
+            return switch (upper) {
                 case "GET" -> cyan(m);
                 case "POST" -> green(m);
                 case "PUT" -> yellow(m);
@@ -991,11 +1711,21 @@ public final class WireMockCli {
         }
 
         public String statusBadge(String status) {
-            if (status.startsWith("2")) return green(status);
-            if (status.startsWith("3")) return cyan(status);
-            if (status.equals("404")) return red(bold(status));
-            if (status.startsWith("4")) return yellow(status);
-            if (status.startsWith("5")) return red(status);
+            if (status.startsWith("2")) {
+                return green(status);
+            }
+            if (status.startsWith("3")) {
+                return cyan(status);
+            }
+            if (status.equals("404")) {
+                return red(bold(status));
+            }
+            if (status.startsWith("4")) {
+                return yellow(status);
+            }
+            if (status.startsWith("5")) {
+                return red(status);
+            }
             return status;
         }
     }
@@ -1015,46 +1745,60 @@ public final class WireMockCli {
         return client.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
     }
 
-    private static String resolveServerUrl(String[] args) {
-        for (int i = 0; i < args.length; i++) {
-            if (("-s".equals(args[i]) || "--server".equals(args[i])) && i + 1 < args.length) {
+    private static String resolveServerUrl(String[] args, Map<String, String> env) {
+        for (int i = 0; i < args.length - 1; i++) {
+            if ("-s".equals(args[i]) || "--server".equals(args[i])) {
                 return args[i + 1];
             }
         }
-        String env = System.getenv("WIREMOCK_URL");
-        return (env != null && !env.isBlank()) ? env : DEFAULT_SERVER_URL;
+        String envUrl = env != null ? env.get("WIREMOCK_URL") : null;
+        return (envUrl != null && !envUrl.isBlank()) ? envUrl : DEFAULT_SERVER_URL;
     }
 
     private static boolean hasFlag(String[] args, String... flags) {
         Set<String> flagSet = Set.of(flags);
         for (String arg : args) {
-            if (flagSet.contains(arg)) return true;
+            if (flagSet.contains(arg)) {
+                return true;
+            }
         }
         return false;
     }
 
-    private static int parseIntOption(String[] args, String shortFlag, String longFlag, int defaultVal) {
-        for (int i = 0; i < args.length; i++) {
-            if ((shortFlag.equals(args[i]) || longFlag.equals(args[i])) && i + 1 < args.length) {
-                try {
-                    return Integer.parseInt(args[i + 1]);
-                } catch (NumberFormatException ignored) {
-                }
+    private static int parsePositiveIntOption(String[] args, String shortFlag, String longFlag, int defaultVal) {
+        for (int i = 0; i < args.length - 1; i++) {
+            if (shortFlag.equals(args[i]) || longFlag.equals(args[i])) {
+                return parsePositiveIntOrDefault(args[i + 1], defaultVal);
             }
         }
         return defaultVal;
     }
 
-    private static long parseLongOption(String[] args, String flag, long defaultVal) {
-        for (int i = 0; i < args.length; i++) {
-            if (flag.equals(args[i]) && i + 1 < args.length) {
-                try {
-                    return Long.parseLong(args[i + 1]);
-                } catch (NumberFormatException ignored) {
-                }
+    private static int parsePositiveIntOrDefault(String raw, int defaultVal) {
+        try {
+            int parsed = Integer.parseInt(raw);
+            return parsed > 0 ? parsed : defaultVal;
+        } catch (NumberFormatException ignored) {
+            return defaultVal;
+        }
+    }
+
+    private static long parsePositiveLongOption(String[] args, String flag, long defaultVal) {
+        for (int i = 0; i < args.length - 1; i++) {
+            if (flag.equals(args[i])) {
+                return parsePositiveLongOrDefault(args[i + 1], defaultVal);
             }
         }
         return defaultVal;
+    }
+
+    private static long parsePositiveLongOrDefault(String raw, long defaultVal) {
+        try {
+            long parsed = Long.parseLong(raw);
+            return parsed > 0 ? parsed : defaultVal;
+        } catch (NumberFormatException ignored) {
+            return defaultVal;
+        }
     }
 
     private static String extractFilterExpression(String[] args, String... subcommands) {
@@ -1063,17 +1807,15 @@ public final class WireMockCli {
         for (int i = 1; i < args.length; i++) {
             String arg = args[i];
             if (arg.startsWith("-")) {
-                if ("-s".equals(arg)
-                        || "--server".equals(arg)
-                        || "-n".equals(arg)
-                        || "--limit".equals(arg)
-                        || "--interval".equals(arg)) {
-                    i++; // skip flag value
+                if (VALUE_FLAGS.contains(arg)) {
+                    i++;
                 }
                 continue;
             }
             if (!subSet.contains(arg.toLowerCase(Locale.ROOT))) {
-                if (!sb.isEmpty()) sb.append(" ");
+                if (!sb.isEmpty()) {
+                    sb.append(" ");
+                }
                 sb.append(arg);
             }
         }
@@ -1081,7 +1823,9 @@ public final class WireMockCli {
     }
 
     private static String[] stripFirstArg(String[] args) {
-        if (args.length <= 1) return new String[0];
+        if (args.length <= 1) {
+            return new String[0];
+        }
         return Arrays.copyOfRange(args, 1, args.length);
     }
 
@@ -1090,13 +1834,19 @@ public final class WireMockCli {
     }
 
     private static String truncate(String text, int max) {
-        if (text == null) return "";
-        if (text.length() <= max) return text;
+        if (text == null) {
+            return "";
+        }
+        if (text.length() <= max) {
+            return text;
+        }
         return text.substring(0, max - 3) + "...";
     }
 
     private static String sanitize(String str) {
-        if (str == null) return "";
+        if (str == null) {
+            return "";
+        }
         return str.replace("\r", " ").replace("\n", " ");
     }
 
@@ -1120,26 +1870,32 @@ public final class WireMockCli {
     private static boolean isConnectionFailure(Throwable t) {
         Throwable cur = t;
         while (cur != null) {
-            if (cur instanceof java.net.ConnectException
-                    || cur instanceof java.net.http.HttpConnectTimeoutException
-                    || cur instanceof java.net.http.HttpTimeoutException
-                    || cur instanceof java.nio.channels.ClosedChannelException
-                    || cur instanceof java.net.NoRouteToHostException
-                    || cur instanceof java.net.UnknownHostException) {
+            if (isConnectionExceptionType(cur) || hasConnectionFailureMessage(cur.getMessage())) {
                 return true;
-            }
-            if (cur.getMessage() != null) {
-                String m = cur.getMessage().toLowerCase(Locale.ROOT);
-                if (m.contains("connection refused")
-                        || m.contains("connect timed out")
-                        || m.contains("failed to connect")
-                        || m.contains("unreachable")) {
-                    return true;
-                }
             }
             cur = cur.getCause();
         }
         return false;
+    }
+
+    private static boolean isConnectionExceptionType(Throwable t) {
+        return t instanceof java.net.ConnectException
+                || t instanceof java.net.http.HttpConnectTimeoutException
+                || t instanceof java.net.http.HttpTimeoutException
+                || t instanceof java.nio.channels.ClosedChannelException
+                || t instanceof java.net.NoRouteToHostException
+                || t instanceof java.net.UnknownHostException;
+    }
+
+    private static boolean hasConnectionFailureMessage(String message) {
+        if (message == null) {
+            return false;
+        }
+        String m = message.toLowerCase(Locale.ROOT);
+        return m.contains("connection refused")
+                || m.contains("connect timed out")
+                || m.contains("failed to connect")
+                || m.contains("unreachable");
     }
 
     private static void printUsage(PrintStream out) {
