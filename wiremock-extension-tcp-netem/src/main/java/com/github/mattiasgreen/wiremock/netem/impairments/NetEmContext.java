@@ -386,6 +386,9 @@ public class NetEmContext {
         long up = active.bytesUpstream();
         long down = active.bytesDownstream();
         boolean impaired = active.isImpaired();
+        if (up == 0 && down == 0 && !impaired) {
+            return;
+        }
         TerminationReason reason = active.terminationReason() instanceof TerminationReason.NormalEof
                 ? defaultReason
                 : active.terminationReason();
