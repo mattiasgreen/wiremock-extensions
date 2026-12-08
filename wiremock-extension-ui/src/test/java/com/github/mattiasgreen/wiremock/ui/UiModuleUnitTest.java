@@ -3690,4 +3690,206 @@ public class UiModuleUnitTest {
         assertThat(r.get("liveFilter")).isEqualTo("active");
         assertThat(r.get("liveSelected")).isEqualTo("live-stub-1");
     }
+
+    @Test
+    @DisplayName(
+            "Phase A security: prototype pollution blocked in parsePseudoJson and applyNestedPathEdit JSONPath fallback")
+    void testPrototypePollutionDefense() {
+        String script =
+                """
+            async () => {
+                const { parsePseudoJson } = await import('./modules/pseudo-json.js');
+                const { applyNestedPathEdit } = await import('./modules/polyglot-ast.js');
+
+                const parsed = parsePseudoJson('{__proto__={polluted=1}, constructor={bad=2}, prototype={evil=3}, ok=yes}');
+                const protoPollutedAfterPseudo = ({}).polluted !== undefined;
+                const hasOwnProto = Object.prototype.hasOwnProperty.call(parsed, '__proto__');
+                const hasOwnConstructor = Object.prototype.hasOwnProperty.call(parsed, 'constructor');
+                const hasOwnPrototype = Object.prototype.hasOwnProperty.call(parsed, 'prototype');
+
+                // Force JSONPath fallback in spliceEmbeddedPayloadEdit by omitting span
+                const rootJson = '{"safe":"value"}';
+                const maliciousNode = {
+                    id: 'n1',
+                    path: '$.__proto__.polluted',
+                    parentPath: '$',
+                    key: 'polluted',
+                    format: 'text',
+                    encoding: 'JSON_STRING',
+                    charset: 'UTF-8',
+                    span: { start: 999, end: 999 },
+                    rawValue: 'old',
+                    unescapedValue: 'old',
+                    formattedValue: 'old',
+                    wireStyle: 'compact',
+                    byteLength: 3,
+                    children: []
+                };
+                const spliced = applyNestedPathEdit(rootJson, [maliciousNode], 'pwned');
+                const protoPollutedAfterPath = ({}).polluted !== undefined;
+
+                const ctorNode = { ...maliciousNode, path: '$.constructor.prototype.polluted2' };
+                const splicedCtor = applyNestedPathEdit(rootJson, [ctorNode], 'pwned2');
+                const protoPollutedAfterCtor = ({}).polluted2 !== undefined;
+
+                return {
+                    okValue: parsed ? parsed.ok : null,
+                    protoPollutedAfterPseudo,
+                    hasOwnProto,
+                    hasOwnConstructor,
+                    hasOwnPrototype,
+                    spliced,
+                    protoPollutedAfterPath,
+                    splicedCtor,
+                    protoPollutedAfterCtor
+                };
+            }
+        """;
+
+        @SuppressWarnings("unchecked")
+        java.util.Map<String, Object> r = (java.util.Map<String, Object>) evalJs(script);
+
+        assertThat(r.get("okValue")).isEqualTo("yes");
+        assertThat(r.get("protoPollutedAfterPseudo")).isEqualTo(false);
+        assertThat(r.get("hasOwnProto")).isEqualTo(false);
+        assertThat(r.get("hasOwnConstructor")).isEqualTo(false);
+        assertThat(r.get("hasOwnPrototype")).isEqualTo(false);
+        assertThat(r.get("spliced")).isEqualTo("{\"safe\":\"value\"}");
+        assertThat(r.get("protoPollutedAfterPath")).isEqualTo(false);
+        assertThat(r.get("splicedCtor")).isEqualTo("{\"safe\":\"value\"}");
+        assertThat(r.get("protoPollutedAfterCtor")).isEqualTo(false);
+    }
+
+    @Test
+    @DisplayName("Phase A safety: deep nesting (120 levels) does not throw RangeError")
+    void testDeepNestingRecursionGuards() {
+        String script =
+                """
+            async () => {
+                const { parsePseudoJson, formatPseudoJson } = await import('./modules/pseudo-json.js');
+                const { scanJsonStringLiterals } = await import('./modules/polyglot-ast.js');
+                const { deepDecodeBase64InObject, stripIgnoredProperties, extractJsonPaths } = await import('./modules/base64.js');
+
+                const depth = 120;
+                const deepPseudo = '{a='.repeat(depth) + '1' + '}'.repeat(depth);
+                const deepJson = '{"a":'.repeat(depth) + '"leaf"' + '}'.repeat(depth);
+                let deepObj = { leaf: 'ok' };
+                for (let i = 0; i < depth; i++) {
+                    deepObj = { nested: deepObj };
+                }
+
+                let threw = false;
+                let pseudoResult = 'unset';
+                let jsonLiteralsLen = -1;
+                let formattedLen = -1;
+                let deepDecodedOk = false;
+                let strippedOk = false;
+                let pathsCount = -1;
+
+                try {
+                    pseudoResult = parsePseudoJson(deepPseudo);
+                    jsonLiteralsLen = scanJsonStringLiterals(deepJson).length;
+                    formattedLen = formatPseudoJson(deepObj).length;
+                    const dec = deepDecodeBase64InObject(deepObj);
+                    deepDecodedOk = dec && typeof dec.decoded === 'object';
+                    const stripped = stripIgnoredProperties(deepObj, []);
+                    strippedOk = stripped && typeof stripped === 'object';
+                    pathsCount = extractJsonPaths(deepObj, []).length;
+                } catch (e) {
+                    threw = true;
+                }
+
+                return {
+                    threw,
+                    pseudoResultIsNull: pseudoResult === null,
+                    jsonLiteralsLen,
+                    formattedHasContent: formattedLen > 0,
+                    deepDecodedOk,
+                    strippedOk,
+                    pathsCount
+                };
+            }
+        """;
+
+        @SuppressWarnings("unchecked")
+        java.util.Map<String, Object> r = (java.util.Map<String, Object>) evalJs(script);
+
+        assertThat(r.get("threw")).isEqualTo(false);
+        assertThat(r.get("pseudoResultIsNull")).isEqualTo(true);
+        assertThat(((Number) r.get("jsonLiteralsLen")).intValue()).isEqualTo(0);
+        assertThat(r.get("formattedHasContent")).isEqualTo(true);
+        assertThat(r.get("deepDecodedOk")).isEqualTo(true);
+        assertThat(r.get("strippedOk")).isEqualTo(true);
+        assertThat(((Number) r.get("pathsCount")).intValue()).isEqualTo(0);
+    }
+
+    @Test
+    @DisplayName("Phase A performance: buildPolyglotSegments caps >512KB payloads and encodeToBase64 chunks safely")
+    void testOversizedPayloadCapAndChunkedBase64() {
+        String script =
+                """
+            async () => {
+                const { buildPolyglotSegments, MAX_POLYGLOT_SCAN_CHARS } = await import('./modules/polyglot-ast.js');
+                const { encodeToBase64, decodeBase64ToUtf8 } = await import('./modules/charset-codec.js');
+
+                const bigInner = 'x'.repeat(MAX_POLYGLOT_SCAN_CHARS + 4096);
+                const oversizedPayload = JSON.stringify({ data: bigInner });
+                const doc = buildPolyglotSegments(oversizedPayload);
+
+                // Verify chunked encodeToBase64 across multiple 8KB chunks with multi-byte UTF-8
+                const sample = 'Hello ÅÄÖ 🚀 '.repeat(2500);
+                const encoded = encodeToBase64(sample, 'UTF-8');
+                const roundTripped = decodeBase64ToUtf8(encoded);
+
+                return {
+                    capValue: MAX_POLYGLOT_SCAN_CHARS,
+                    format: doc.format,
+                    nodesLen: doc.nodes.length,
+                    segmentsLen: doc.segments.length,
+                    firstSegType: doc.segments[0] ? doc.segments[0].type : null,
+                    preservesText: doc.formattedText === oversizedPayload && doc.segments[0].text === oversizedPayload,
+                    base64RoundTripOk: roundTripped === sample
+                };
+            }
+        """;
+
+        @SuppressWarnings("unchecked")
+        java.util.Map<String, Object> r = (java.util.Map<String, Object>) evalJs(script);
+
+        assertThat(((Number) r.get("capValue")).intValue()).isEqualTo(512 * 1024);
+        assertThat(r.get("format")).isEqualTo("text");
+        assertThat(((Number) r.get("nodesLen")).intValue()).isEqualTo(0);
+        assertThat(((Number) r.get("segmentsLen")).intValue()).isEqualTo(1);
+        assertThat(r.get("firstSegType")).isEqualTo("code");
+        assertThat(r.get("preservesText")).isEqualTo(true);
+        assertThat(r.get("base64RoundTripOk")).isEqualTo(true);
+    }
+
+    @Test
+    @DisplayName(
+            "Phase A XML correctness: formatXml preserves quoted '>' and minifyXml preserves whitespace & literal CDATA markers")
+    void testXmlFormatAndMinifyCorrectness() {
+        String script =
+                """
+            async () => {
+                const { formatXml, minifyXml } = await import('./modules/highlighter.js');
+
+                const input = '<root attr="a>b"><child>hello  world</child></root>';
+                const formatted = formatXml(input);
+
+                const minifyInput = '<root  attr="a  b"  cond="x>y">\\n  <child>hello  world</child>\\n  <marker>___XML_CDATA_0___</marker>\\n  <raw><![CDATA[keep  me   verbatim]]></raw>\\n</root>';
+                const minified = minifyXml(minifyInput);
+
+                return { formatted, minified };
+            }
+        """;
+
+        @SuppressWarnings("unchecked")
+        java.util.Map<String, Object> r = (java.util.Map<String, Object>) evalJs(script);
+
+        assertThat(r.get("formatted")).isEqualTo("<root attr=\"a>b\">\n  <child>hello  world</child>\n</root>");
+        assertThat(r.get("minified"))
+                .isEqualTo(
+                        "<root attr=\"a  b\" cond=\"x>y\"><child>hello  world</child><marker>___XML_CDATA_0___</marker><raw><![CDATA[keep  me   verbatim]]></raw></root>");
+    }
 }

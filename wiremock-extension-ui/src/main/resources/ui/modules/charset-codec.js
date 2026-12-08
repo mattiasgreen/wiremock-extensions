@@ -3,6 +3,19 @@
  * Supports UTF-8, ISO-8859-1, WINDOWS-1252, KOI8-R, US-ASCII, and XML prolog encoding detection.
  */
 
+/**
+ * @typedef {{
+ *   text: string,
+ *   charset: string,
+ *   bytes: !Uint8Array
+ * }}
+ */
+export let Base64DecodeResult;
+
+/** @type {number} */
+const BASE64_CHUNK_SIZE = 8192;
+
+/** @type {!Object<string, string>} */
 const CHARSET_ALIAS_MAP = {
   'UTF8': 'UTF-8',
   'UTF_8': 'UTF-8',
@@ -35,20 +48,29 @@ const CHARSET_ALIAS_MAP = {
 };
 
 // Windows-1252 0x80..0x9F C1 mapping per WHATWG Encoding Standard (Node TextDecoder fast-path omits these)
+/** @type {!Object<number, number>} */
 const WIN1252_C1_DECODE = {
   0x80: 0x20AC, 0x82: 0x201A, 0x83: 0x0192, 0x84: 0x201E, 0x85: 0x2026, 0x86: 0x2020, 0x87: 0x2021,
   0x88: 0x02C6, 0x89: 0x2030, 0x8A: 0x0160, 0x8B: 0x2039, 0x8C: 0x0152, 0x8E: 0x017D,
   0x91: 0x2018, 0x92: 0x2019, 0x93: 0x201C, 0x94: 0x201D, 0x95: 0x2022, 0x96: 0x2013, 0x97: 0x2014,
   0x98: 0x02DC, 0x99: 0x2122, 0x9A: 0x0161, 0x9B: 0x203A, 0x9C: 0x0153, 0x9E: 0x017E, 0x9F: 0x0178
 };
+/** @type {!Set<number>} */
 const WIN1252_UNDEFINED = new Set([0x81, 0x8D, 0x8F, 0x90, 0x9D]);
 
+/** @type {!Map<string, !Map<number, number>>} */
 const singleByteEncoderCache = new Map();
 
+/**
+ * @param {string} normCharset
+ * @returns {!Map<number, number>}
+ */
 function getSingleByteEncodeMap(normCharset) {
-  if (singleByteEncoderCache.has(normCharset)) {
-    return singleByteEncoderCache.get(normCharset);
+  const cached = singleByteEncoderCache.get(normCharset);
+  if (cached) {
+    return cached;
   }
+  /** @type {!Map<number, number>} */
   const map = new Map();
   if (normCharset === 'WINDOWS-1252') {
     for (let b = 0; b < 256; b++) {
@@ -83,7 +105,7 @@ function getSingleByteEncodeMap(normCharset) {
 /**
  * Normalizes a character encoding name to its canonical uppercase identifier.
  *
- * @param {string} [charset]
+ * @param {?string=} charset
  * @returns {string} Canonical uppercase charset (e.g. 'UTF-8', 'ISO-8859-1', 'WINDOWS-1252', 'KOI8-R', 'US-ASCII')
  */
 export function normalizeCharsetName(charset) {
@@ -98,7 +120,7 @@ export function normalizeCharsetName(charset) {
  * Priority: 1. XML prolog encoding, 2. X-Casual-Charset header, 3. Content-Type charset, 4. 'UTF-8'.
  *
  * @param {string=} text Payload text
- * @param {(Object|string|!Array<string>|null)=} headers Header map, raw multi-line header text, or header line array
+ * @param {(!Object<string, *>|string|!Array<string>|null)=} headers Header map, raw multi-line header text, or header line array
  * @returns {string} Canonical uppercase charset (defaults to 'UTF-8')
  */
 export function detectCharset(text, headers = null) {
@@ -109,6 +131,7 @@ export function detectCharset(text, headers = null) {
     }
   }
 
+  /** @type {!Array<!Array<*>>} */
   let headerEntries = [];
   if (typeof headers === 'string') {
     for (const line of headers.split(/\r?\n/)) {
@@ -130,6 +153,7 @@ export function detectCharset(text, headers = null) {
   }
 
   if (headerEntries.length > 0) {
+    /** @type {?string} */
     let contentTypeCharset = null;
     for (const [k, v] of headerEntries) {
       if (!v) continue;
@@ -158,8 +182,8 @@ export function detectCharset(text, headers = null) {
  * Encodes a string into a Uint8Array using the specified character encoding.
  *
  * @param {string} str
- * @param {string} [charset='UTF-8']
- * @returns {Uint8Array}
+ * @param {string=} charset
+ * @returns {!Uint8Array}
  */
 export function encodeStringToBytes(str, charset = 'UTF-8') {
   const input = typeof str === 'string' ? str : (str == null ? '' : String(str));
@@ -193,7 +217,8 @@ export function encodeStringToBytes(str, charset = 'UTF-8') {
   const out = new Uint8Array(input.length);
   for (let i = 0; i < input.length; i++) {
     const code = input.charCodeAt(i);
-    out[i] = encodeMap.has(code) ? encodeMap.get(code) : (code <= 0xFF ? code : 0x3F);
+    const mapped = encodeMap.get(code);
+    out[i] = mapped !== undefined ? mapped : (code <= 0xFF ? code : 0x3F);
   }
   return out;
 }
@@ -250,16 +275,18 @@ export function decodeBytesToString(bytes, charset = 'UTF-8') {
  * Encodes a string into Base64 using the specified character encoding.
  *
  * @param {string} str
- * @param {string} [charset='UTF-8']
+ * @param {string=} charset
  * @returns {string}
  */
 export function encodeToBase64(str, charset = 'UTF-8') {
   const bytes = encodeStringToBytes(str, charset);
-  let binary = '';
-  for (let i = 0; i < bytes.length; i++) {
-    binary += String.fromCharCode(bytes[i]);
+  /** @type {!Array<string>} */
+  const chunks = [];
+  for (let i = 0; i < bytes.length; i += BASE64_CHUNK_SIZE) {
+    const chunk = bytes.subarray(i, Math.min(i + BASE64_CHUNK_SIZE, bytes.length));
+    chunks.push(String.fromCharCode.apply(null, /** @type {!Array<number>} */ (/** @type {*} */ (chunk))));
   }
-  return btoa(binary);
+  return btoa(chunks.join(''));
 }
 
 /**
@@ -272,6 +299,10 @@ export function utf8ToBase64(str) {
   return encodeToBase64(str, 'UTF-8');
 }
 
+/**
+ * @param {string} b64Str
+ * @returns {?Uint8Array}
+ */
 function base64ToBytes(b64Str) {
   if (typeof b64Str !== 'string') return null;
   const cleaned = b64Str.trim().replace(/[\r\n\s]+/g, '');
@@ -298,6 +329,7 @@ function base64ToBytes(b64Str) {
   }
 }
 
+/** @type {?TextDecoder} */
 const UTF8_FATAL_DECODER = typeof TextDecoder !== 'undefined'
   ? new TextDecoder('utf-8', { fatal: true })
   : null;
@@ -306,7 +338,7 @@ const UTF8_FATAL_DECODER = typeof TextDecoder !== 'undefined'
  * Decodes a Base64 string while respecting declared XML prolog charsets or non-UTF-8 single-byte encodings.
  *
  * @param {string} b64Str
- * @returns {{ text: string, charset: string, bytes: Uint8Array } | null}
+ * @returns {?Base64DecodeResult}
  */
 export function decodeBase64WithCharset(b64Str) {
   const bytes = base64ToBytes(b64Str);
@@ -364,7 +396,7 @@ export function decodeBase64WithCharset(b64Str) {
  * Returns null if the string is not valid Base64 or not valid UTF-8.
  *
  * @param {string} b64Str
- * @returns {string|null}
+ * @returns {?string}
  */
 export function decodeBase64ToUtf8(b64Str) {
   const bytes = base64ToBytes(b64Str);
@@ -381,7 +413,7 @@ export function decodeBase64ToUtf8(b64Str) {
  * Returns null if not Base64 or not a valid JSON object/array.
  *
  * @param {string} b64Str
- * @returns {(Object|Array|null)}
+ * @returns {(!Object<string, *>|!Array<*>|null)}
  */
 export function tryDecodeBase64Json(b64Str) {
   if (typeof b64Str !== 'string') return null;
@@ -392,7 +424,7 @@ export function tryDecodeBase64Json(b64Str) {
     try {
       const parsed = JSON.parse(trimmed);
       if (typeof parsed === 'object' && parsed !== null) {
-        return parsed;
+        return /** @type {(!Object<string, *>|!Array<*>)} */ (parsed);
       }
     } catch (_) {}
   }

@@ -11,18 +11,62 @@ import {
 
 export { decodeBase64ToUtf8, tryDecodeBase64Json };
 
+/** @type {number} */
+const MAX_DEPTH = 64;
+
+/**
+ * @typedef {{
+ *   modified: boolean,
+ *   decoded: *
+ * }}
+ */
+export let DeepDecodeResult;
+
+/**
+ * @typedef {{
+ *   hasBase64: boolean,
+ *   raw: *,
+ *   decoded: *,
+ *   decodedFormatted: string
+ * }}
+ */
+export let DecodedBase64Payload;
+
+/**
+ * @typedef {{
+ *   path: string,
+ *   value: *
+ * }}
+ */
+export let JsonPathEntry;
+
+/**
+ * @typedef {{
+ *   matchesJsonPath: {
+ *     expression: string,
+ *     equalTo: string
+ *   }
+ * }}
+ */
+export let JsonPathBodyPattern;
+
 /**
  * Recursively inspects an object or array and decodes any string values
  * that contain Base64-encoded JSON.
  *
  * @param {*} input
- * @returns {{ modified: boolean, decoded: * }}
+ * @returns {!DeepDecodeResult}
  */
 export function deepDecodeBase64InObject(input) {
   let modified = false;
 
-  function walk(node) {
-    if (node === null || typeof node !== 'object') {
+  /**
+   * @param {*} node
+   * @param {number} depth
+   * @returns {*}
+   */
+  function walk(node, depth) {
+    if (depth >= MAX_DEPTH || node === null || typeof node !== 'object') {
       return node;
     }
     if (Array.isArray(node)) {
@@ -31,25 +75,28 @@ export function deepDecodeBase64InObject(input) {
           const decoded = tryDecodeBase64Json(item);
           if (decoded !== null) {
             modified = true;
-            return walk(decoded);
+            return walk(decoded, depth + 1);
           }
           return item;
         }
-        return walk(item);
+        return walk(item, depth + 1);
       });
     }
+    /** @type {!Object<string, *>} */
     const result = {};
-    for (const [key, value] of Object.entries(/** @type {!Object} */ (node))) {
+    const objNode = /** @type {!Object<string, *>} */ (node);
+    for (const key of Object.keys(objNode)) {
+      const value = objNode[key];
       if (typeof value === 'string') {
         const decoded = tryDecodeBase64Json(value);
         if (decoded !== null) {
           modified = true;
-          result[key] = walk(decoded);
+          result[key] = walk(decoded, depth + 1);
         } else {
           result[key] = value;
         }
       } else if (typeof value === 'object' && value !== null) {
-        result[key] = walk(value);
+        result[key] = walk(value, depth + 1);
       } else {
         result[key] = value;
       }
@@ -57,7 +104,7 @@ export function deepDecodeBase64InObject(input) {
     return result;
   }
 
-  const decoded = walk(input);
+  const decoded = walk(input, 0);
   return { modified, decoded };
 }
 
@@ -69,7 +116,7 @@ export function deepDecodeBase64InObject(input) {
  * - Already-parsed JSON objects
  *
  * @param {*} rawInput
- * @returns {{ hasBase64: boolean, raw: *, decoded: *, decodedFormatted: string }}
+ * @returns {!DecodedBase64Payload}
  */
 export function decodeBase64Payload(rawInput) {
   if (rawInput === null || rawInput === undefined) {
@@ -166,6 +213,7 @@ export function normalizeJsonPayload(input) {
 /**
  * Common volatile / transient header & envelope JSON properties that should be omitted
  * when generating request matchers from snapshot traffic.
+ * @type {!Array<string>}
  */
 export const DEFAULT_IGNORED_JSON_PROPERTIES = DEFAULT_EXCLUDED_JSON_PATHS;
 
@@ -195,17 +243,32 @@ export function stripIgnoredProperties(input, excludedPaths = null) {
     return input;
   }
   const list = excludedPaths || loadExcludedJsonPaths();
-  if (Array.isArray(input)) {
-    return input.map(item => stripIgnoredProperties(item, list));
-  }
-  const result = {};
-  for (const [key, value] of Object.entries(/** @type {!Object} */ (input))) {
-    if (isIgnoredJsonProperty(key, list)) {
-      continue;
+
+  /**
+   * @param {*} node
+   * @param {number} depth
+   * @returns {*}
+   */
+  function walk(node, depth) {
+    if (depth >= MAX_DEPTH || node === null || typeof node !== 'object') {
+      return node;
     }
-    result[key] = stripIgnoredProperties(value, list);
+    if (Array.isArray(node)) {
+      return node.map(item => walk(item, depth + 1));
+    }
+    /** @type {!Object<string, *>} */
+    const result = {};
+    const objNode = /** @type {!Object<string, *>} */ (node);
+    for (const key of Object.keys(objNode)) {
+      if (isIgnoredJsonProperty(key, list)) {
+        continue;
+      }
+      result[key] = walk(objNode[key], depth + 1);
+    }
+    return result;
   }
-  return result;
+
+  return walk(input, 0);
 }
 
 /**
@@ -215,13 +278,24 @@ export function stripIgnoredProperties(input, excludedPaths = null) {
  * @param {*} obj
  * @param {!Array<string>=} excludedPaths
  * @param {string=} prefix
- * @returns {!Array<{ path: string, value: * }>}
+ * @returns {!Array<!JsonPathEntry>}
  */
 export function extractJsonPaths(obj, excludedPaths = [], prefix = '$') {
   if (obj === null || typeof obj !== 'object') return [];
+  /** @type {!Array<!JsonPathEntry>} */
   const paths = [];
 
-  function walk(current, path, key = '') {
+  /**
+   * @param {*} current
+   * @param {string} path
+   * @param {string=} key
+   * @param {number=} depth
+   * @returns {void}
+   */
+  function walk(current, path, key = '', depth = 0) {
+    if (depth >= MAX_DEPTH) {
+      return;
+    }
     if (key && isJsonPathExcluded(path, key, excludedPaths)) {
       return; // Prune excluded branch immediately
     }
@@ -238,23 +312,24 @@ export function extractJsonPaths(obj, excludedPaths = [], prefix = '$') {
         paths.push({ path, value: [] });
       } else {
         current.forEach((item, idx) => {
-          walk(item, `${path}[${idx}]`, String(idx));
+          walk(item, `${path}[${idx}]`, String(idx), depth + 1);
         });
       }
       return;
     }
-    const entries = Object.entries(/** @type {!Object} */ (current));
-    if (entries.length === 0) {
+    const objCurrent = /** @type {!Object<string, *>} */ (current);
+    const keys = Object.keys(objCurrent);
+    if (keys.length === 0) {
       paths.push({ path, value: {} });
     } else {
-      for (const [k, val] of entries) {
+      for (const k of keys) {
         const keyProp = /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(k) ? `.${k}` : `['${k}']`;
-        walk(val, `${path}${keyProp}`, k);
+        walk(objCurrent[k], `${path}${keyProp}`, k, depth + 1);
       }
     }
   }
 
-  walk(obj, prefix, '');
+  walk(obj, prefix, '', 0);
   return paths;
 }
 
@@ -264,7 +339,7 @@ export function extractJsonPaths(obj, excludedPaths = [], prefix = '$') {
  *
  * @param {*} normalizedJson
  * @param {?Array<string>=} excludedPaths
- * @returns {!Array<{ matchesJsonPath: string, equalTo: string }>}
+ * @returns {!Array<!JsonPathBodyPattern>}
  */
 export function buildJsonPathBodyPatterns(normalizedJson, excludedPaths = null) {
   const list = excludedPaths !== null ? excludedPaths : loadExcludedJsonPaths();
