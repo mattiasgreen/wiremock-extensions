@@ -1,15 +1,17 @@
 package com.github.mattiasgreen.wiremock.casual;
 
-import java.io.File;
+import com.github.mattiasgreen.wiremock.casual.core.CasualBufferType;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import se.laz.casual.network.protocol.messages.domain.CasualDomainDiscoveryReplyMessage;
 import se.laz.casual.network.protocol.messages.domain.Service;
@@ -20,6 +22,23 @@ import se.laz.casual.network.protocol.messages.domain.Service;
  * <p>Separated from {@link CasualClient} protocol mechanics to keep the wire engine focused and deep.
  */
 public final class CasualCli {
+
+    private static final Set<String> VALUE_OPTIONS = Set.of(
+            "-H",
+            "--host",
+            "-p",
+            "--port",
+            "-t",
+            "--timeout",
+            "-b",
+            "--buffer-type",
+            "-f",
+            "--file",
+            "--hex",
+            "-x",
+            "--base64",
+            "-o",
+            "--output");
 
     private CasualCli() {}
 
@@ -33,97 +52,112 @@ public final class CasualCli {
             return 0;
         }
 
-        boolean noColor = hasFlag(args, "--no-color") || System.getenv("NO_COLOR") != null;
-        ConsoleColor color = new ConsoleColor(!noColor);
+        CliOptions opts = parseOptions(args);
+        ConsoleColor color = new ConsoleColor(!opts.noColor());
+        if (opts.positionals().isEmpty()) {
+            err.println(color.red("Error: No command specified."));
+            printUsage(err);
+            return 1;
+        }
 
+        return dispatchCommand(opts, color, in, out, err);
+    }
+
+    private record CliOptions(
+            boolean noColor,
+            String host,
+            int port,
+            int timeout,
+            boolean isBinary,
+            String bufferType,
+            String filePath,
+            String hexPayload,
+            String base64Payload,
+            String outputFile,
+            List<String> positionals) {}
+
+    private static CliOptions parseOptions(String[] args) {
+        boolean noColor = hasFlag(args, "--no-color") || System.getenv("NO_COLOR") != null;
         String host = getOption(args, "-H", "--host", CasualClient.DEFAULT_HOST);
         int port = getIntOption(args, "-p", "--port", CasualClient.DEFAULT_PORT);
         int timeout = getIntOption(args, "-t", "--timeout", CasualClient.resolveDefaultTimeout());
-        boolean isBinary = hasFlag(args, "-B") || hasFlag(args, "--binary");
-        String defaultBufferType = isBinary ? "X_OCTET" : "JSON";
-        String bufferType = getOption(args, "-b", "--buffer-type", defaultBufferType);
-        if (isBinary
-                || "X_OCTET".equalsIgnoreCase(bufferType)
-                || "FIELDED".equalsIgnoreCase(bufferType)
-                || "CFIELD/".equalsIgnoreCase(bufferType)) {
-            isBinary = true;
-        }
-        String filePath = getOption(args, "-f", "--file", null);
-        String hexPayload = getOption(args, "--hex", "-x", null);
-        String base64Payload = getOption(args, "--base64", null, null);
-        String outputFile = getOption(args, "-o", "--output", null);
+        boolean binaryFlag = hasFlag(args, "-B") || hasFlag(args, "--binary");
+        String bufferType = getOption(args, "-b", "--buffer-type", binaryFlag ? "X_OCTET" : "JSON");
+        CasualBufferType parsedType = CasualBufferUtils.parseBufferTypeOrJson(bufferType);
+        boolean isBinary = binaryFlag || parsedType.isBinary() || parsedType.isFielded();
+        return new CliOptions(
+                noColor,
+                host,
+                port,
+                timeout,
+                isBinary,
+                bufferType,
+                getOption(args, "-f", "--file", null),
+                getOption(args, "--hex", "-x", null),
+                getOption(args, "--base64", null, null),
+                getOption(args, "-o", "--output", null),
+                extractPositionals(args));
+    }
 
+    private static List<String> extractPositionals(String[] args) {
         List<String> positionals = new ArrayList<>();
         for (int i = 0; i < args.length; i++) {
             String arg = args[i];
             if (arg.startsWith("-")) {
-                if (arg.equals("-H")
-                        || arg.equals("--host")
-                        || arg.equals("-p")
-                        || arg.equals("--port")
-                        || arg.equals("-t")
-                        || arg.equals("--timeout")
-                        || arg.equals("-b")
-                        || arg.equals("--buffer-type")
-                        || arg.equals("-f")
-                        || arg.equals("--file")
-                        || arg.equals("--hex")
-                        || arg.equals("-x")
-                        || arg.equals("--base64")
-                        || arg.equals("-o")
-                        || arg.equals("--output")) {
+                if (VALUE_OPTIONS.contains(arg)) {
                     i++;
                 }
             } else {
                 positionals.add(arg);
             }
         }
+        return positionals;
+    }
 
-        if (positionals.isEmpty()) {
-            err.println(color.red("Error: No command specified."));
-            printUsage(err);
-            return 1;
-        }
-
-        String command = positionals.get(0).toLowerCase(Locale.ROOT);
-        try (CasualClient client = new CasualClient(host, port, timeout)) {
-            switch (command) {
-                case "ping" -> {
-                    return executePing(client, host, port, color, out, err);
-                }
-                case "discover" -> {
-                    List<String> requestedServices =
-                            positionals.size() > 1 ? positionals.subList(1, positionals.size()) : List.of();
-                    return executeDiscover(client, host, port, requestedServices, color, out, err);
-                }
-                case "call" -> {
-                    if (positionals.size() < 2) {
-                        err.println(color.red("Error: Missing required argument <service> for call command."));
-                        printUsage(err);
-                        return 1;
-                    }
-                    String serviceName = positionals.get(1);
-                    String payload = resolvePayload(
-                            positionals.size() > 2 ? positionals.get(2) : null,
-                            filePath,
-                            hexPayload,
-                            base64Payload,
-                            isBinary,
-                            in);
-                    return executeCall(
-                            client, host, port, serviceName, bufferType, payload, outputFile, color, out, err);
-                }
+    private static int dispatchCommand(
+            CliOptions opts, ConsoleColor color, InputStream in, PrintStream out, PrintStream err) {
+        String command = opts.positionals().get(0).toLowerCase(Locale.ROOT);
+        try (CasualClient client = new CasualClient(opts.host(), opts.port(), opts.timeout())) {
+            return switch (command) {
+                case "ping" -> executePing(client, opts.host(), opts.port(), color, out, err);
+                case "discover" -> executeDiscover(
+                        client,
+                        opts.host(),
+                        opts.port(),
+                        opts.positionals().size() > 1
+                                ? opts.positionals()
+                                        .subList(1, opts.positionals().size())
+                                : List.of(),
+                        color,
+                        out,
+                        err);
+                case "call" -> handleCallCommand(client, opts, color, in, out, err);
                 default -> {
                     err.println(color.red("Error: Unknown command '" + command + "'."));
                     printUsage(err);
-                    return 1;
+                    yield 1;
                 }
-            }
+            };
         } catch (Exception e) {
             String msg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
             err.println(color.red("Execution failed: " + msg));
             return 1;
         }
+    }
+
+    private static int handleCallCommand(
+            CasualClient client, CliOptions opts, ConsoleColor color, InputStream in, PrintStream out, PrintStream err)
+            throws IOException {
+        if (opts.positionals().size() < 2) {
+            err.println(color.red("Error: Missing required argument <service> for call command."));
+            printUsage(err);
+            return 1;
+        }
+        String serviceName = opts.positionals().get(1);
+        String positionalPayload =
+                opts.positionals().size() > 2 ? opts.positionals().get(2) : null;
+        String payload = resolvePayload(positionalPayload, opts, in);
+        return executeCall(client, opts, serviceName, payload, color, out, err);
     }
 
     private static int executePing(
@@ -175,125 +209,120 @@ public final class CasualCli {
 
     private static int executeCall(
             CasualClient client,
-            String host,
-            int port,
+            CliOptions opts,
             String serviceName,
-            String bufferType,
             String payload,
-            String outputFile,
             ConsoleColor c,
             PrintStream out,
             PrintStream err) {
         try {
-            out.printf("Calling %s on %s:%d (buffer=%s)...%n", c.cyan(serviceName), host, port, bufferType);
-            CasualCallResult result = client.call(serviceName, bufferType, payload);
-
-            out.println(c.bold("=== Casual Service Call Reply ==="));
-            out.printf("Service:    %s%n", result.serviceName());
-
-            String statusStr = result.errorState().name();
-            if (result.isSuccess()) {
-                out.printf(
-                        "Status:     %s%n",
-                        c.green(statusStr + " (code=" + result.errorState().getValue() + ")"));
-            } else {
-                out.printf(
-                        "Status:     %s%n",
-                        c.red(statusStr + " (code=" + result.errorState().getValue() + ")"));
-            }
-
-            out.printf("User Code:  %d%n", result.userCode());
-            out.printf("Duration:   %d ms%n", result.durationMs());
-            if (result.execution() != null) {
-                out.printf("Execution:  %s%n", result.execution());
-            }
-            out.printf("Buffer:     %s%n", result.bufferType());
-
+            out.printf(
+                    "Calling %s on %s:%d (buffer=%s)...%n",
+                    c.cyan(serviceName), opts.host(), opts.port(), opts.bufferType());
+            CasualCallResult result = client.call(serviceName, opts.bufferType(), payload);
+            printCallHeader(result, c, out);
             byte[] payloadBytes = result.getBytes();
-            if (!result.isJson()) {
-                out.printf("Size:       %d bytes%n", payloadBytes.length);
-                out.println(c.bold("Hex Dump:"));
-                out.print(result.toHexDump(256));
-                out.println(c.bold("Base64:"));
-                out.println(result.payload());
-            } else {
-                out.println(c.bold("Payload:"));
-                if (result.payload() != null && !result.payload().isBlank()) {
-                    out.println(result.payload());
-                } else {
-                    out.println(c.muted("(empty payload)"));
-                }
-            }
-
-            if (outputFile != null && !outputFile.isBlank()) {
-                try {
-                    File outF = new File(outputFile);
-                    Files.write(outF.toPath(), payloadBytes);
-                    out.println(c.green(String.format(
-                            Locale.ROOT, "✓ Saved %d binary bytes to %s", payloadBytes.length, outputFile)));
-                } catch (IOException e) {
-                    err.println(c.red(String.format(
-                            Locale.ROOT, "Failed saving output file '%s': %s", outputFile, e.getMessage())));
-                }
-            }
-
+            printCallPayload(result, payloadBytes, c, out);
+            writeOutputFileIfRequested(opts.outputFile(), payloadBytes, c, out, err);
             return result.isSuccess() ? 0 : 2;
         } catch (Exception e) {
             err.println(c.red(String.format(
-                    Locale.ROOT, "Call to service '%s' failed on %s:%d: %s", serviceName, host, port, e.getMessage())));
+                    Locale.ROOT,
+                    "Call to service '%s' failed on %s:%d: %s",
+                    serviceName,
+                    opts.host(),
+                    opts.port(),
+                    e.getMessage())));
             return 1;
         }
     }
 
-    private static String resolvePayload(
-            String positionalPayload,
-            String filePath,
-            String hexPayload,
-            String base64Payload,
-            boolean isBinary,
-            InputStream in)
-            throws IOException {
-        if (hexPayload != null && !hexPayload.isBlank()) {
-            byte[] bytes = CasualBufferUtils.fromHex(hexPayload);
-            return Base64.getEncoder().encodeToString(bytes);
+    private static void printCallHeader(CasualCallResult result, ConsoleColor c, PrintStream out) {
+        out.println(c.bold("=== Casual Service Call Reply ==="));
+        out.printf("Service:    %s%n", result.serviceName());
+        String statusText =
+                result.errorState().name() + " (code=" + result.errorState().getValue() + ")";
+        out.printf("Status:     %s%n", result.isSuccess() ? c.green(statusText) : c.red(statusText));
+        out.printf("User Code:  %d%n", result.userCode());
+        out.printf("Duration:   %d ms%n", result.durationMs());
+        if (result.execution() != null) {
+            out.printf("Execution:  %s%n", result.execution());
         }
-        if (base64Payload != null && !base64Payload.isBlank()) {
-            return base64Payload.trim();
+        out.printf("Buffer:     %s%n", result.bufferType());
+    }
+
+    private static void printCallPayload(
+            CasualCallResult result, byte[] payloadBytes, ConsoleColor c, PrintStream out) {
+        if (!result.isJson()) {
+            out.printf("Size:       %d bytes%n", payloadBytes.length);
+            out.println(c.bold("Hex Dump:"));
+            out.print(result.toHexDump(256));
+            out.println(c.bold("Base64:"));
+            out.println(result.payload());
+            return;
         }
-        if (filePath != null && !filePath.isBlank()) {
-            File file = new File(filePath);
-            if (isBinary) {
-                byte[] bytes = Files.readAllBytes(file.toPath());
-                return Base64.getEncoder().encodeToString(bytes);
-            }
-            return Files.readString(file.toPath(), StandardCharsets.UTF_8);
+        out.println(c.bold("Payload:"));
+        if (result.payload() != null && !result.payload().isBlank()) {
+            out.println(result.payload());
+        } else {
+            out.println(c.muted("(empty payload)"));
+        }
+    }
+
+    private static void writeOutputFileIfRequested(
+            String outputFile, byte[] payloadBytes, ConsoleColor c, PrintStream out, PrintStream err) {
+        if (outputFile == null || outputFile.isBlank()) {
+            return;
+        }
+        try {
+            Files.write(Path.of(outputFile), payloadBytes);
+            out.println(c.green(
+                    String.format(Locale.ROOT, "✓ Saved %d binary bytes to %s", payloadBytes.length, outputFile)));
+        } catch (IOException e) {
+            err.println(c.red(
+                    String.format(Locale.ROOT, "Failed saving output file '%s': %s", outputFile, e.getMessage())));
+        }
+    }
+
+    private static String resolvePayload(String positionalPayload, CliOptions opts, InputStream in) throws IOException {
+        if (opts.hexPayload() != null && !opts.hexPayload().isBlank()) {
+            return Base64.getEncoder().encodeToString(CasualBufferUtils.fromHex(opts.hexPayload()));
+        }
+        if (opts.base64Payload() != null && !opts.base64Payload().isBlank()) {
+            return opts.base64Payload().trim();
+        }
+        if (opts.filePath() != null && !opts.filePath().isBlank()) {
+            return readFilePayload(opts.filePath(), opts.isBinary());
         }
         if (positionalPayload != null) {
-            if (positionalPayload.startsWith("@")) {
-                File file = new File(positionalPayload.substring(1));
-                if (isBinary) {
-                    byte[] bytes = Files.readAllBytes(file.toPath());
-                    return Base64.getEncoder().encodeToString(bytes);
-                }
-                return Files.readString(file.toPath(), StandardCharsets.UTF_8);
-            }
-            if (positionalPayload.equals("-")) {
-                byte[] bytes = in.readAllBytes();
-                if (isBinary) {
-                    return Base64.getEncoder().encodeToString(bytes);
-                }
-                return new String(bytes, StandardCharsets.UTF_8);
-            }
-            if (isBinary) {
-                byte[] hexBytes = CasualBufferUtils.fromHex(positionalPayload);
-                if (hexBytes.length > 0) {
-                    return Base64.getEncoder().encodeToString(hexBytes);
-                }
-                return Base64.getEncoder().encodeToString(positionalPayload.getBytes(StandardCharsets.UTF_8));
-            }
-            return positionalPayload;
+            return resolvePositionalPayload(positionalPayload, opts.isBinary(), in);
         }
-        return isBinary ? "" : "{}";
+        return opts.isBinary() ? "" : "{}";
+    }
+
+    private static String resolvePositionalPayload(String positional, boolean isBinary, InputStream in)
+            throws IOException {
+        if (positional.startsWith("@")) {
+            return readFilePayload(positional.substring(1), isBinary);
+        }
+        if (positional.equals("-")) {
+            byte[] bytes = in.readAllBytes();
+            return isBinary ? Base64.getEncoder().encodeToString(bytes) : new String(bytes, StandardCharsets.UTF_8);
+        }
+        if (isBinary) {
+            byte[] hexBytes = CasualBufferUtils.fromHex(positional);
+            byte[] bytes = hexBytes.length > 0 ? hexBytes : positional.getBytes(StandardCharsets.UTF_8);
+            return Base64.getEncoder().encodeToString(bytes);
+        }
+        return positional;
+    }
+
+    private static String readFilePayload(String filePath, boolean isBinary) throws IOException {
+        Path path = Path.of(filePath);
+        if (isBinary) {
+            return Base64.getEncoder().encodeToString(Files.readAllBytes(path));
+        }
+        return Files.readString(path, StandardCharsets.UTF_8);
     }
 
     private static void printUsage(PrintStream out) {
@@ -334,15 +363,18 @@ public final class CasualCli {
 
     private static boolean hasFlag(String[] args, String flag) {
         for (String a : args) {
-            if (flag.equalsIgnoreCase(a)) return true;
+            if (flag.equalsIgnoreCase(a)) {
+                return true;
+            }
         }
         return false;
     }
 
     private static String getOption(String[] args, String shortFlag, String longFlag, String defaultValue) {
         for (int i = 0; i < args.length - 1; i++) {
-            if ((shortFlag != null && args[i].equalsIgnoreCase(shortFlag))
-                    || (longFlag != null && args[i].equalsIgnoreCase(longFlag))) {
+            boolean matchesShort = shortFlag != null && args[i].equalsIgnoreCase(shortFlag);
+            boolean matchesLong = longFlag != null && args[i].equalsIgnoreCase(longFlag);
+            if (matchesShort || matchesLong) {
                 return args[i + 1];
             }
         }
@@ -355,6 +387,7 @@ public final class CasualCli {
             try {
                 return Integer.parseInt(val);
             } catch (NumberFormatException ignored) {
+                // Fall back to defaultValue
             }
         }
         return defaultValue;

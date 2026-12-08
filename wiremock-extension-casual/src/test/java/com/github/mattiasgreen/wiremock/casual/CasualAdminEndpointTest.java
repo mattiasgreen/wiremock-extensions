@@ -184,4 +184,15 @@ class CasualAdminEndpointTest {
             gateway.close();
         }
     }
+
+    @Test
+    void shouldEscapeSpecialCharactersInAdminErrorResponses() throws Exception {
+        CasualAdminEndpoint endpoint = new CasualAdminEndpoint(CasualRegistry.getInstance());
+        String trickyMessage = "Parse failed at \"line 1\" \\ path\nnext\r\t\u0007";
+        var respDef = endpoint.errorResponse(400, trickyMessage);
+
+        assertThat(respDef.getStatus()).isEqualTo(400);
+        JsonNode parsed = objectMapper.readTree(respDef.getBody());
+        assertThat(parsed.get("error").asText()).isEqualTo(trickyMessage);
+    }
 }

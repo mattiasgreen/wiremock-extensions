@@ -5,7 +5,7 @@ import com.github.mattiasgreen.wiremock.async.connection.BrokerConnection;
 import com.github.mattiasgreen.wiremock.async.destination.AsyncDestination;
 import com.github.mattiasgreen.wiremock.async.destination.DestinationProvider;
 import com.github.mattiasgreen.wiremock.async.model.AsyncMessage;
-import java.net.URI;
+import com.github.mattiasgreen.wiremock.casual.core.CasualEndpointUri;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -22,6 +22,8 @@ import java.util.function.Supplier;
  * inspection with remote {@link CasualRemoteQueueInspector} lookups behind the explicit port seam.
  */
 public class CasualDestinationProvider implements DestinationProvider {
+
+    private static final int DEFAULT_REMOTE_PEEK_LIMIT = 50;
 
     private final Supplier<Optional<CasualQueueStore>> localStoreSupplier;
     private final Supplier<Optional<AsyncBrokerRegistry>> brokerRegistrySupplier;
@@ -56,34 +58,9 @@ public class CasualDestinationProvider implements DestinationProvider {
     @Override
     public List<AsyncDestination> listDestinations() {
         List<AsyncDestination> list = new ArrayList<>();
-        localStoreSupplier.get().ifPresent(store -> {
-            for (String q : store.listQueues()) {
-                int count = store.getQueueSize(q);
-                list.add(new AsyncDestination(
-                        "casual:" + q,
-                        "casual",
-                        q,
-                        "local-casual-gateway",
-                        count,
-                        Map.of("dlq", q.endsWith(".error"))));
-            }
-        });
+        localStoreSupplier.get().ifPresent(store -> appendLocalDestinations(list, store));
         for (BrokerConnection conn : listRemoteCasualConnections()) {
-            String rawQueues = conn.properties().getOrDefault("queues", "");
-            if (!rawQueues.isBlank()) {
-                for (String token : rawQueues.split(",")) {
-                    String q = token.trim();
-                    if (!q.isEmpty()) {
-                        list.add(new AsyncDestination(
-                                "casual:" + conn.id() + ":" + q,
-                                "casual",
-                                q,
-                                conn.id(),
-                                0,
-                                Map.of("discovery", "CONFIGURED", "dlq", q.endsWith(".error"))));
-                    }
-                }
-            }
+            appendRemoteDestinations(list, conn);
         }
         return Collections.unmodifiableList(list);
     }
@@ -94,61 +71,8 @@ public class CasualDestinationProvider implements DestinationProvider {
             return Collections.emptyList();
         }
         List<AsyncMessage> result = new ArrayList<>();
-        localStoreSupplier.get().ifPresent(store -> {
-            List<CasualQueueStore.StoredMessage> messages = store.peekMessages(destination);
-            int max = limit > 0 ? Math.min(limit, messages.size()) : messages.size();
-            for (int i = 0; i < max; i++) {
-                CasualQueueStore.StoredMessage sm = messages.get(i);
-                String payload = sm.getPayload() != null ? CasualBufferUtils.extractPayload(sm.getPayload()) : "";
-                String bufType = sm.getPayload() != null ? sm.getPayload().getType() : "JSON";
-                result.add(AsyncMessage.builder()
-                        .id(sm.getId().toString())
-                        .protocol("casual")
-                        .destination(destination)
-                        .correlationId(sm.getCorrelationInformation())
-                        .replyTo(sm.getReplyQueue())
-                        .timestamp(sm.getTimestamp() != null ? sm.getTimestamp() : Instant.now())
-                        .headers(Map.of("X-Casual-Buffer-Type", bufType))
-                        .payload(payload)
-                        .build());
-            }
-        });
-
-        int maxRemote = limit > 0 ? limit : 50;
-        for (BrokerConnection conn : listRemoteCasualConnections()) {
-            if (limit > 0 && result.size() >= limit) {
-                break;
-            }
-            CasualClient client = createClient(conn);
-            if (client == null) {
-                continue;
-            }
-            try {
-                CasualRemoteQueueInspector inspector = new CasualRemoteQueueInspector(client);
-                for (CasualRemoteMessage rm : inspector.peekMessages(destination, maxRemote)) {
-                    String payload = Objects.requireNonNullElse(rm.payload(), "");
-                    result.add(AsyncMessage.builder()
-                            .id(
-                                    rm.id() != null
-                                            ? rm.id().toString()
-                                            : UUID.randomUUID().toString())
-                            .protocol("casual")
-                            .destination(destination)
-                            .correlationId(rm.correlationInformation())
-                            .replyTo(rm.replyQueue())
-                            .timestamp(rm.timestamp() != null ? rm.timestamp() : Instant.now())
-                            .headers(
-                                    Map.of("X-Casual-Buffer-Type", Objects.requireNonNullElse(rm.bufferType(), "JSON")))
-                            .payload(payload)
-                            .build());
-                    if (limit > 0 && result.size() >= limit) {
-                        break;
-                    }
-                }
-            } finally {
-                client.close();
-            }
-        }
+        localStoreSupplier.get().ifPresent(store -> appendLocalMessages(result, store, destination, limit));
+        appendRemoteMessages(result, destination, limit);
         return Collections.unmodifiableList(result);
     }
 
@@ -175,14 +99,7 @@ public class CasualDestinationProvider implements DestinationProvider {
         }
         localStoreSupplier.get().ifPresent(store -> store.purgeQueue(destination));
         for (BrokerConnection conn : listRemoteCasualConnections()) {
-            CasualClient client = createClient(conn);
-            if (client != null) {
-                try {
-                    new CasualRemoteQueueInspector(client).purgeQueue(destination);
-                } finally {
-                    client.close();
-                }
-            }
+            purgeRemoteDestination(conn, destination);
         }
     }
 
@@ -203,6 +120,117 @@ public class CasualDestinationProvider implements DestinationProvider {
         return true;
     }
 
+    private static void appendLocalDestinations(List<AsyncDestination> list, CasualQueueStore store) {
+        for (String q : store.listQueues()) {
+            list.add(new AsyncDestination(
+                    "casual:" + q,
+                    "casual",
+                    q,
+                    "local-casual-gateway",
+                    store.getQueueSize(q),
+                    Map.of("dlq", q.endsWith(".error"))));
+        }
+    }
+
+    private static void appendRemoteDestinations(List<AsyncDestination> list, BrokerConnection conn) {
+        String rawQueues = conn.properties().getOrDefault("queues", "");
+        if (rawQueues.isBlank()) {
+            return;
+        }
+        for (String token : rawQueues.split(",")) {
+            String q = token.trim();
+            if (!q.isEmpty()) {
+                list.add(new AsyncDestination(
+                        "casual:" + conn.id() + ":" + q,
+                        "casual",
+                        q,
+                        conn.id(),
+                        0,
+                        Map.of("discovery", "CONFIGURED", "dlq", q.endsWith(".error"))));
+            }
+        }
+    }
+
+    private static void appendLocalMessages(
+            List<AsyncMessage> result, CasualQueueStore store, String destination, int limit) {
+        List<CasualQueueStore.StoredMessage> messages = store.peekMessages(destination);
+        int max = limit > 0 ? Math.min(limit, messages.size()) : messages.size();
+        for (int i = 0; i < max; i++) {
+            result.add(toAsyncMessage(destination, messages.get(i)));
+        }
+    }
+
+    private void appendRemoteMessages(List<AsyncMessage> result, String destination, int limit) {
+        int maxRemote = limit > 0 ? limit : DEFAULT_REMOTE_PEEK_LIMIT;
+        for (BrokerConnection conn : listRemoteCasualConnections()) {
+            if (isLimitReached(result, limit)) {
+                break;
+            }
+            peekFromRemoteConnection(result, conn, destination, maxRemote, limit);
+        }
+    }
+
+    private static void peekFromRemoteConnection(
+            List<AsyncMessage> result, BrokerConnection conn, String destination, int maxRemote, int limit) {
+        CasualClient client = createClient(conn);
+        if (client == null) {
+            return;
+        }
+        try (client) {
+            CasualRemoteQueueInspector inspector = new CasualRemoteQueueInspector(client);
+            for (CasualRemoteMessage rm : inspector.peekMessages(destination, maxRemote)) {
+                result.add(toAsyncMessage(destination, rm));
+                if (isLimitReached(result, limit)) {
+                    break;
+                }
+            }
+        }
+    }
+
+    private static void purgeRemoteDestination(BrokerConnection conn, String destination) {
+        CasualClient client = createClient(conn);
+        if (client == null) {
+            return;
+        }
+        try (client) {
+            new CasualRemoteQueueInspector(client).purgeQueue(destination);
+        }
+    }
+
+    private static AsyncMessage toAsyncMessage(String destination, CasualQueueStore.StoredMessage sm) {
+        String payload = sm.getPayload() != null ? CasualBufferUtils.extractPayload(sm.getPayload()) : "";
+        String bufType = sm.getPayload() != null ? sm.getPayload().getType() : "JSON";
+        return AsyncMessage.builder()
+                .id(sm.getId().toString())
+                .protocol("casual")
+                .destination(destination)
+                .correlationId(sm.getCorrelationInformation())
+                .replyTo(sm.getReplyQueue())
+                .timestamp(sm.getTimestamp() != null ? sm.getTimestamp() : Instant.now())
+                .headers(Map.of("X-Casual-Buffer-Type", bufType))
+                .payload(payload)
+                .build();
+    }
+
+    private static AsyncMessage toAsyncMessage(String destination, CasualRemoteMessage rm) {
+        String id = rm.id() != null ? rm.id().toString() : UUID.randomUUID().toString();
+        String bufType = Objects.requireNonNullElse(rm.bufferType(), "JSON");
+        return AsyncMessage.builder()
+                .id(id)
+                .protocol("casual")
+                .destination(destination)
+                .correlationId(rm.correlationInformation())
+                .replyTo(rm.replyQueue())
+                .timestamp(rm.timestamp() != null ? rm.timestamp() : Instant.now())
+                .headers(Map.of("X-Casual-Buffer-Type", bufType))
+                .payload(Objects.requireNonNullElse(rm.payload(), ""))
+                .build();
+    }
+
+    private static boolean isLimitReached(List<AsyncMessage> result, int limit) {
+        return limit > 0 && result.size() >= limit;
+    }
+
     private List<BrokerConnection> listRemoteCasualConnections() {
         Optional<AsyncBrokerRegistry> registryOpt = brokerRegistrySupplier.get();
         if (registryOpt == null || registryOpt.isEmpty()) {
@@ -218,14 +246,12 @@ public class CasualDestinationProvider implements DestinationProvider {
     }
 
     private static CasualClient createClient(BrokerConnection conn) {
-        String endpoint = conn.endpoint().trim();
+        String endpoint = conn.endpoint() != null ? conn.endpoint().trim() : "";
         if (endpoint.isEmpty()) {
             return null;
         }
-        URI uri = URI.create(endpoint.contains("://") ? endpoint : "casual://" + endpoint);
-        String host = uri.getHost() != null ? uri.getHost() : "127.0.0.1";
-        int port = uri.getPort() > 0 ? uri.getPort() : 7772;
-        return new CasualClient(host, port);
+        CasualEndpointUri uri = CasualEndpointUri.parseFlexible(endpoint, CasualClient.DEFAULT_PORT);
+        return new CasualClient(uri.host(), uri.port());
     }
 
     private static UUID parseUuidOrNull(String raw) {

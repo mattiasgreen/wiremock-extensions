@@ -1,5 +1,6 @@
 package com.github.mattiasgreen.wiremock.casual;
 
+import com.github.mattiasgreen.wiremock.casual.core.CasualBufferType;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.Objects;
@@ -32,21 +33,36 @@ public record CasualCallResult(
     }
 
     /**
-     * Returns true if this reply is a JSON buffer.
+     * Returns the parsed {@link CasualBufferType} ADT, defaulting blank/null to {@link CasualBufferType.Json}.
      */
-    public boolean isJson() {
-        return CasualBufferUtils.isJsonType(bufferType);
+    public CasualBufferType resolvedBufferType() {
+        return CasualBufferUtils.parseBufferTypeOrJson(bufferType);
     }
 
     /**
-     * Returns the raw payload bytes, decoding Base64 if this is a binary buffer,
-     * or UTF-8 bytes if JSON/text.
+     * Returns true if this reply is a JSON buffer.
+     */
+    public boolean isJson() {
+        return resolvedBufferType().isJson();
+    }
+
+    /**
+     * Returns the raw payload bytes:
+     * <ul>
+     *   <li>UTF-8 bytes for JSON and CSTRING text buffers (never speculatively Base64-decoded)</li>
+     *   <li>UTF-8 bytes for decoded JSON Fielded payloads, or Base64-decoded bytes for raw Fielded payloads</li>
+     *   <li>Base64-decoded bytes for binary ({@code X_OCTET} / custom) buffers when valid Base64, else UTF-8</li>
+     * </ul>
      */
     public byte[] getBytes() {
         if (payload == null || payload.isEmpty()) {
             return new byte[0];
         }
-        if (isJson()) {
+        CasualBufferType type = resolvedBufferType();
+        if (type.isTextPayload()) {
+            return payload.getBytes(StandardCharsets.UTF_8);
+        }
+        if (type.isFielded() && payload.trim().startsWith("{")) {
             return payload.getBytes(StandardCharsets.UTF_8);
         }
         try {

@@ -1,5 +1,7 @@
 package com.github.mattiasgreen.wiremock.casual;
 
+import com.github.mattiasgreen.wiremock.casual.core.CasualMediationRules;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -22,7 +24,11 @@ import se.laz.casual.network.protocol.messages.queue.DequeueMessage;
  */
 public class CasualRemoteQueueInspector {
 
+    public static final int DEFAULT_MAX_PURGE_MESSAGES = 10_000;
+
     private static final Logger LOG = LoggerFactory.getLogger(CasualRemoteQueueInspector.class);
+    private static final byte[] PEEK_BQUAL = "peek".getBytes(StandardCharsets.UTF_8);
+    private static final byte[] PURGE_BQUAL = "purge".getBytes(StandardCharsets.UTF_8);
 
     private final CasualClient client;
 
@@ -38,76 +44,107 @@ public class CasualRemoteQueueInspector {
         if (queueName == null || queueName.isBlank() || maxMessages <= 0) {
             return Collections.emptyList();
         }
-
-        byte[] gtrid = UUID.randomUUID().toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
-        byte[] bqual = "peek".getBytes(java.nio.charset.StandardCharsets.UTF_8);
-        Xid xid = XID.of(gtrid, bqual, 42);
+        Xid xid = createXid(PEEK_BQUAL);
         List<CasualRemoteMessage> peeked = new ArrayList<>();
         try {
             for (int i = 0; i < maxMessages; i++) {
                 CasualDequeueReplyMessage reply = client.dequeue(queueName, xid);
-                if (reply.getMessages() == null || reply.getMessages().isEmpty()) {
+                List<DequeueMessage> messages = reply.getMessages();
+                if (messages == null || messages.isEmpty()) {
                     break;
                 }
-                for (DequeueMessage dm : reply.getMessages()) {
-                    String payload = CasualBufferUtils.extractPayload(dm.getPayload());
-                    String bufferType =
-                            dm.getPayload() != null ? dm.getPayload().getType() : "JSON";
-                    peeked.add(new CasualRemoteMessage(
-                            dm.getId(),
-                            queueName,
-                            dm.getCorrelationInformation(),
-                            dm.getReplyQueue(),
-                            bufferType,
-                            payload,
-                            dm.getNumberOfRedelivered(),
-                            dm.getTimestamp() != null ? dm.getTimestamp() : Instant.now()));
-                }
+                appendPeekedMessages(peeked, queueName, messages);
             }
         } catch (Exception e) {
-            String sanitized = Objects.toString(e.getMessage(), "").replaceAll("[\r\n]", "");
-            LOG.warn("[CASUAL-INSPECTOR] Error during transactional peek on queue {}: {}", queueName, sanitized);
+            LOG.warn(
+                    "[CASUAL-INSPECTOR] Error during transactional peek on queue {}: {}",
+                    sanitize(queueName),
+                    sanitize(e.getMessage()));
         } finally {
-            try {
-                // Rollback guarantees messages remain on the remote queue
-                client.rollback(xid, 1);
-                LOG.debug("[CASUAL-INSPECTOR] Rolled back inspect transaction for queue {}", queueName);
-            } catch (Exception rollbackEx) {
-                String sanitized = Objects.toString(rollbackEx.getMessage(), "").replaceAll("[\r\n]", "");
-                LOG.error(
-                        "[CASUAL-INSPECTOR] Failed to rollback inspect transaction for queue {}: {}",
-                        queueName,
-                        sanitized);
-            }
+            rollbackQuietly(queueName, xid);
         }
         return Collections.unmodifiableList(peeked);
     }
 
     /**
-     * Purges all messages from the specified remote Casual queue by continuously dequeuing and committing.
+     * Purges up to {@value #DEFAULT_MAX_PURGE_MESSAGES} messages from the specified remote Casual queue
+     * by dequeuing and committing in bounded iterations.
      */
     public int purgeQueue(String queueName) {
-        if (queueName == null || queueName.isBlank()) {
+        return purgeQueue(queueName, DEFAULT_MAX_PURGE_MESSAGES);
+    }
+
+    /**
+     * Purges up to {@code maxMessages} from the specified remote Casual queue by dequeuing and committing.
+     */
+    public int purgeQueue(String queueName, int maxMessages) {
+        if (queueName == null || queueName.isBlank() || maxMessages <= 0) {
             return 0;
         }
         int count = 0;
-        byte[] bqual = "purge".getBytes(java.nio.charset.StandardCharsets.UTF_8);
         try {
-            while (true) {
-                byte[] gtrid = UUID.randomUUID().toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
-                Xid xid = XID.of(gtrid, bqual, 42);
+            while (count < maxMessages) {
+                Xid xid = createXid(PURGE_BQUAL);
                 CasualDequeueReplyMessage reply = client.dequeue(queueName, xid);
-                if (reply.getMessages() == null || reply.getMessages().isEmpty()) {
+                List<DequeueMessage> messages = reply.getMessages();
+                if (messages == null || messages.isEmpty()) {
                     break;
                 }
                 client.commit(xid, 1, true);
-                count += reply.getMessages().size();
+                count += messages.size();
             }
-            LOG.info("[CASUAL-INSPECTOR] Purged {} messages from remote queue {}", count, queueName);
+            if (count >= maxMessages) {
+                LOG.warn(
+                        "[CASUAL-INSPECTOR] Reached purge limit of {} messages on remote queue {}",
+                        maxMessages,
+                        sanitize(queueName));
+            }
+            LOG.info("[CASUAL-INSPECTOR] Purged {} messages from remote queue {}", count, sanitize(queueName));
         } catch (Exception e) {
-            String sanitized = Objects.toString(e.getMessage(), "").replaceAll("[\r\n]", "");
-            LOG.error("[CASUAL-INSPECTOR] Error purging remote queue {}: {}", queueName, sanitized);
+            LOG.error(
+                    "[CASUAL-INSPECTOR] Error purging remote queue {}: {}",
+                    sanitize(queueName),
+                    sanitize(e.getMessage()));
         }
         return count;
+    }
+
+    private static void appendPeekedMessages(
+            List<CasualRemoteMessage> peeked, String queueName, List<DequeueMessage> messages) {
+        for (DequeueMessage dm : messages) {
+            String payload = CasualBufferUtils.extractPayload(dm.getPayload());
+            String bufferType = dm.getPayload() != null ? dm.getPayload().getType() : "JSON";
+            peeked.add(new CasualRemoteMessage(
+                    dm.getId(),
+                    queueName,
+                    dm.getCorrelationInformation(),
+                    dm.getReplyQueue(),
+                    bufferType,
+                    payload,
+                    dm.getNumberOfRedelivered(),
+                    dm.getTimestamp() != null ? dm.getTimestamp() : Instant.now()));
+        }
+    }
+
+    private void rollbackQuietly(String queueName, Xid xid) {
+        try {
+            // Rollback guarantees messages remain on the remote queue
+            client.rollback(xid, 1);
+            LOG.debug("[CASUAL-INSPECTOR] Rolled back inspect transaction for queue {}", sanitize(queueName));
+        } catch (Exception rollbackEx) {
+            LOG.error(
+                    "[CASUAL-INSPECTOR] Failed to rollback inspect transaction for queue {}: {}",
+                    sanitize(queueName),
+                    sanitize(rollbackEx.getMessage()));
+        }
+    }
+
+    private static Xid createXid(byte[] bqual) {
+        byte[] gtrid = UUID.randomUUID().toString().getBytes(StandardCharsets.UTF_8);
+        return XID.of(gtrid, bqual, 42);
+    }
+
+    private static String sanitize(String value) {
+        return value != null ? CasualMediationRules.sanitizeLogValue(value) : "";
     }
 }

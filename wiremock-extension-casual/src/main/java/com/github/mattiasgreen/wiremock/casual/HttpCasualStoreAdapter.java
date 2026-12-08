@@ -1,5 +1,6 @@
 package com.github.mattiasgreen.wiremock.casual;
 
+import com.github.mattiasgreen.wiremock.casual.core.CasualMediationRules;
 import com.github.tomakehurst.wiremock.admin.model.ListStubMappingsResult;
 import com.github.tomakehurst.wiremock.common.Json;
 import com.github.tomakehurst.wiremock.http.Request;
@@ -13,7 +14,6 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
-import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
@@ -40,14 +40,9 @@ public final class HttpCasualStoreAdapter implements CasualStorePort {
     }
 
     private static String normalizeBaseUrl(String baseUrl) {
-        if (baseUrl == null || baseUrl.isBlank()) {
-            return "http://localhost:8080";
-        }
-        String trimmed = baseUrl.trim();
-        while (trimmed.endsWith("/")) {
-            trimmed = trimmed.substring(0, trimmed.length() - 1);
-        }
-        return trimmed.isEmpty() ? "http://localhost:8080" : trimmed;
+        return baseUrl == null
+                ? "http://localhost:8080"
+                : CasualMediationRules.normalizeBaseUrl(baseUrl, "http://localhost:8080");
     }
 
     @Override
@@ -55,20 +50,7 @@ public final class HttpCasualStoreAdapter implements CasualStorePort {
         if (request == null) {
             return Optional.empty();
         }
-        List<StubMapping> mappings = new ArrayList<>(getActiveStubMappings());
-        mappings.sort((a, b) -> {
-            int pa = a.getPriority() != null ? a.getPriority() : 5;
-            int pb = b.getPriority() != null ? b.getPriority() : 5;
-            return Integer.compare(pa, pb);
-        });
-
-        for (StubMapping mapping : mappings) {
-            if (mapping.getRequest() != null
-                    && mapping.getRequest().match(request).isExactMatch()) {
-                return Optional.of(mapping);
-            }
-        }
-        return Optional.empty();
+        return CasualMediationRules.findMatchingStub(getActiveStubMappings(), request);
     }
 
     @Override
@@ -85,7 +67,7 @@ public final class HttpCasualStoreAdapter implements CasualStorePort {
                 ListStubMappingsResult result = Json.read(response.body(), ListStubMappingsResult.class);
                 if (result != null && result.getMappings() != null) {
                     return result.getMappings().stream()
-                            .filter(s -> s != null && (s.getPriority() == null || s.getPriority() < 100))
+                            .filter(s -> s != null && CasualMediationRules.isActiveStub(s))
                             .toList();
                 }
             }
@@ -160,6 +142,6 @@ public final class HttpCasualStoreAdapter implements CasualStorePort {
     }
 
     private static String sanitize(String message) {
-        return message != null ? message.replace('\r', ' ').replace('\n', ' ') : "";
+        return message != null ? CasualMediationRules.sanitizeLogValue(message) : "";
     }
 }

@@ -1,9 +1,9 @@
 package com.github.mattiasgreen.wiremock.casual;
 
+import com.github.mattiasgreen.wiremock.casual.core.CasualMediationRules;
 import com.github.tomakehurst.wiremock.http.Request;
 import com.github.tomakehurst.wiremock.stubbing.ServeEvent;
 import com.github.tomakehurst.wiremock.stubbing.StubMapping;
-import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -68,21 +68,10 @@ public class InMemoryCasualStoreAdapter implements CasualStorePort {
 
     @Override
     public Optional<StubMapping> findMatchingStub(Request request) {
-        List<StubMapping> mappings = new ArrayList<>(stubMappings);
-        Collections.reverse(mappings);
-        mappings.sort((a, b) -> {
-            int pa = a.getPriority() != null ? a.getPriority() : 5;
-            int pb = b.getPriority() != null ? b.getPriority() : 5;
-            return Integer.compare(pa, pb);
-        });
-
-        for (StubMapping mapping : mappings) {
-            if (mapping.getRequest() != null
-                    && mapping.getRequest().match(request).isExactMatch()) {
-                return Optional.of(mapping);
-            }
+        if (request == null) {
+            return Optional.empty();
         }
-        return Optional.empty();
+        return CasualMediationRules.findMatchingStubLatestFirst(stubMappings, request);
     }
 
     @Override

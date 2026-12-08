@@ -1,5 +1,6 @@
 package com.github.mattiasgreen.wiremock.casual;
 
+import com.github.mattiasgreen.wiremock.casual.core.CasualMediationRules;
 import com.github.tomakehurst.wiremock.WireMockServer;
 import com.github.tomakehurst.wiremock.common.FileSource;
 import com.github.tomakehurst.wiremock.core.Options;
@@ -55,18 +56,9 @@ public final class WireMockStoreAdapter implements CasualStorePort {
         }
         this.wireMockServer = wireMockServer;
         this.wireMockServices = wireMockServices;
-        this.explicitBaseUrl = normalizeOptionalBaseUrl(baseUrl);
-    }
-
-    private static String normalizeOptionalBaseUrl(String baseUrl) {
-        if (baseUrl == null || baseUrl.isBlank()) {
-            return null;
-        }
-        String trimmed = baseUrl.trim();
-        while (trimmed.endsWith("/")) {
-            trimmed = trimmed.substring(0, trimmed.length() - 1);
-        }
-        return trimmed.isEmpty() ? null : trimmed;
+        this.explicitBaseUrl = baseUrl != null
+                ? CasualMediationRules.normalizeOptionalBaseUrl(baseUrl).orElse(null)
+                : null;
     }
 
     @Override
@@ -74,20 +66,7 @@ public final class WireMockStoreAdapter implements CasualStorePort {
         if (request == null) {
             return Optional.empty();
         }
-        List<StubMapping> mappings = new ArrayList<>(getActiveStubMappings());
-        mappings.sort((a, b) -> {
-            int pa = a.getPriority() != null ? a.getPriority() : 5;
-            int pb = b.getPriority() != null ? b.getPriority() : 5;
-            return Integer.compare(pa, pb);
-        });
-
-        for (StubMapping mapping : mappings) {
-            if (mapping.getRequest() != null
-                    && mapping.getRequest().match(request).isExactMatch()) {
-                return Optional.of(mapping);
-            }
-        }
-        return Optional.empty();
+        return CasualMediationRules.findMatchingStub(getActiveStubMappings(), request);
     }
 
     @Override
@@ -107,7 +86,7 @@ public final class WireMockStoreAdapter implements CasualStorePort {
     }
 
     private static List<StubMapping> excludeParkedStubs(Stream<StubMapping> stubs) {
-        return stubs.filter(s -> s != null && (s.getPriority() == null || s.getPriority() < 100))
+        return stubs.filter(s -> s != null && CasualMediationRules.isActiveStub(s))
                 .toList();
     }
 
@@ -116,41 +95,48 @@ public final class WireMockStoreAdapter implements CasualStorePort {
         if (bodyFileName == null || bodyFileName.isBlank()) {
             return null;
         }
-        Stores stores = resolveStores();
-        if (stores != null && stores.getFilesBlobStore() != null) {
-            try {
-                Optional<InputStream> streamOpt = stores.getFilesBlobStore().getStream(bodyFileName);
-                if (streamOpt.isPresent()) {
-                    try (InputStream in = streamOpt.get()) {
-                        byte[] bytes = in.readAllBytes();
-                        if (bytes.length > 0) {
-                            return new String(bytes, StandardCharsets.UTF_8);
-                        }
-                    }
-                }
-            } catch (IOException | RuntimeException e) {
-                LOG.debug(
-                        "Could not read body file '{}' from BlobStore: {}",
-                        sanitize(bodyFileName),
-                        sanitize(e.getMessage()));
-            }
-        }
+        String fromBlob = readFromBlobStore(bodyFileName);
+        return fromBlob != null ? fromBlob : readFromFileSource(bodyFileName);
+    }
 
-        FileSource filesRoot = resolveFilesRoot();
-        if (filesRoot != null) {
-            try {
-                byte[] bytes = filesRoot.getBinaryFileNamed(bodyFileName).readContents();
-                if (bytes != null && bytes.length > 0) {
-                    return new String(bytes, StandardCharsets.UTF_8);
-                }
-            } catch (RuntimeException e) {
-                LOG.debug(
-                        "Could not read body file '{}' from FileSource: {}",
-                        sanitize(bodyFileName),
-                        sanitize(e.getMessage()));
-            }
+    private String readFromBlobStore(String bodyFileName) {
+        Stores stores = resolveStores();
+        if (stores == null || stores.getFilesBlobStore() == null) {
+            return null;
         }
-        return null;
+        try {
+            Optional<InputStream> streamOpt = stores.getFilesBlobStore().getStream(bodyFileName);
+            if (streamOpt.isEmpty()) {
+                return null;
+            }
+            try (InputStream in = streamOpt.get()) {
+                byte[] bytes = in.readAllBytes();
+                return bytes.length > 0 ? new String(bytes, StandardCharsets.UTF_8) : null;
+            }
+        } catch (IOException | RuntimeException e) {
+            LOG.debug(
+                    "Could not read body file '{}' from BlobStore: {}",
+                    sanitize(bodyFileName),
+                    sanitize(e.getMessage()));
+            return null;
+        }
+    }
+
+    private String readFromFileSource(String bodyFileName) {
+        FileSource filesRoot = resolveFilesRoot();
+        if (filesRoot == null) {
+            return null;
+        }
+        try {
+            byte[] bytes = filesRoot.getBinaryFileNamed(bodyFileName).readContents();
+            return (bytes != null && bytes.length > 0) ? new String(bytes, StandardCharsets.UTF_8) : null;
+        } catch (RuntimeException e) {
+            LOG.debug(
+                    "Could not read body file '{}' from FileSource: {}",
+                    sanitize(bodyFileName),
+                    sanitize(e.getMessage()));
+            return null;
+        }
     }
 
     @Override
@@ -163,9 +149,7 @@ public final class WireMockStoreAdapter implements CasualStorePort {
     }
 
     private void recordServeEventInJournal(ServeEvent serveEvent) {
-        if (wireMockServer != null
-                && wireMockServer.getOptions() != null
-                && wireMockServer.getOptions().requestJournalDisabled()) {
+        if (isRequestJournalDisabled()) {
             return;
         }
         Stores stores = resolveStores();
@@ -178,9 +162,14 @@ public final class WireMockStoreAdapter implements CasualStorePort {
         }
     }
 
+    private boolean isRequestJournalDisabled() {
+        return wireMockServer != null
+                && wireMockServer.getOptions() != null
+                && wireMockServer.getOptions().requestJournalDisabled();
+    }
+
     private void notifyServeEventListeners(ServeEvent serveEvent) {
-        List<ServeEventListener> listeners = resolveServeEventListeners();
-        for (ServeEventListener listener : listeners) {
+        for (ServeEventListener listener : resolveServeEventListeners()) {
             try {
                 listener.afterComplete(serveEvent, Parameters.empty());
             } catch (RuntimeException e) {
@@ -197,52 +186,44 @@ public final class WireMockStoreAdapter implements CasualStorePort {
         Set<ServeEventListener> seenInstances = Collections.newSetFromMap(new IdentityHashMap<>());
         Set<String> seenNames = new HashSet<>();
 
-        if (wireMockServices != null && wireMockServices.getExtensions() != null) {
-            for (ServeEventListener listener : wireMockServices
-                    .getExtensions()
-                    .ofType(ServeEventListener.class)
-                    .values()) {
-                registerUniqueListener(listener, ordered, seenInstances, seenNames);
-            }
-        }
-
+        collectFromServices(wireMockServices, ordered, seenInstances, seenNames);
         if (wireMockServer != null && wireMockServer.getOptions() != null) {
             Options options = wireMockServer.getOptions();
             CasualRegistry.getInstance()
                     .getWireMockServices(options.getStores())
-                    .filter(services -> services.getExtensions() != null)
-                    .ifPresent(services -> {
-                        for (ServeEventListener listener : services.getExtensions()
-                                .ofType(ServeEventListener.class)
-                                .values()) {
-                            registerUniqueListener(listener, ordered, seenInstances, seenNames);
-                        }
-                    });
+                    .ifPresent(s -> collectFromServices(s, ordered, seenInstances, seenNames));
+            collectDeclaredListeners(options.getDeclaredExtensions(), ordered, seenInstances, seenNames);
+        }
+        return ordered;
+    }
 
-            ExtensionDeclarations declarations = options.getDeclaredExtensions();
-            if (declarations != null && declarations.getInstances() != null) {
-                for (Extension ext : declarations.getInstances().values()) {
-                    if (ext instanceof ServeEventListener listener) {
-                        registerUniqueListener(listener, ordered, seenInstances, seenNames);
-                    }
-                }
+    private static void collectFromServices(
+            WireMockServices services,
+            List<ServeEventListener> ordered,
+            Set<ServeEventListener> seenInstances,
+            Set<String> seenNames) {
+        if (services == null || services.getExtensions() == null) {
+            return;
+        }
+        for (ServeEventListener listener :
+                services.getExtensions().ofType(ServeEventListener.class).values()) {
+            registerUniqueListener(listener, ordered, seenInstances, seenNames);
+        }
+    }
+
+    private static void collectDeclaredListeners(
+            ExtensionDeclarations declarations,
+            List<ServeEventListener> ordered,
+            Set<ServeEventListener> seenInstances,
+            Set<String> seenNames) {
+        if (declarations == null || declarations.getInstances() == null) {
+            return;
+        }
+        for (Extension ext : declarations.getInstances().values()) {
+            if (ext instanceof ServeEventListener listener) {
+                registerUniqueListener(listener, ordered, seenInstances, seenNames);
             }
         }
-
-        if (wireMockServices == null && wireMockServer == null) {
-            CasualRegistry.getInstance()
-                    .getWireMockServices()
-                    .filter(services -> services.getExtensions() != null)
-                    .ifPresent(services -> {
-                        for (ServeEventListener listener : services.getExtensions()
-                                .ofType(ServeEventListener.class)
-                                .values()) {
-                            registerUniqueListener(listener, ordered, seenInstances, seenNames);
-                        }
-                    });
-        }
-
-        return ordered;
     }
 
     private static void registerUniqueListener(
@@ -304,6 +285,6 @@ public final class WireMockStoreAdapter implements CasualStorePort {
     }
 
     private static String sanitize(String value) {
-        return value != null ? value.replace('\r', ' ').replace('\n', ' ') : "";
+        return value != null ? CasualMediationRules.sanitizeLogValue(value) : "";
     }
 }
