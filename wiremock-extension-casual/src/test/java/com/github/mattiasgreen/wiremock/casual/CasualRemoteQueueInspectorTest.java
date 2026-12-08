@@ -71,4 +71,23 @@ class CasualRemoteQueueInspectorTest {
         List<CasualRemoteMessage> afterPurge = inspector.peekMessages(queue, 10);
         assertThat(afterPurge).isEmpty();
     }
+
+    @Test
+    @DisplayName("Should bound purgeQueue to maxMessages cap")
+    void shouldBoundPurgeQueueToMaxMessagesCap() throws Exception {
+        String queue = "remote.bounded.q";
+        gateway.getQueueStore().createQueue(queue, 5, 0);
+
+        for (int i = 1; i <= 5; i++) {
+            client.enqueue(queue, "{\"seq\":" + i + "}");
+        }
+        assertThat(gateway.getQueueStore().getQueueSize(queue)).isEqualTo(5);
+
+        assertThat(inspector.purgeQueue(queue, 0)).isEqualTo(0);
+        assertThat(inspector.purgeQueue(queue, 2)).isEqualTo(2);
+        assertThat(gateway.getQueueStore().getQueueSize(queue)).isEqualTo(3);
+
+        assertThat(inspector.purgeQueue(queue)).isEqualTo(3);
+        assertThat(gateway.getQueueStore().getQueueSize(queue)).isEqualTo(0);
+    }
 }
