@@ -8,7 +8,9 @@ import { confirmDialog, showToast } from './dialog.js';
 import { getStubUrl } from './stub-catalog.js';
 import { sendStubToTester } from './tester.js';
 
+/** @type {?function(string, !Object=): !Promise<!Response>} */
 let doFetchFn = null;
+/** @type {?function(): !Promise<void>} */
 let loadScenariosFn = null;
 
 /**
@@ -45,6 +47,7 @@ export function renderScenarios(scenarios) {
       states.unshift('Started');
     }
 
+    /** @type {!Object<string, { name: string, isActive: boolean, outboundTransitions: !Array<!Object>, inStateOperations: !Array<!Object>, inboundTransitions: !Array<!Object> }>} */
     const stateData = {};
     states.forEach(st => {
       stateData[st] = {

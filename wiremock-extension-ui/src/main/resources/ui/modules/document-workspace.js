@@ -1,11 +1,23 @@
 /**
- * Unified Document Workspace Modal controller.
- * Combines a non-destructive Polyglot Tree Viewer (DOCUMENT_VIEWER) with a
- * full-featured Code Editor (SECTION_EDITOR) supporting root edits and
- * span-exact nested section splicing.
+ * Unified Document Workspace Modal Humble Shell controller.
+ * Delegates all state transitions and invariants to `core/workspace-state.js`
+ * (`Closed | DocumentViewer | SectionEditor | Saving`), orchestrating the
+ * Polyglot Tree Viewer and Code Editor with zero scattered domain globals.
  */
 import { state, dispatch } from './state.js';
-import { modalClosed, modalDocumentWorkspace, isModalOpen } from './core/app-state.js';
+import { ModalState, modalClosed, modalDocumentWorkspace, isModalOpen } from './core/app-state.js';
+import {
+  WorkspaceState,
+  WorkspaceMsg,
+  WorkspaceTemplate,
+  createClosedWorkspaceState,
+  reduceWorkspaceState,
+  isWorkspaceOpenState,
+  isWorkspaceDirty as isWorkspaceStateDirty,
+  isSectionDirty,
+  isFormattableFormat,
+  isSessionTokenCurrent
+} from './core/workspace-state.js';
 import { escapeHtml } from './dom.js';
 import { confirmDialog, showToast } from './dialog.js';
 import { detectCharset } from './charset-codec.js';
@@ -15,53 +27,106 @@ import {
   validatePayload
 } from './highlighter.js';
 import {
+  AstNode,
   applyNestedPathEdit,
   formatPayloadDescriptor,
   formatCasualBufferDescriptor
 } from './polyglot-ast.js';
 import {
+  CodeEditorController,
   mountCodeEditor,
   getEditorEngine,
   setEditorEngine
 } from './code-editor.js';
 import {
+  PolyglotViewerController,
   mountPolyglotViewer,
   collectSegmentsAndNodes
 } from './polyglot-viewer.js';
 
+/**
+ * @typedef {{
+ *   title: (string|undefined),
+ *   text: (string|undefined),
+ *   format: (?string|undefined),
+ *   editable: (boolean|undefined),
+ *   saveLabel: (string|undefined),
+ *   headers: (?Object<string, *>|string|!Array<string>|undefined),
+ *   bufferType: (?string|undefined),
+ *   templates: (?Array<!Object<string, *>>|?Object<string, *>|undefined),
+ *   defaultTemplateKey: (?string|undefined),
+ *   initialSectionPath: (?string|undefined),
+ *   startInEditor: (boolean|undefined),
+ *   mode: (string|undefined),
+ *   onCommit: (?function(string): (*)|undefined),
+ *   onOpenOpenApi: (?function(): void|undefined)
+ * }}
+ */
+export let WorkspaceOptions;
+
+/** @const {?TextEncoder} */
+const UTF8_ENCODER = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+
+/** @type {!WorkspaceState} */
+let wsState = createClosedWorkspaceState(0);
+
+/** @type {boolean} */
 let initialized = false;
+/** @type {!ModalState} */
 let previousModal = modalClosed();
-let workspaceMode = 'DOCUMENT_VIEWER'; // 'DOCUMENT_VIEWER' | 'SECTION_EDITOR'
-
-let currentTitle = 'Document Workspace';
-let rootText = '';
-let initialRootText = '';
-let rootFormat = 'text';
-let rootHeaders = null;
-let rootBufferType = null;
-let isEditable = false;
-let currentSaveLabel = '💾 Save';
+/** @type {?function(string): (*)} */
 let onCommitCallback = null;
+/** @type {?function(): void} */
 let onOpenOpenApiCallback = null;
-
-let normalizedTemplates = [];
-let currentTemplateKey = '';
-let viewerDisplayMode = 'rich';
-let dirty = false;
-let saving = false;
-
+/** @type {?PolyglotViewerController} */
 let viewerController = null;
+/** @type {?CodeEditorController} */
 let editorController = null;
-let activeSectionChain = null;
-let activeSectionInitialText = '';
-let activeSectionFormat = 'text';
+/** @type {?number} */
+let descriptorTimer = null;
+
+/**
+ * @param {!WorkspaceMsg} msg
+ * @returns {!WorkspaceState}
+ */
+function transitionWorkspace(msg) {
+  wsState = reduceWorkspaceState(wsState, msg);
+  return wsState;
+}
 
 /**
  * @param {string} id
  * @returns {?HTMLElement}
  */
 function el(id) {
-  return /** @type {?HTMLElement} */ (document.getElementById(id));
+  const node = document.getElementById(id);
+  return node instanceof HTMLElement ? node : null;
+}
+
+/**
+ * @param {string} id
+ * @returns {?HTMLButtonElement}
+ */
+function elButton(id) {
+  const node = document.getElementById(id);
+  return node instanceof HTMLButtonElement ? node : null;
+}
+
+/**
+ * @param {string} id
+ * @returns {?HTMLSelectElement}
+ */
+function elSelect(id) {
+  const node = document.getElementById(id);
+  return node instanceof HTMLSelectElement ? node : null;
+}
+
+/** @returns {void} */
+function clearDescriptorTimer() {
+  if (descriptorTimer !== null) {
+    clearTimeout(descriptorTimer);
+    descriptorTimer = null;
+  }
 }
 
 /**
@@ -70,8 +135,8 @@ function el(id) {
  */
 function utf8ByteLength(str) {
   if (!str) return 0;
-  if (typeof TextEncoder !== 'undefined') {
-    return new TextEncoder().encode(str).length;
+  if (UTF8_ENCODER) {
+    return UTF8_ENCODER.encode(str).length;
   }
   if (typeof Blob !== 'undefined') {
     return new Blob([str]).size;
@@ -96,30 +161,45 @@ function resolveDocumentFormat(text, hint) {
 }
 
 /**
- * @param {?Array<!Object>|undefined} templates
- * @returns {!Array<!Object>}
+ * @param {(?Array<!Object<string, *>>|?Object<string, *>|undefined)} templates
+ * @returns {!Array<!WorkspaceTemplate>}
  */
 function normalizeTemplateList(templates) {
   if (!templates) return [];
   if (Array.isArray(templates)) {
-    return templates
-      .filter(t => t && t.key)
-      .map(t => ({
-        key: String(t.key),
-        label: t.label || String(t.key),
-        buildText: typeof t.buildText === 'function'
-          ? t.buildText
-          : () => (typeof t.text === 'string' ? t.text : JSON.stringify(t.payload || t, null, 2))
-      }));
+    /** @type {!Array<!WorkspaceTemplate>} */
+    const list = [];
+    for (let i = 0; i < templates.length; i++) {
+      const t = templates[i];
+      if (!t || !t['key']) continue;
+      const key = String(t['key']);
+      const label = typeof t['label'] === 'string' && t['label'] ? t['label'] : key;
+      const buildText = typeof t['buildText'] === 'function'
+        ? /** @type {function(): string} */ (t['buildText'])
+        : () => (typeof t['text'] === 'string' ? t['text'] : JSON.stringify(t['payload'] || t, null, 2));
+      list.push({ key, label, buildText });
+    }
+    return list;
   }
-  if (templates && typeof templates === 'object') {
-    return Object.entries(/** @type {!Object} */ (templates)).map(([key, tpl]) => ({
-      key,
-      label: (tpl && (tpl.label || tpl.name)) || key,
-      buildText: tpl && typeof tpl.buildText === 'function'
-        ? tpl.buildText
-        : () => (typeof tpl === 'string' ? tpl : JSON.stringify(tpl, null, 2))
-    }));
+  if (typeof templates === 'object') {
+    /** @type {!Array<!WorkspaceTemplate>} */
+    const list = [];
+    const entries = Object.entries(templates);
+    for (let i = 0; i < entries.length; i++) {
+      const key = String(entries[i][0]);
+      const tpl = entries[i][1];
+      const obj = (tpl && typeof tpl === 'object') ? /** @type {!Object<string, *>} */ (tpl) : null;
+      const rawLabel = (obj && typeof obj['label'] === 'string' && obj['label'])
+        ? obj['label']
+        : ((obj && typeof obj['name'] === 'string' && obj['name']) ? obj['name'] : key);
+      const label = String(rawLabel);
+      /** @type {function(): string} */
+      const buildText = (obj && typeof obj['buildText'] === 'function')
+        ? /** @type {function(): string} */ (obj['buildText'])
+        : () => (typeof tpl === 'string' ? tpl : JSON.stringify(tpl, null, 2));
+      list.push({ key, label, buildText });
+    }
+    return list;
   }
   return [];
 }
@@ -128,12 +208,7 @@ function normalizeTemplateList(templates) {
 function syncDirtyBadge() {
   const badge = el('workspace-dirty-badge');
   if (!badge) return;
-  const hasUnsaved = dirty || (
-    workspaceMode === 'SECTION_EDITOR'
-    && editorController
-    && editorController.getValue() !== activeSectionInitialText
-  );
-  badge.classList.toggle('hidden', !hasUnsaved);
+  badge.classList.toggle('hidden', !isWorkspaceStateDirty(wsState));
 }
 
 /** @returns {void} */
@@ -141,18 +216,30 @@ function updateDescriptorPill() {
   const pill = el('workspace-desc-pill');
   if (!pill) return;
 
-  const textForDesc = workspaceMode === 'SECTION_EDITOR' && editorController
-    ? editorController.getValue()
-    : rootText;
-  const fmt = resolveDocumentFormat(textForDesc, workspaceMode === 'SECTION_EDITOR' ? activeSectionFormat : rootFormat);
-  const charset = detectCharset(textForDesc, rootHeaders);
+  const isEditor = wsState.phase === 'SECTION_EDITOR';
+  const textForDesc = isEditor ? wsState.sectionDraft : wsState.rootText;
+  const hintFmt = isEditor ? wsState.sectionFormat : wsState.rootFormat;
+  const fmt = resolveDocumentFormat(textForDesc, hintFmt);
+  const charset = detectCharset(textForDesc, wsState.rootHeaders);
   const sizeKb = (utf8ByteLength(textForDesc) / 1024).toFixed(1);
 
-  if (rootBufferType && workspaceMode === 'DOCUMENT_VIEWER') {
-    pill.textContent = formatCasualBufferDescriptor(rootBufferType, fmt, sizeKb, charset);
+  if (wsState.rootBufferType && !isEditor) {
+    pill.textContent = formatCasualBufferDescriptor(wsState.rootBufferType, fmt, sizeKb, charset);
   } else {
     pill.textContent = formatPayloadDescriptor({ format: fmt, charset, sizeKb });
   }
+}
+
+/** @returns {void} */
+function scheduleDescriptorUpdate() {
+  clearDescriptorTimer();
+  const capturedToken = wsState.sessionToken;
+  descriptorTimer = setTimeout(() => {
+    descriptorTimer = null;
+    if (isSessionTokenCurrent(wsState, capturedToken)) {
+      updateDescriptorPill();
+    }
+  }, 40);
 }
 
 /** @returns {void} */
@@ -170,8 +257,8 @@ function syncViewModeButtons() {
   if (!toggle) return;
   const richBtn = toggle.querySelector('.btn-mode-rich');
   const rawBtn = toggle.querySelector('.btn-mode-raw');
-  if (richBtn) richBtn.classList.toggle('active', viewerDisplayMode === 'rich');
-  if (rawBtn) rawBtn.classList.toggle('active', viewerDisplayMode === 'raw');
+  if (richBtn) richBtn.classList.toggle('active', wsState.viewerDisplayMode === 'rich');
+  if (rawBtn) rawBtn.classList.toggle('active', wsState.viewerDisplayMode === 'raw');
 }
 
 /**
@@ -181,10 +268,10 @@ function syncViewModeButtons() {
 function updateValidationUi(value) {
   const lintPill = el('workspace-lint-pill');
   const banner = el('workspace-validation-banner');
-  const forceBtn = el('btn-workspace-force-apply');
-  const applyBtn = el('btn-workspace-apply-section');
+  const forceBtn = elButton('btn-workspace-force-apply');
+  const applyBtn = elButton('btn-workspace-apply-section');
 
-  const fmt = activeSectionFormat;
+  const fmt = wsState.sectionFormat;
   const shouldCheck = fmt === 'json' || fmt === 'xml' || fmt === 'kv';
   const result = shouldCheck ? validatePayload(value, fmt) : { valid: true };
 
@@ -224,15 +311,16 @@ function renderBreadcrumbs() {
   const bcEl = el('workspace-breadcrumbs');
   if (!bcEl) return;
 
+  /** @type {!Array<string>} */
   const parts = ['<span class="breadcrumb-item" data-bc-root="true">Root Document</span>'];
-  if (Array.isArray(activeSectionChain) && activeSectionChain.length > 0) {
-    for (const node of activeSectionChain) {
+  const chain = wsState.activeSectionChain;
+  if (Array.isArray(chain) && chain.length > 0) {
+    for (const node of chain) {
       const label = node.key || node.path || 'Section';
       parts.push('<span class="breadcrumb-sep">▸</span>');
       parts.push(`<span class="breadcrumb-item">${escapeHtml(label)}</span>`);
     }
   }
-  // Mark last item active
   const lastIdx = parts.length - 1;
   if (lastIdx >= 0) {
     parts[lastIdx] = parts[lastIdx].replace('class="breadcrumb-item"', 'class="breadcrumb-item active"');
@@ -242,6 +330,7 @@ function renderBreadcrumbs() {
 
 /** @returns {void} */
 function destroyEditor() {
+  clearDescriptorTimer();
   if (editorController) {
     editorController.destroy();
     editorController = null;
@@ -268,29 +357,36 @@ function highlightInitialSection(sectionPath) {
   if (!sectionPath) return;
   const pane = el('workspace-viewer-pane');
   if (!pane) return;
+  const capturedToken = wsState.sessionToken;
   const blocks = pane.querySelectorAll('.nested-payload-block');
   for (const block of blocks) {
     if (block.getAttribute('data-node-path') === sectionPath) {
       block.scrollIntoView({ block: 'center', behavior: 'smooth' });
       block.classList.add('workspace-node-highlight');
-      setTimeout(() => block.classList.remove('workspace-node-highlight'), 1800);
+      setTimeout(() => {
+        if (isSessionTokenCurrent(wsState, capturedToken) && block.isConnected) {
+          block.classList.remove('workspace-node-highlight');
+        }
+      }, 1800);
       break;
     }
   }
 }
 
 /**
+ * Projects `DOCUMENT_VIEWER` phase into the DOM and mounts `PolyglotViewer`.
+ *
  * @param {?string=} initialSectionPath
  * @returns {void}
  */
-function enterDocumentViewer(initialSectionPath = null) {
+function renderDocumentViewer(initialSectionPath = null) {
   destroyEditor();
-  workspaceMode = 'DOCUMENT_VIEWER';
   if (isModalOpen(state.modal, 'document-workspace')) {
-    dispatch({ type: 'SET_MODAL', modal: modalDocumentWorkspace(currentTitle, isEditable, workspaceMode) });
+    dispatch({
+      type: 'SET_MODAL',
+      modal: modalDocumentWorkspace(wsState.title, wsState.isEditable, 'DOCUMENT_VIEWER')
+    });
   }
-  activeSectionChain = null;
-  activeSectionInitialText = '';
 
   const viewerPane = el('workspace-viewer-pane');
   const editorPane = el('workspace-editor-pane');
@@ -300,7 +396,7 @@ function enterDocumentViewer(initialSectionPath = null) {
   const tplGroup = el('workspace-template-group');
 
   const cancelBtn = el('btn-workspace-cancel');
-  const saveBtn = el('btn-workspace-save');
+  const saveBtn = elButton('btn-workspace-save');
   const cancelSectionBtn = el('btn-workspace-cancel-section');
   const forceApplyBtn = el('btn-workspace-force-apply');
   const applySectionBtn = el('btn-workspace-apply-section');
@@ -309,13 +405,14 @@ function enterDocumentViewer(initialSectionPath = null) {
   if (editorPane) editorPane.classList.add('hidden');
   if (subheader) subheader.classList.add('hidden');
   if (viewToggle) viewToggle.classList.remove('hidden');
-  if (editRootBtn) editRootBtn.classList.toggle('hidden', !isEditable);
-  if (tplGroup) tplGroup.classList.toggle('hidden', !(isEditable && normalizedTemplates.length > 0));
+  if (editRootBtn) editRootBtn.classList.toggle('hidden', !wsState.isEditable);
+  if (tplGroup) tplGroup.classList.toggle('hidden', !(wsState.isEditable && wsState.templates.length > 0));
 
   if (cancelBtn) cancelBtn.classList.remove('hidden');
   if (saveBtn) {
-    saveBtn.textContent = currentSaveLabel;
-    saveBtn.classList.toggle('hidden', !isEditable);
+    saveBtn.textContent = wsState.saveLabel;
+    saveBtn.disabled = false;
+    saveBtn.classList.toggle('hidden', !wsState.isEditable);
   }
   if (cancelSectionBtn) cancelSectionBtn.classList.add('hidden');
   if (forceApplyBtn) forceApplyBtn.classList.add('hidden');
@@ -324,13 +421,17 @@ function enterDocumentViewer(initialSectionPath = null) {
   destroyViewer();
   if (viewerPane) {
     viewerController = mountPolyglotViewer(viewerPane, {
-      text: rootText,
-      mode: viewerDisplayMode,
-      editable: isEditable,
+      text: wsState.rootText,
+      mode: wsState.viewerDisplayMode,
+      editable: wsState.isEditable,
       showOpenWorkspace: false,
-      headers: rootHeaders,
+      headers: wsState.rootHeaders,
+      collapsedPaths: wsState.collapsedPaths,
+      onToggleCollapse: (path, collapsed) => {
+        transitionWorkspace({ type: 'TOGGLE_COLLAPSED_PATH', path, collapsed });
+      },
       onEditSection: (chain) => {
-        if (isEditable) {
+        if (wsState.isEditable) {
           enterSectionEditor(chain);
         }
       }
@@ -347,35 +448,78 @@ function enterDocumentViewer(initialSectionPath = null) {
 }
 
 /**
- * @param {?Array<!Object>=} nodeChain
+ * @param {?string=} initialSectionPath
  * @returns {void}
  */
-function enterSectionEditor(nodeChain = null) {
-  if (!isEditable) return;
+function enterDocumentViewer(initialSectionPath = null) {
+  transitionWorkspace({ type: 'ENTER_VIEWER' });
+  renderDocumentViewer(initialSectionPath);
+}
+
+/**
+ * Resolves initial editor text and syntax format for either the root document or a nested section chain.
+ *
+ * @param {string} currentRootText
+ * @param {string} currentRootFormat
+ * @param {?Array<!AstNode>} nodeChain
+ * @returns {{ initialText: string, sectionFmt: string }}
+ */
+function resolveSectionEditorSeed(currentRootText, currentRootFormat, nodeChain) {
+  if (!Array.isArray(nodeChain) || nodeChain.length === 0) {
+    return {
+      initialText: currentRootText,
+      sectionFmt: resolveDocumentFormat(currentRootText, currentRootFormat)
+    };
+  }
+  const leaf = nodeChain[nodeChain.length - 1];
+  const sectionFmt = leaf.format || detectFormat(leaf.unescapedValue || '');
+  const initialText = (sectionFmt === 'kv' || sectionFmt === 'text')
+    ? (leaf.unescapedValue ?? leaf.formattedValue ?? '')
+    : (leaf.formattedValue || formatPayload(leaf.unescapedValue ?? ''));
+  return { initialText, sectionFmt };
+}
+
+/**
+ * Returns true when either the declared section format or the live-detected draft format is formattable.
+ *
+ * @param {string} draftText
+ * @returns {boolean}
+ */
+function isEffectiveFormatFormattable(draftText) {
+  const effectiveFmt = isFormattableFormat(wsState.sectionFormat)
+    ? wsState.sectionFormat
+    : detectFormat(draftText);
+  return isFormattableFormat(effectiveFmt);
+}
+
+/**
+ * Enables Prettify/Compact whenever the section's declared or live-detected format is formattable.
+ *
+ * @param {string} draftText
+ * @returns {void}
+ */
+function syncFormatButtons(draftText) {
+  const formatBtn = elButton('btn-workspace-format');
+  const minifyBtn = elButton('btn-workspace-minify');
+  const canFormat = isEffectiveFormatFormattable(draftText);
+  if (formatBtn) formatBtn.disabled = !canFormat;
+  if (minifyBtn) minifyBtn.disabled = !canFormat;
+}
+
+/**
+ * Projects `SECTION_EDITOR` phase into the DOM and mounts `CodeEditor`.
+ *
+ * @returns {void}
+ */
+function renderSectionEditor() {
+  if (wsState.phase !== 'SECTION_EDITOR' || !wsState.isEditable) return;
   destroyViewer();
-  workspaceMode = 'SECTION_EDITOR';
   if (isModalOpen(state.modal, 'document-workspace')) {
-    dispatch({ type: 'SET_MODAL', modal: modalDocumentWorkspace(currentTitle, isEditable, workspaceMode) });
+    dispatch({
+      type: 'SET_MODAL',
+      modal: modalDocumentWorkspace(wsState.title, wsState.isEditable, 'SECTION_EDITOR')
+    });
   }
-  activeSectionChain = Array.isArray(nodeChain) && nodeChain.length > 0 ? nodeChain : null;
-
-  let initialText;
-  let sectionFmt;
-  if (!activeSectionChain) {
-    initialText = rootText;
-    sectionFmt = resolveDocumentFormat(rootText, rootFormat);
-  } else {
-    const leaf = activeSectionChain[activeSectionChain.length - 1];
-    sectionFmt = leaf.format || detectFormat(leaf.unescapedValue || '');
-    if (sectionFmt === 'kv' || sectionFmt === 'text') {
-      initialText = leaf.unescapedValue ?? leaf.formattedValue ?? '';
-    } else {
-      initialText = leaf.formattedValue || formatPayload(leaf.unescapedValue ?? '');
-    }
-  }
-
-  activeSectionInitialText = initialText;
-  activeSectionFormat = sectionFmt;
 
   const viewerPane = el('workspace-viewer-pane');
   const editorPane = el('workspace-editor-pane');
@@ -383,7 +527,7 @@ function enterSectionEditor(nodeChain = null) {
   const viewToggle = el('workspace-view-mode-toggle');
   const editRootBtn = el('btn-workspace-edit-root');
   const tplGroup = el('workspace-template-group');
-  const wireStyleSelect = el('workspace-wire-style-select');
+  const wireStyleSelect = elSelect('workspace-wire-style-select');
 
   const cancelBtn = el('btn-workspace-cancel');
   const saveBtn = el('btn-workspace-save');
@@ -397,9 +541,11 @@ function enterSectionEditor(nodeChain = null) {
   if (editRootBtn) editRootBtn.classList.add('hidden');
   if (tplGroup) tplGroup.classList.add('hidden');
 
+  syncFormatButtons(wsState.sectionInitialText);
+
   if (wireStyleSelect) {
     wireStyleSelect.value = 'auto';
-    wireStyleSelect.classList.toggle('hidden', !activeSectionChain);
+    wireStyleSelect.classList.toggle('hidden', !wsState.activeSectionChain);
   }
 
   if (cancelBtn) cancelBtn.classList.add('hidden');
@@ -413,25 +559,47 @@ function enterSectionEditor(nodeChain = null) {
   const host = el('workspace-code-editor-host');
   if (host) {
     editorController = mountCodeEditor(host, {
-      value: initialText,
-      format: sectionFmt,
+      value: wsState.sectionInitialText,
+      format: wsState.sectionFormat,
       readOnly: false,
       engine: getEditorEngine(),
       onChange: (nextVal) => {
+        transitionWorkspace({ type: 'UPDATE_SECTION_DRAFT', draft: nextVal });
+        syncFormatButtons(nextVal);
         updateValidationUi(nextVal);
         syncDirtyBadge();
-        updateDescriptorPill();
+        scheduleDescriptorUpdate();
       },
       onSaveShortcut: () => {
         handleApplySection(false);
       }
     });
-    editorController?.focus();
+    if (editorController) {
+      editorController.focus();
+    }
   }
 
-  updateValidationUi(initialText);
+  updateValidationUi(wsState.sectionInitialText);
   syncDirtyBadge();
   updateDescriptorPill();
+}
+
+/**
+ * @param {?Array<!AstNode>=} nodeChain
+ * @returns {void}
+ */
+function enterSectionEditor(nodeChain = null) {
+  if (!wsState.isEditable) return;
+  const chain = Array.isArray(nodeChain) && nodeChain.length > 0 ? nodeChain : null;
+  const seed = resolveSectionEditorSeed(wsState.rootText, wsState.rootFormat, chain);
+  const next = transitionWorkspace({
+    type: 'ENTER_SECTION_EDITOR',
+    activeSectionChain: chain,
+    sectionInitialText: seed.initialText,
+    sectionFormat: seed.sectionFmt
+  });
+  if (next.phase !== 'SECTION_EDITOR') return;
+  renderSectionEditor();
 }
 
 /**
@@ -439,10 +607,12 @@ function enterSectionEditor(nodeChain = null) {
  * @returns {boolean}
  */
 function handleApplySection(forceApply = false) {
-  if (!editorController) return false;
+  if (!editorController || wsState.phase !== 'SECTION_EDITOR') return false;
   const editedText = editorController.getValue();
+  transitionWorkspace({ type: 'UPDATE_SECTION_DRAFT', draft: editedText });
 
-  if (!forceApply && (activeSectionFormat === 'json' || activeSectionFormat === 'xml')) {
+  const fmt = wsState.sectionFormat;
+  if (!forceApply && (fmt === 'json' || fmt === 'xml')) {
     const valRes = updateValidationUi(editedText);
     if (!valRes.valid) {
       showToast(valRes.errorMessage || 'Invalid syntax', { type: 'error' });
@@ -450,28 +620,30 @@ function handleApplySection(forceApply = false) {
     }
   }
 
-  if (!activeSectionChain) {
-    let nextRoot = editedText;
-    if (!forceApply && (activeSectionFormat === 'json' || activeSectionFormat === 'xml') && editedText.trim()) {
-      nextRoot = formatPayload(editedText);
+  /** @type {string} */
+  let nextRootText;
+  if (!wsState.activeSectionChain) {
+    nextRootText = editedText;
+    if (!forceApply && (fmt === 'json' || fmt === 'xml') && editedText.trim()) {
+      nextRootText = formatPayload(editedText);
     }
-    rootText = nextRoot;
   } else {
-    const wireSelect = el('workspace-wire-style-select');
+    const wireSelect = elSelect('workspace-wire-style-select');
     const wireStyleOverride = wireSelect ? wireSelect.value : 'auto';
-    rootText = applyNestedPathEdit(rootText, activeSectionChain, editedText, { wireStyleOverride });
+    nextRootText = applyNestedPathEdit(wsState.rootText, wsState.activeSectionChain, editedText, { wireStyleOverride });
   }
 
-  dirty = rootText !== initialRootText;
-  enterDocumentViewer();
+  transitionWorkspace({ type: 'APPLY_SECTION', nextRootText });
+  renderDocumentViewer();
   return true;
 }
 
 /** @returns {!Promise<boolean>} */
 async function requestCancelSection() {
-  if (workspaceMode !== 'SECTION_EDITOR') return true;
-  const currentVal = editorController ? editorController.getValue() : activeSectionInitialText;
-  if (currentVal !== activeSectionInitialText) {
+  if (wsState.phase !== 'SECTION_EDITOR') return true;
+  const currentVal = editorController ? editorController.getValue() : wsState.sectionDraft;
+  transitionWorkspace({ type: 'UPDATE_SECTION_DRAFT', draft: currentVal });
+  if (isSectionDirty(wsState)) {
     const outcome = await confirmDialog({
       title: 'Discard Section Changes',
       message: 'Discard unsaved edits in this section and return to the document viewer?',
@@ -489,41 +661,51 @@ async function requestCancelSection() {
 
 /** @returns {!Promise<boolean>} */
 async function handleCommitSave() {
-  if (!isEditable || saving) return false;
-  if (workspaceMode === 'SECTION_EDITOR') {
+  if (!wsState.isEditable || wsState.phase === 'SAVING' || wsState.phase === 'CLOSED') return false;
+  if (wsState.phase === 'SECTION_EDITOR') {
     const applied = handleApplySection(false);
     if (!applied) return false;
   }
 
   if (!onCommitCallback) {
-    dirty = false;
     closeDocumentWorkspace(true);
     return true;
   }
 
-  const saveBtn = el('btn-workspace-save');
-  saving = true;
+  const saveBtn = elButton('btn-workspace-save');
+  const savedLabel = wsState.saveLabel;
+  transitionWorkspace({ type: 'START_SAVING' });
+  const saveToken = wsState.sessionToken;
   if (saveBtn) {
     saveBtn.disabled = true;
     saveBtn.textContent = '⏳ Saving...';
   }
   try {
-    const result = await onCommitCallback(rootText);
+    const result = await onCommitCallback(wsState.rootText);
     if (result === false) {
+      if (isSessionTokenCurrent(wsState, saveToken)) {
+        transitionWorkspace({ type: 'SAVE_FAILED' });
+      }
       return false;
     }
-    dirty = false;
-    initialRootText = rootText;
-    closeDocumentWorkspace(true);
+    if (isSessionTokenCurrent(wsState, saveToken)) {
+      transitionWorkspace({ type: 'SAVE_SUCCEEDED' });
+      finalizeWorkspaceDomClose();
+    }
     return true;
   } catch (err) {
-    showToast((err && err.message) || 'Failed to save changes', { type: 'error' });
+    if (isSessionTokenCurrent(wsState, saveToken)) {
+      transitionWorkspace({ type: 'SAVE_FAILED' });
+    }
+    const errMsg = (err && typeof err === 'object' && typeof err.message === 'string')
+      ? err.message
+      : 'Failed to save changes';
+    showToast(errMsg, { type: 'error' });
     return false;
   } finally {
-    saving = false;
     if (saveBtn) {
       saveBtn.disabled = false;
-      saveBtn.textContent = currentSaveLabel;
+      saveBtn.textContent = savedLabel;
     }
   }
 }
@@ -532,15 +714,15 @@ async function handleCommitSave() {
 async function requestCloseWorkspace() {
   if (!isModalOpen(state.modal, 'document-workspace')) return true;
 
-  if (workspaceMode === 'SECTION_EDITOR') {
+  if (wsState.phase === 'SECTION_EDITOR') {
     return requestCancelSection();
   }
 
-  if (dirty) {
+  if (isWorkspaceStateDirty(wsState)) {
     const outcome = await confirmDialog({
       title: 'Unsaved Changes',
       message: 'Save changes before closing?',
-      confirmLabel: currentSaveLabel,
+      confirmLabel: wsState.saveLabel,
       secondaryLabel: 'Discard Changes',
       cancelLabel: 'Cancel'
     });
@@ -561,8 +743,8 @@ async function requestCloseWorkspace() {
 /**
  * @param {string} text
  * @param {string} targetPath
- * @param {!Object} headers
- * @returns {?Array<!Object>}
+ * @param {(?Object<string, *>|string|!Array<string>)} headers
+ * @returns {?Array<!AstNode>}
  */
 function findNodeChainByPath(text, targetPath, headers) {
   if (!targetPath) return null;
@@ -576,11 +758,30 @@ function findNodeChainByPath(text, targetPath, headers) {
   return null;
 }
 
+/** @returns {void} */
+function finalizeWorkspaceDomClose() {
+  destroyEditor();
+  destroyViewer();
+  dispatch({
+    type: 'SET_MODAL',
+    modal: (previousModal && previousModal.kind !== 'document-workspace')
+      ? previousModal
+      : modalClosed()
+  });
+  previousModal = modalClosed();
+  onCommitCallback = null;
+  onOpenOpenApiCallback = null;
+
+  const modal = el('modal-document-workspace');
+  if (modal) modal.classList.add('hidden');
+}
+
 /**
  * Initializes event listeners for `#modal-document-workspace`.
  * Idempotent: safe to call multiple times.
+ *
+ * @returns {void}
  */
-/** @returns {void} */
 export function initDocumentWorkspace() {
   if (initialized) return;
   const modal = el('modal-document-workspace');
@@ -593,7 +794,7 @@ export function initDocumentWorkspace() {
   const editRootBtn = el('btn-workspace-edit-root');
   const copyDocBtn = el('btn-workspace-copy-doc');
   const openApiBtn = el('btn-workspace-open-openapi');
-  const templateSelect = el('workspace-template-select');
+  const templateSelect = elSelect('workspace-template-select');
   const viewModeToggle = el('workspace-view-mode-toggle');
   const cancelSectionBtn = el('btn-workspace-cancel-section');
   const forceApplyBtn = el('btn-workspace-force-apply');
@@ -603,11 +804,11 @@ export function initDocumentWorkspace() {
   const betaEngineBtn = el('btn-editor-engine-beta');
   const legacyEngineBtn = el('btn-editor-engine-legacy');
 
-  if (closeBtn) closeBtn.addEventListener('click', () => requestCloseWorkspace());
-  if (cancelBtn) cancelBtn.addEventListener('click', () => requestCloseWorkspace());
-  if (saveBtn) saveBtn.addEventListener('click', () => handleCommitSave());
+  if (closeBtn) closeBtn.addEventListener('click', () => { requestCloseWorkspace(); });
+  if (cancelBtn) cancelBtn.addEventListener('click', () => { requestCloseWorkspace(); });
+  if (saveBtn) saveBtn.addEventListener('click', () => { handleCommitSave(); });
   if (editRootBtn) editRootBtn.addEventListener('click', () => enterSectionEditor(null));
-  if (cancelSectionBtn) cancelSectionBtn.addEventListener('click', () => requestCancelSection());
+  if (cancelSectionBtn) cancelSectionBtn.addEventListener('click', () => { requestCancelSection(); });
   if (applySectionBtn) applySectionBtn.addEventListener('click', () => handleApplySection(false));
   if (forceApplyBtn) forceApplyBtn.addEventListener('click', () => handleApplySection(true));
 
@@ -619,25 +820,29 @@ export function initDocumentWorkspace() {
 
   if (copyDocBtn) {
     copyDocBtn.addEventListener('click', () => {
-      const textToCopy = workspaceMode === 'SECTION_EDITOR' && editorController
+      const textToCopy = wsState.phase === 'SECTION_EDITOR' && editorController
         ? editorController.getValue()
-        : rootText;
+        : wsState.rootText;
       if (navigator.clipboard && navigator.clipboard.writeText) {
         navigator.clipboard.writeText(textToCopy).catch(() => {});
       }
+      const capturedToken = wsState.sessionToken;
       copyDocBtn.textContent = '✅ Copied!';
       setTimeout(() => {
-        copyDocBtn.textContent = '📋 Copy';
+        if (isSessionTokenCurrent(wsState, capturedToken) && copyDocBtn.isConnected) {
+          copyDocBtn.textContent = '📋 Copy';
+        }
       }, 1500);
     });
   }
 
   if (viewModeToggle) {
     viewModeToggle.addEventListener('click', (e) => {
+      if (!(e.target instanceof Element)) return;
       const btn = e.target.closest('[data-mode]');
       if (!btn) return;
       const nextMode = btn.getAttribute('data-mode') === 'raw' ? 'raw' : 'rich';
-      viewerDisplayMode = nextMode;
+      transitionWorkspace({ type: 'SET_VIEWER_MODE', mode: nextMode });
       syncViewModeButtons();
       if (viewerController) {
         viewerController.setMode(nextMode);
@@ -648,10 +853,10 @@ export function initDocumentWorkspace() {
   if (templateSelect) {
     templateSelect.addEventListener('change', async () => {
       const nextKey = templateSelect.value;
-      const tpl = normalizedTemplates.find(t => t.key === nextKey);
+      const tpl = wsState.templates.find((t) => t.key === nextKey);
       if (!tpl) return;
 
-      if (dirty) {
+      if (isWorkspaceStateDirty(wsState)) {
         const outcome = await confirmDialog({
           title: 'Apply Template',
           message: 'Replace your current edits with the selected template?',
@@ -660,25 +865,30 @@ export function initDocumentWorkspace() {
           danger: true
         });
         if (outcome !== 'confirm') {
-          templateSelect.value = currentTemplateKey;
+          templateSelect.value = wsState.currentTemplateKey;
           return;
         }
       }
 
       const nextText = tpl.buildText();
-      currentTemplateKey = nextKey;
-      rootText = nextText;
-      initialRootText = nextText;
-      dirty = false;
-      enterDocumentViewer();
+      const nextFmt = resolveDocumentFormat(nextText, wsState.rootFormat);
+      transitionWorkspace({
+        type: 'APPLY_TEMPLATE',
+        templateKey: nextKey,
+        templateText: nextText,
+        rootFormat: nextFmt
+      });
+      renderDocumentViewer();
     });
   }
 
   if (formatBtn) {
     formatBtn.addEventListener('click', () => {
-      if (!editorController) return;
-      editorController.formatCode();
-      updateValidationUi(editorController.getValue());
+      if (!editorController || !isEffectiveFormatFormattable(editorController.getValue())) return;
+      const nextVal = editorController.formatCode();
+      transitionWorkspace({ type: 'UPDATE_SECTION_DRAFT', draft: nextVal });
+      syncFormatButtons(nextVal);
+      updateValidationUi(nextVal);
       syncDirtyBadge();
       updateDescriptorPill();
     });
@@ -686,14 +896,17 @@ export function initDocumentWorkspace() {
 
   if (minifyBtn) {
     minifyBtn.addEventListener('click', () => {
-      if (!editorController) return;
-      editorController.compactCode();
-      updateValidationUi(editorController.getValue());
+      if (!editorController || !isEffectiveFormatFormattable(editorController.getValue())) return;
+      const nextVal = editorController.compactCode();
+      transitionWorkspace({ type: 'UPDATE_SECTION_DRAFT', draft: nextVal });
+      syncFormatButtons(nextVal);
+      updateValidationUi(nextVal);
       syncDirtyBadge();
       updateDescriptorPill();
     });
   }
 
+  /** @param {string} engineName */
   const switchEngine = (engineName) => {
     setEditorEngine(engineName);
     if (editorController) {
@@ -708,8 +921,9 @@ export function initDocumentWorkspace() {
   const breadcrumbsEl = el('workspace-breadcrumbs');
   if (breadcrumbsEl) {
     breadcrumbsEl.addEventListener('click', (e) => {
+      if (!(e.target instanceof Element)) return;
       const rootCrumb = e.target.closest('[data-bc-root="true"]');
-      if (rootCrumb && workspaceMode === 'SECTION_EDITOR') {
+      if (rootCrumb && wsState.phase === 'SECTION_EDITOR') {
         requestCancelSection();
       }
     });
@@ -729,39 +943,64 @@ export function initDocumentWorkspace() {
 /**
  * Opens the unified Document Workspace modal.
  *
- * @param {!Object=} opts - Workspace options (title, text, format, editable, saveLabel, headers, bufferType, templates, defaultTemplateKey, initialSectionPath, startInEditor, mode, onCommit, onOpenOpenApi)
+ * @param {!WorkspaceOptions=} opts
+ * @returns {void}
  */
 export function openDocumentWorkspace(opts = {}) {
   initDocumentWorkspace();
   const modal = el('modal-document-workspace');
   if (!modal) return;
 
-  currentTitle = opts.title || 'Document Workspace';
-  rootText = opts.text != null ? String(opts.text) : '';
-  initialRootText = rootText;
-  rootFormat = resolveDocumentFormat(rootText, opts.format || null);
-  rootHeaders = opts.headers || null;
-  rootBufferType = opts.bufferType || null;
-  isEditable = Boolean(opts.editable);
-  currentSaveLabel = opts.saveLabel || '💾 Save';
+  const title = opts.title || 'Document Workspace';
+  const nextRootText = opts.text != null ? String(opts.text) : '';
+  const nextRootFormat = resolveDocumentFormat(nextRootText, opts.format || null);
+  const nextHeaders = opts.headers !== undefined ? opts.headers : null;
+  const nextBufferType = opts.bufferType || null;
+  const editable = Boolean(opts.editable);
+  const saveLabel = opts.saveLabel || '💾 Save';
+  const viewerMode = opts.mode === 'raw' ? 'raw' : 'rich';
+  const templates = normalizeTemplateList(opts.templates);
+  const defaultTemplateKey = (opts.defaultTemplateKey && templates.some((t) => t.key === opts.defaultTemplateKey))
+    ? opts.defaultTemplateKey
+    : (templates.length > 0 ? templates[0].key : '');
+
   onCommitCallback = typeof opts.onCommit === 'function' ? opts.onCommit : null;
   onOpenOpenApiCallback = typeof opts.onOpenOpenApi === 'function' ? opts.onOpenOpenApi : null;
-  viewerDisplayMode = opts.mode === 'raw' ? 'raw' : 'rich';
-  dirty = false;
-  saving = false;
 
-  normalizedTemplates = normalizeTemplateList(opts.templates);
-  const tplSelect = el('workspace-template-select');
+  const startInEditor = Boolean(opts.startInEditor) && editable;
+  const initialChain = (startInEditor && opts.initialSectionPath)
+    ? findNodeChainByPath(nextRootText, opts.initialSectionPath, nextHeaders)
+    : null;
+  const seed = startInEditor
+    ? resolveSectionEditorSeed(nextRootText, nextRootFormat, initialChain)
+    : { initialText: '', sectionFmt: nextRootFormat };
+
+  transitionWorkspace({
+    type: 'OPEN',
+    title,
+    rootText: nextRootText,
+    rootFormat: nextRootFormat,
+    rootHeaders: nextHeaders,
+    rootBufferType: nextBufferType,
+    isEditable: editable,
+    saveLabel,
+    viewerDisplayMode: viewerMode,
+    templates,
+    currentTemplateKey: defaultTemplateKey,
+    startInEditor,
+    activeSectionChain: initialChain,
+    sectionInitialText: seed.initialText,
+    sectionFormat: seed.sectionFmt
+  });
+
+  const tplSelect = elSelect('workspace-template-select');
   const openApiBtn = el('btn-workspace-open-openapi');
   if (tplSelect) {
-    tplSelect.innerHTML = normalizedTemplates
-      .map(t => `<option value="${escapeHtml(t.key)}">${escapeHtml(t.label)}</option>`)
+    tplSelect.innerHTML = wsState.templates
+      .map((t) => `<option value="${escapeHtml(t.key)}">${escapeHtml(t.label)}</option>`)
       .join('');
-    currentTemplateKey = (opts.defaultTemplateKey && normalizedTemplates.some(t => t.key === opts.defaultTemplateKey))
-      ? opts.defaultTemplateKey
-      : (normalizedTemplates[0]?.key || '');
-    if (currentTemplateKey) {
-      tplSelect.value = currentTemplateKey;
+    if (wsState.currentTemplateKey) {
+      tplSelect.value = wsState.currentTemplateKey;
     }
   }
   if (openApiBtn) {
@@ -770,7 +1009,7 @@ export function openDocumentWorkspace(opts = {}) {
 
   const titleEl = el('workspace-title');
   if (titleEl) {
-    titleEl.textContent = currentTitle;
+    titleEl.textContent = wsState.title;
   }
 
   if (!isModalOpen(state.modal, 'document-workspace')) {
@@ -779,20 +1018,17 @@ export function openDocumentWorkspace(opts = {}) {
   dispatch({
     type: 'SET_MODAL',
     modal: modalDocumentWorkspace(
-      currentTitle,
-      isEditable,
-      (opts.startInEditor && isEditable) ? 'SECTION_EDITOR' : 'DOCUMENT_VIEWER'
+      wsState.title,
+      wsState.isEditable,
+      wsState.phase === 'SECTION_EDITOR' ? 'SECTION_EDITOR' : 'DOCUMENT_VIEWER'
     )
   });
   modal.classList.remove('hidden');
 
-  if (opts.startInEditor && isEditable) {
-    const chain = opts.initialSectionPath
-      ? findNodeChainByPath(rootText, opts.initialSectionPath, rootHeaders)
-      : null;
-    enterSectionEditor(chain);
+  if (wsState.phase === 'SECTION_EDITOR') {
+    renderSectionEditor();
   } else {
-    enterDocumentViewer(opts.initialSectionPath || null);
+    renderDocumentViewer(opts.initialSectionPath || null);
   }
 }
 
@@ -800,7 +1036,7 @@ export function openDocumentWorkspace(opts = {}) {
  * Closes the Document Workspace modal.
  * If `force` is false and unsaved changes exist, prompts via confirmation dialog.
  *
- * @param {boolean} [force=false]
+ * @param {boolean=} force
  * @returns {boolean} True if closed synchronously
  */
 export function closeDocumentWorkspace(force = false) {
@@ -810,43 +1046,34 @@ export function closeDocumentWorkspace(force = false) {
     return false;
   }
 
-  destroyEditor();
-  destroyViewer();
-  dispatch({
-    type: 'SET_MODAL',
-    modal: (previousModal && previousModal.kind !== 'document-workspace')
-      ? previousModal
-      : modalClosed()
-  });
-  previousModal = modalClosed();
-  dirty = false;
-  saving = false;
-  activeSectionChain = null;
-  activeSectionInitialText = '';
-  onCommitCallback = null;
-  onOpenOpenApiCallback = null;
-
-  const modal = el('modal-document-workspace');
-  if (modal) modal.classList.add('hidden');
+  transitionWorkspace({ type: 'CLOSE' });
+  finalizeWorkspaceDomClose();
   return true;
 }
 
 /** @returns {boolean} */
 export function isWorkspaceOpen() {
-  return isModalOpen(state.modal, 'document-workspace');
+  return isModalOpen(state.modal, 'document-workspace') && isWorkspaceOpenState(wsState);
+}
+
+/** @returns {boolean} */
+export function isDocumentWorkspaceOpen() {
+  return isWorkspaceOpen();
 }
 
 /** @returns {boolean} */
 export function isWorkspaceDirty() {
   if (!isModalOpen(state.modal, 'document-workspace')) return false;
-  if (dirty) return true;
-  if (workspaceMode === 'SECTION_EDITOR' && editorController) {
-    return editorController.getValue() !== activeSectionInitialText;
+  if (wsState.phase === 'SECTION_EDITOR' && editorController) {
+    const latest = editorController.getValue();
+    if (latest !== wsState.sectionDraft) {
+      transitionWorkspace({ type: 'UPDATE_SECTION_DRAFT', draft: latest });
+    }
   }
-  return false;
+  return isWorkspaceStateDirty(wsState);
 }
 
 /** @returns {string} */
 export function getWorkspaceRootText() {
-  return rootText;
+  return wsState.rootText;
 }

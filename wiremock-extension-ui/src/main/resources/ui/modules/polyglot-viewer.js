@@ -6,6 +6,8 @@ import { escapeHtml } from './dom.js';
 import { detectCharset } from './charset-codec.js';
 import { formatPayload, highlightPayload } from './highlighter.js';
 import {
+  AstNode,
+  PolyglotSegment,
   buildPolyglotSegments,
   formatPayloadDescriptor,
   formatCasualBufferDescriptor
@@ -13,6 +15,57 @@ import {
 
 export { detectCharset, formatPayloadDescriptor, formatCasualBufferDescriptor };
 
+/**
+ * @typedef {{
+ *   formattedText: string,
+ *   format: string,
+ *   charset: string,
+ *   nodes: !Array<!AstNode>,
+ *   segments: !Array<!PolyglotSegment>,
+ *   nodeMap: !Map<string, !Array<!AstNode>>
+ * }}
+ */
+export let CollectedPolyglot;
+
+/**
+ * @typedef {{
+ *   text: string,
+ *   mode: string,
+ *   editable: boolean,
+ *   headers: (?Object<string, *>|string|!Array<string>)
+ * }}
+ */
+export let PolyglotViewerSnapshot;
+
+/**
+ * @typedef {{
+ *   text: (string|undefined),
+ *   mode: (string|undefined),
+ *   editable: (boolean|undefined),
+ *   showOpenWorkspace: (boolean|undefined),
+ *   maxDepth: (number|undefined),
+ *   headers: (?Object<string, *>|string|!Array<string>|undefined),
+ *   collapsedPaths: (!Array<string>|undefined),
+ *   onToggleCollapse: (?function(string, boolean): void|undefined),
+ *   onOpenWorkspace: (?function(!Array<!AstNode>, !PolyglotViewerSnapshot): void|undefined),
+ *   onEditSection: (?function(!Array<!AstNode>, !PolyglotViewerSnapshot): void|undefined)
+ * }}
+ */
+export let PolyglotViewerOptions;
+
+/**
+ * @typedef {{
+ *   update: function(!PolyglotViewerOptions=): void,
+ *   getText: function(): string,
+ *   getMode: function(): string,
+ *   setMode: function(string): void,
+ *   getCollapsedPaths: function(): !Array<string>,
+ *   destroy: function(): void
+ * }}
+ */
+export let PolyglotViewerController;
+
+/** @returns {void} */
 function ensureViewerStylesInjected() {
   if (typeof document === 'undefined' || !document.head) return;
   if (document.getElementById('wm-polyglot-viewer-styles')) return;
@@ -91,6 +144,12 @@ function ensureViewerStylesInjected() {
   document.head.appendChild(styleEl);
 }
 
+/**
+ * @param {!Array<!AstNode>} nodes
+ * @param {!Array<!AstNode>} parentChain
+ * @param {!Map<string, !Array<!AstNode>>} nodeMap
+ * @returns {void}
+ */
 function indexNodeChains(nodes, parentChain, nodeMap) {
   for (const node of nodes) {
     const chain = [...parentChain, node];
@@ -106,11 +165,12 @@ function indexNodeChains(nodes, parentChain, nodeMap) {
  *
  * @param {string} text
  * @param {number=} maxDepth
- * @param {(Object|string|!Array<string>|null)=} headers
- * @returns {{ formattedText: string, format: string, charset: string, nodes: !Array<!Object>, segments: !Array<!Object>, nodeMap: !Map<string, !Array<!Object>> }}
+ * @param {(?Object<string, *>|string|!Array<string>)=} headers
+ * @returns {!CollectedPolyglot}
  */
 export function collectSegmentsAndNodes(text, maxDepth = 5, headers = null) {
   const built = buildPolyglotSegments(text || '', maxDepth, headers);
+  /** @type {!Map<string, !Array<!AstNode>>} */
   const nodeMap = new Map();
   indexNodeChains(built.nodes, [], nodeMap);
   return {
@@ -123,8 +183,15 @@ export function collectSegmentsAndNodes(text, maxDepth = 5, headers = null) {
   };
 }
 
+/**
+ * @param {string} rawText
+ * @param {!Array<!AstNode>} childNodes
+ * @param {string} format
+ * @returns {!Array<!PolyglotSegment>}
+ */
 function sliceSegmentsDirectly(rawText, childNodes, format) {
   const sorted = [...childNodes].sort((a, b) => a.span.start - b.span.start);
+  /** @type {!Array<!PolyglotSegment>} */
   const segments = [];
   let cursor = 0;
   for (const child of sorted) {
@@ -141,12 +208,16 @@ function sliceSegmentsDirectly(rawText, childNodes, format) {
   return segments;
 }
 
+/**
+ * @param {!AstNode} node
+ * @returns {!Array<!PolyglotSegment>}
+ */
 function resolveChildDisplaySegments(node) {
   const displayStr = node.formattedValue || formatPayload(node.unescapedValue);
   const built = buildPolyglotSegments(displayStr, 1);
   if (built.nodes.length === node.children.length) {
     let childIdx = 0;
-    return built.segments.map(seg => {
+    return built.segments.map((seg) => {
       if (seg.type === 'embedded') {
         return { type: 'embedded', node: node.children[childIdx++] };
       }
@@ -156,7 +227,14 @@ function resolveChildDisplaySegments(node) {
   return sliceSegmentsDirectly(node.unescapedValue, node.children, node.format);
 }
 
-function renderNodeCardHtml(node, editable, showOpenWorkspace = true) {
+/**
+ * @param {!AstNode} node
+ * @param {boolean} editable
+ * @param {boolean=} showOpenWorkspace
+ * @param {?Set<string>=} collapsedSet
+ * @returns {string}
+ */
+function renderNodeCardHtml(node, editable, showOpenWorkspace = true, collapsedSet = null) {
   const sizeKb = (node.byteLength / 1024).toFixed(1);
   const badgeLabel = formatPayloadDescriptor({
     format: node.format,
@@ -164,6 +242,12 @@ function renderNodeCardHtml(node, editable, showOpenWorkspace = true) {
     charset: node.charset,
     sizeKb
   });
+
+  const isCollapsed = Boolean(collapsedSet && collapsedSet.has(node.path));
+  const blockClass = isCollapsed ? 'nested-payload-block collapsed' : 'nested-payload-block';
+  const bodyClass = isCollapsed ? 'nested-payload-body hidden' : 'nested-payload-body';
+  const toggleGlyph = isCollapsed ? '▸' : '▾';
+  const ariaExpanded = isCollapsed ? 'false' : 'true';
 
   const actionBtn = editable
     ? `<button type="button" class="btn btn-tiny btn-workspace-edit-section" data-node-id="${escapeHtml(node.id)}" title="Edit ${escapeHtml(node.path)}">✏️ Edit Section</button>`
@@ -174,15 +258,15 @@ function renderNodeCardHtml(node, editable, showOpenWorkspace = true) {
   let bodyHtml;
   if (Array.isArray(node.children) && node.children.length > 0) {
     const childSegments = resolveChildDisplaySegments(node);
-    bodyHtml = `<div class="polyglot-tree">${renderSegmentsHtml(childSegments, node.format, editable, showOpenWorkspace)}</div>`;
+    bodyHtml = `<div class="polyglot-tree">${renderSegmentsHtml(childSegments, node.format, editable, showOpenWorkspace, collapsedSet)}</div>`;
   } else {
     const displayText = node.formattedValue || formatPayload(node.unescapedValue);
     bodyHtml = `<pre class="nested-payload-code"><code>${highlightPayload(displayText, node.format)}</code></pre>`;
   }
 
-  return `<div class="nested-payload-block" data-node-id="${escapeHtml(node.id)}" data-node-path="${escapeHtml(node.path)}" data-format="${escapeHtml(node.format)}" data-encoding="${escapeHtml(node.encoding)}">`
+  return `<div class="${blockClass}" data-node-id="${escapeHtml(node.id)}" data-node-path="${escapeHtml(node.path)}" data-format="${escapeHtml(node.format)}" data-encoding="${escapeHtml(node.encoding)}">`
     + `<div class="nested-payload-header">`
-    + `<button type="button" class="btn btn-tiny btn-nested-toggle" data-node-id="${escapeHtml(node.id)}" aria-expanded="true" title="Collapse or expand">▾</button>`
+    + `<button type="button" class="btn btn-tiny btn-nested-toggle" data-node-id="${escapeHtml(node.id)}" aria-expanded="${ariaExpanded}" aria-label="Toggle section" title="Collapse or expand">${toggleGlyph}</button>`
     + `<span class="nested-payload-key" title="${escapeHtml(node.path)}">${escapeHtml(node.key || node.path)}</span>`
     + `<span class="preview-pill-badge nested-payload-badge" data-format="${escapeHtml(node.format)}" data-encoding="${escapeHtml(node.encoding)}">${escapeHtml(badgeLabel)}</span>`
     + `<span class="nested-payload-actions">`
@@ -190,29 +274,44 @@ function renderNodeCardHtml(node, editable, showOpenWorkspace = true) {
     + actionBtn
     + `</span>`
     + `</div>`
-    + `<div class="nested-payload-body">${bodyHtml}</div>`
+    + `<div class="${bodyClass}">${bodyHtml}</div>`
     + `</div>`;
 }
 
-function renderSegmentsHtml(segments, outerFormat, editable, showOpenWorkspace = true) {
+/**
+ * @param {!Array<!PolyglotSegment>} segments
+ * @param {string} outerFormat
+ * @param {boolean} editable
+ * @param {boolean=} showOpenWorkspace
+ * @param {?Set<string>=} collapsedSet
+ * @returns {string}
+ */
+function renderSegmentsHtml(segments, outerFormat, editable, showOpenWorkspace = true, collapsedSet = null) {
   let html = '';
   for (const seg of segments) {
     if (seg.type === 'code') {
-      html += `<span class="polyglot-code-seg">${highlightPayload(seg.text, seg.format || outerFormat)}</span>`;
+      html += `<span class="polyglot-code-seg">${highlightPayload(seg.text || '', seg.format || outerFormat)}</span>`;
     } else if (seg.type === 'embedded' && seg.node) {
-      html += renderNodeCardHtml(seg.node, editable, showOpenWorkspace);
+      html += renderNodeCardHtml(seg.node, editable, showOpenWorkspace, collapsedSet);
     }
   }
   return html;
 }
 
-function renderCollectedHtml(collected, editable, showOpenWorkspace = true) {
+/**
+ * @param {!CollectedPolyglot} collected
+ * @param {boolean} editable
+ * @param {boolean=} showOpenWorkspace
+ * @param {?Set<string>=} collapsedSet
+ * @returns {string}
+ */
+function renderCollectedHtml(collected, editable, showOpenWorkspace = true, collapsedSet = null) {
   const { formattedText, format, segments } = collected;
-  const hasEmbedded = segments.some(s => s.type === 'embedded');
+  const hasEmbedded = segments.some((s) => s.type === 'embedded');
   if (!hasEmbedded) {
     return `<pre class="polyglot-rich-pre code-block">${highlightPayload(formattedText, format)}</pre>`;
   }
-  return `<div class="polyglot-tree code-block">${renderSegmentsHtml(segments, format, editable, showOpenWorkspace)}</div>`;
+  return `<div class="polyglot-tree code-block">${renderSegmentsHtml(segments, format, editable, showOpenWorkspace, collapsedSet)}</div>`;
 }
 
 /**
@@ -220,16 +319,19 @@ function renderCollectedHtml(collected, editable, showOpenWorkspace = true) {
  * Read-only views never emit disabled Edit buttons.
  *
  * @param {string} text
- * @param {*=} options - Render options (mode, editable, showOpenWorkspace, maxDepth, headers)
+ * @param {!PolyglotViewerOptions=} options
  * @returns {string}
  */
 export function renderPolyglotTreeHtml(text, options = {}) {
-  const opts = options || {};
+  const opts = /** @type {!PolyglotViewerOptions} */ (options || {});
   const mode = opts.mode !== undefined ? opts.mode : 'rich';
   const editable = opts.editable !== undefined ? opts.editable : false;
   const showOpenWorkspace = opts.showOpenWorkspace !== undefined ? opts.showOpenWorkspace : true;
-  const maxDepth = opts['maxDepth'] !== undefined ? opts['maxDepth'] : 5;
+  const maxDepth = opts.maxDepth !== undefined ? opts.maxDepth : 5;
   const headers = opts.headers !== undefined ? opts.headers : null;
+  const collapsedSet = Array.isArray(opts.collapsedPaths) && opts.collapsedPaths.length > 0
+    ? new Set(opts.collapsedPaths)
+    : null;
   if (typeof text !== 'string' || !text.trim()) {
     return '<div class="muted-text text-sm">No payload</div>';
   }
@@ -241,38 +343,48 @@ export function renderPolyglotTreeHtml(text, options = {}) {
   }
 
   const collected = collectSegmentsAndNodes(text, maxDepth, headers);
-  return renderCollectedHtml(collected, Boolean(editable), showOpenWorkspace);
+  return renderCollectedHtml(collected, Boolean(editable), showOpenWorkspace, collapsedSet);
 }
 
 /**
  * Mounts an interactive foldable Polyglot Tree Viewer into `containerEl` with a single delegated click handler.
  *
  * @param {?Element} containerEl
- * @param {*=} options - Viewer options (text, mode, editable, showOpenWorkspace, maxDepth, headers, onOpenWorkspace, onEditSection)
- * @returns {?Object}
+ * @param {!PolyglotViewerOptions=} options
+ * @returns {?PolyglotViewerController}
  */
 export function mountPolyglotViewer(containerEl, options = {}) {
-  const opts = options || {};
+  const opts = /** @type {!PolyglotViewerOptions} */ (options || {});
   const text = opts.text !== undefined ? opts.text : '';
   const mode = opts.mode !== undefined ? opts.mode : 'rich';
   const editable = opts.editable !== undefined ? opts.editable : false;
   const showOpenWorkspace = opts.showOpenWorkspace !== undefined ? opts.showOpenWorkspace : true;
-  const maxDepth = opts['maxDepth'] !== undefined ? opts['maxDepth'] : 5;
+  const maxDepth = opts.maxDepth !== undefined ? opts.maxDepth : 5;
   const headers = opts.headers !== undefined ? opts.headers : null;
+  const onToggleCollapse = opts.onToggleCollapse !== undefined ? opts.onToggleCollapse : null;
   const onOpenWorkspace = opts.onOpenWorkspace !== undefined ? opts.onOpenWorkspace : null;
   const onEditSection = opts.onEditSection !== undefined ? opts.onEditSection : null;
   if (!containerEl) return null;
 
   ensureViewerStylesInjected();
 
+  /** @type {string} */
   let currentText = typeof text === 'string' ? text : String(text ?? '');
+  /** @type {string} */
   let currentMode = mode === 'raw' ? 'raw' : 'rich';
+  /** @type {boolean} */
   let currentEditable = Boolean(editable);
+  /** @type {boolean} */
   let currentShowOpenWorkspace = Boolean(showOpenWorkspace);
+  /** @type {(?Object<string, *>|string|!Array<string>)} */
   let currentHeaders = headers;
+  /** @type {!Set<string>} */
+  let collapsedSet = new Set(Array.isArray(opts.collapsedPaths) ? opts.collapsedPaths : []);
+  /** @type {!Map<string, !Array<!AstNode>>} */
   let currentNodeMap = new Map();
   let destroyed = false;
 
+  /** @returns {!PolyglotViewerSnapshot} */
   function getSnapshotState() {
     return {
       text: currentText,
@@ -282,6 +394,7 @@ export function mountPolyglotViewer(containerEl, options = {}) {
     };
   }
 
+  /** @returns {void} */
   function render() {
     if (destroyed) return;
     if (typeof currentText !== 'string' || !currentText.trim()) {
@@ -298,10 +411,13 @@ export function mountPolyglotViewer(containerEl, options = {}) {
 
     const collected = collectSegmentsAndNodes(currentText, maxDepth, currentHeaders);
     currentNodeMap = collected.nodeMap;
-    containerEl.innerHTML = renderCollectedHtml(collected, currentEditable, currentShowOpenWorkspace);
+    containerEl.innerHTML = renderCollectedHtml(collected, currentEditable, currentShowOpenWorkspace, collapsedSet);
   }
 
+  /** @param {!Event} e */
   const onClick = (e) => {
+    if (!(e.target instanceof Element)) return;
+
     const toggleBtn = e.target.closest('.btn-nested-toggle');
     if (toggleBtn && containerEl.contains(toggleBtn)) {
       e.stopPropagation();
@@ -312,6 +428,17 @@ export function mountPolyglotViewer(containerEl, options = {}) {
         if (body) body.classList.toggle('hidden', isCollapsed);
         toggleBtn.textContent = isCollapsed ? '▸' : '▾';
         toggleBtn.setAttribute('aria-expanded', String(!isCollapsed));
+        const nodePath = block.getAttribute('data-node-path') || '';
+        if (nodePath) {
+          if (isCollapsed) {
+            collapsedSet.add(nodePath);
+          } else {
+            collapsedSet.delete(nodePath);
+          }
+          if (typeof onToggleCollapse === 'function') {
+            onToggleCollapse(nodePath, isCollapsed);
+          }
+        }
       }
       return;
     }
@@ -319,7 +446,7 @@ export function mountPolyglotViewer(containerEl, options = {}) {
     const copyBtn = e.target.closest('.btn-nested-copy');
     if (copyBtn && containerEl.contains(copyBtn)) {
       e.stopPropagation();
-      const nodeId = copyBtn.getAttribute('data-node-id');
+      const nodeId = copyBtn.getAttribute('data-node-id') || '';
       const chain = currentNodeMap.get(nodeId);
       const node = chain && chain.length > 0 ? chain[chain.length - 1] : null;
       if (node) {
@@ -329,7 +456,7 @@ export function mountPolyglotViewer(containerEl, options = {}) {
         }
         copyBtn.textContent = '✅ Copied!';
         setTimeout(() => {
-          if (!destroyed) copyBtn.textContent = '📋 Copy';
+          if (!destroyed && copyBtn.isConnected) copyBtn.textContent = '📋 Copy';
         }, 1500);
       }
       return;
@@ -338,7 +465,7 @@ export function mountPolyglotViewer(containerEl, options = {}) {
     const openBtn = e.target.closest('.btn-nested-open-workspace');
     if (openBtn && containerEl.contains(openBtn)) {
       e.stopPropagation();
-      const nodeId = openBtn.getAttribute('data-node-id');
+      const nodeId = openBtn.getAttribute('data-node-id') || '';
       const chain = currentNodeMap.get(nodeId);
       if (chain && typeof onOpenWorkspace === 'function') {
         onOpenWorkspace(chain, getSnapshotState());
@@ -349,7 +476,7 @@ export function mountPolyglotViewer(containerEl, options = {}) {
     const editBtn = e.target.closest('.btn-workspace-edit-section');
     if (editBtn && containerEl.contains(editBtn)) {
       e.stopPropagation();
-      const nodeId = editBtn.getAttribute('data-node-id');
+      const nodeId = editBtn.getAttribute('data-node-id') || '';
       const chain = currentNodeMap.get(nodeId);
       if (chain && typeof onEditSection === 'function') {
         onEditSection(chain, getSnapshotState());
@@ -361,12 +488,15 @@ export function mountPolyglotViewer(containerEl, options = {}) {
   render();
 
   return {
-    update: (opts = {}) => {
+    update: (nextOpts = {}) => {
       if (destroyed) return;
-      if (opts.text !== undefined) currentText = typeof opts.text === 'string' ? opts.text : String(opts.text ?? '');
-      if (opts.mode !== undefined) currentMode = opts.mode === 'raw' ? 'raw' : 'rich';
-      if (opts.headers !== undefined) currentHeaders = opts.headers;
-      if (opts.editable !== undefined) currentEditable = Boolean(opts.editable);
+      if (nextOpts.text !== undefined) currentText = typeof nextOpts.text === 'string' ? nextOpts.text : String(nextOpts.text ?? '');
+      if (nextOpts.mode !== undefined) currentMode = nextOpts.mode === 'raw' ? 'raw' : 'rich';
+      if (nextOpts.headers !== undefined) currentHeaders = nextOpts.headers;
+      if (nextOpts.editable !== undefined) currentEditable = Boolean(nextOpts.editable);
+      if (Array.isArray(nextOpts.collapsedPaths)) {
+        collapsedSet = new Set(nextOpts.collapsedPaths);
+      }
       render();
     },
     getText: () => currentText,
@@ -376,6 +506,7 @@ export function mountPolyglotViewer(containerEl, options = {}) {
       currentMode = m === 'raw' ? 'raw' : 'rich';
       render();
     },
+    getCollapsedPaths: () => Array.from(collapsedSet),
     destroy: () => {
       if (destroyed) return;
       destroyed = true;

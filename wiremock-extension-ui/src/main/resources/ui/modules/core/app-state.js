@@ -247,11 +247,12 @@ export function modalClosed() {
  * @returns {!ModalState}
  */
 export function modalDocumentWorkspace(title = 'Document Workspace', editable = false, mode = 'DOCUMENT_VIEWER') {
+  const isEditable = Boolean(editable);
   return Object.freeze({
     kind: 'document-workspace',
     title: String(title || 'Document Workspace'),
-    editable: Boolean(editable),
-    mode: mode === 'SECTION_EDITOR' ? 'SECTION_EDITOR' : 'DOCUMENT_VIEWER'
+    editable: isEditable,
+    mode: (isEditable && mode === 'SECTION_EDITOR') ? 'SECTION_EDITOR' : 'DOCUMENT_VIEWER'
   });
 }
 

@@ -12,6 +12,81 @@ import {
   MAX_HIGHLIGHT_PAYLOAD_CHARS
 } from './highlighter.js';
 
+/**
+ * @typedef {{
+ *   value: (string|undefined),
+ *   format: (string|undefined),
+ *   readOnly: (boolean|undefined),
+ *   engine: (?string|undefined),
+ *   onChange: (?function(string): void|undefined),
+ *   onSaveShortcut: (?function(string): void|undefined)
+ * }}
+ */
+export let CodeEditorOptions;
+
+/**
+ * @typedef {{
+ *   getValue: function(): string,
+ *   setValue: function(string): void,
+ *   setFormat: function(string): void,
+ *   formatCode: function(): string,
+ *   compactCode: function(): string,
+ *   getEngine: function(): string,
+ *   setEngine: function(string): string,
+ *   focus: function(): void,
+ *   destroy: function(): void
+ * }}
+ */
+export let CodeEditorController;
+
+/**
+ * @typedef {{
+ *   getValue: function(): string,
+ *   setValue: function(string): void,
+ *   setFormat: function(string): void,
+ *   focus: function(): void,
+ *   destroy: function(): void
+ * }}
+ */
+let EditorAdapter;
+
+/**
+ * @typedef {{
+ *   onValueChanged: function(string): void,
+ *   onSaveShortcut: function(string): void
+ * }}
+ */
+let EditorHooks;
+
+/**
+ * @typedef {{
+ *   start: number,
+ *   end: number,
+ *   replacement: string,
+ *   nextStart: number,
+ *   nextEnd: number
+ * }}
+ */
+let TextEditPatch;
+
+/**
+ * @typedef {{
+ *   start: number,
+ *   end: number
+ * }}
+ */
+let SelectionOffsets;
+
+/**
+ * @typedef {{
+ *   container: !Element,
+ *   textNode: !Text,
+ *   rangesByType: !Map<string, !Array<!StaticRange>>
+ * }}
+ */
+let HighlightRegistryEntry;
+
+/** @const {!Array<string>} */
 const HIGHLIGHT_TOKEN_TYPES = [
   'key',
   'string',
@@ -25,10 +100,17 @@ const HIGHLIGHT_TOKEN_TYPES = [
   'comment'
 ];
 
+/** @type {string} */
 let defaultEngine = 'highlight-api';
+/** @type {number} */
 let nextInstanceId = 0;
 
-// Registry of mounted highlight-api instances so global CSS.highlights merges cleanly across editors
+/**
+ * Registry of mounted highlight-api instances so global CSS.highlights merges cleanly across editors.
+ * Detached entries are pruned automatically on sync.
+ *
+ * @const {!Map<number, !HighlightRegistryEntry>}
+ */
 const highlightRegistry = new Map();
 
 /**
@@ -66,6 +148,7 @@ export function setEditorEngine(engine) {
   return defaultEngine;
 }
 
+/** @returns {void} */
 function ensureHighlightStylesInjected() {
   if (typeof document === 'undefined' || !document.head) return;
   if (document.getElementById('wm-highlight-api-styles')) return;
@@ -129,16 +212,37 @@ function ensureHighlightStylesInjected() {
   document.head.appendChild(styleEl);
 }
 
+/**
+ * Prunes any highlight registry entries whose DOM container or text node is detached
+ * before rebuilding global `CSS.highlights`.
+ *
+ * @returns {void}
+ */
 function syncGlobalCssHighlights() {
   if (!isHighlightApiSupported()) return;
 
+  /** @type {!Array<number>} */
+  const staleIds = [];
+  highlightRegistry.forEach((entry, id) => {
+    if (!entry.container.isConnected || !entry.textNode.isConnected) {
+      staleIds.push(id);
+    }
+  });
+  for (let i = 0; i < staleIds.length; i++) {
+    highlightRegistry.delete(staleIds[i]);
+  }
+
   for (const type of HIGHLIGHT_TOKEN_TYPES) {
+    /** @type {!Array<!StaticRange>} */
     const merged = [];
-    for (const rangesByType of highlightRegistry.values()) {
-      const list = rangesByType.get(type);
+    for (const entry of highlightRegistry.values()) {
+      const list = entry.rangesByType.get(type);
       if (list && list.length > 0) {
         for (let i = 0; i < list.length; i++) {
-          merged.push(list[i]);
+          const range = list[i];
+          if (range.startContainer && range.startContainer.isConnected) {
+            merged.push(range);
+          }
         }
       }
     }
@@ -151,6 +255,13 @@ function syncGlobalCssHighlights() {
   }
 }
 
+/**
+ * @param {string} text
+ * @param {number} selStart
+ * @param {number} selEnd
+ * @param {boolean} isShift
+ * @returns {!TextEditPatch}
+ */
 function computeIndentEdit(text, selStart, selEnd, isShift) {
   const blockStart = text.lastIndexOf('\n', Math.max(0, selStart - 1)) + 1;
   const rawBlockEnd = text.indexOf('\n', selEnd);
@@ -180,6 +291,12 @@ function computeIndentEdit(text, selStart, selEnd, isShift) {
   return { start: blockStart, end: blockEnd, replacement, nextStart, nextEnd };
 }
 
+/**
+ * @param {string} text
+ * @param {number} selStart
+ * @param {number} selEnd
+ * @returns {!TextEditPatch}
+ */
 function computeEnterEdit(text, selStart, selEnd) {
   const lineStart = text.lastIndexOf('\n', Math.max(0, selStart - 1)) + 1;
   const linePrefix = text.slice(lineStart, selStart);
@@ -192,6 +309,14 @@ function computeEnterEdit(text, selStart, selEnd) {
   return { start: selStart, end: selEnd, replacement: insertion, nextStart: caret, nextEnd: caret };
 }
 
+/**
+ * @param {!HTMLElement} containerEl
+ * @param {string} initialValue
+ * @param {string} initialFormat
+ * @param {boolean} readOnly
+ * @param {!EditorHooks} hooks
+ * @returns {!EditorAdapter}
+ */
 function createHighlightApiAdapter(containerEl, initialValue, initialFormat, readOnly, hooks) {
   ensureHighlightStylesInjected();
 
@@ -208,6 +333,10 @@ function createHighlightApiAdapter(containerEl, initialValue, initialFormat, rea
   preEl.className = 'code-editor-pre';
   preEl.spellcheck = false;
   preEl.setAttribute('data-testid', 'code-editor-input');
+  preEl.setAttribute('role', 'textbox');
+  preEl.setAttribute('aria-multiline', 'true');
+  preEl.setAttribute('aria-label', 'Payload editor');
+  preEl.tabIndex = 0;
 
   let needsPlainTextPolyfill = false;
   if (readOnly) {
@@ -220,6 +349,7 @@ function createHighlightApiAdapter(containerEl, initialValue, initialFormat, rea
     }
   }
 
+  /** @type {!Text} */
   let textNode = document.createTextNode(initialValue);
   preEl.appendChild(textNode);
 
@@ -230,10 +360,15 @@ function createHighlightApiAdapter(containerEl, initialValue, initialFormat, rea
   let format = initialFormat;
   let lastLineCount = -1;
 
+  /**
+   * @param {string} val
+   * @returns {void}
+   */
   function updateGutter(val) {
     const lineCount = Math.max(1, val.split('\n').length);
     if (lineCount === lastLineCount) return;
     lastLineCount = lineCount;
+    /** @type {!Array<string>} */
     const nums = new Array(lineCount);
     for (let i = 0; i < lineCount; i++) {
       nums[i] = String(i + 1);
@@ -241,8 +376,13 @@ function createHighlightApiAdapter(containerEl, initialValue, initialFormat, rea
     gutterEl.textContent = nums.join('\n');
   }
 
+  /**
+   * @param {string} val
+   * @returns {void}
+   */
   function updateHighlights(val) {
     if (!isHighlightApiSupported()) return;
+    /** @type {!Map<string, !Array<!StaticRange>>} */
     const rangesByType = new Map();
     const resolvedFmt = (format === 'json' || format === 'xml') ? format : detectFormat(val);
     if (val.length <= MAX_HIGHLIGHT_PAYLOAD_CHARS && (resolvedFmt === 'json' || resolvedFmt === 'xml')) {
@@ -266,17 +406,25 @@ function createHighlightApiAdapter(containerEl, initialValue, initialFormat, rea
         }
       }
     }
-    highlightRegistry.set(instanceId, rangesByType);
+    highlightRegistry.set(instanceId, {
+      container: preEl,
+      textNode,
+      rangesByType
+    });
     syncGlobalCssHighlights();
   }
 
+  /**
+   * @param {!Node} node
+   * @returns {string}
+   */
   function extractPlainText(node) {
-    if (node.nodeType === 3) return node.data;
+    if (node.nodeType === 3) return /** @type {!Text} */ (node).data;
     let out = '';
     for (let i = 0; i < node.childNodes.length; i++) {
       const child = node.childNodes[i];
       if (child.nodeType === 3) {
-        out += child.data;
+        out += /** @type {!Text} */ (child).data;
       } else if (child.nodeName === 'BR') {
         out += '\n';
       } else {
@@ -289,6 +437,11 @@ function createHighlightApiAdapter(containerEl, initialValue, initialFormat, rea
     return out;
   }
 
+  /**
+   * @param {?Node} targetNode
+   * @param {number} targetOffset
+   * @returns {number}
+   */
   function resolveOffsetFromDom(targetNode, targetOffset) {
     if (targetNode === textNode) {
       return Math.min(textNode.length, Math.max(0, targetOffset));
@@ -296,10 +449,10 @@ function createHighlightApiAdapter(containerEl, initialValue, initialFormat, rea
     if (targetNode === preEl) {
       return targetOffset === 0 ? 0 : textNode.length;
     }
-    // Walk up or fallback
     return textNode.length;
   }
 
+  /** @returns {!SelectionOffsets} */
   function getSelectionOffsets() {
     const sel = typeof window !== 'undefined' && window.getSelection ? window.getSelection() : null;
     if (!sel || sel.rangeCount === 0) {
@@ -314,6 +467,11 @@ function createHighlightApiAdapter(containerEl, initialValue, initialFormat, rea
     return start <= end ? { start, end } : { start: end, end: start };
   }
 
+  /**
+   * @param {number} start
+   * @param {number} end
+   * @returns {void}
+   */
   function setSelectionOffsets(start, end) {
     const sel = typeof window !== 'undefined' && window.getSelection ? window.getSelection() : null;
     if (!sel) return;
@@ -327,9 +485,10 @@ function createHighlightApiAdapter(containerEl, initialValue, initialFormat, rea
     sel.addRange(range);
   }
 
+  /** @returns {void} */
   function normalizeTextNode() {
     if (preEl.childNodes.length === 1 && preEl.firstChild && preEl.firstChild.nodeType === 3) {
-      textNode = preEl.firstChild;
+      textNode = /** @type {!Text} */ (preEl.firstChild);
       return;
     }
     const plain = extractPlainText(preEl);
@@ -338,6 +497,14 @@ function createHighlightApiAdapter(containerEl, initialValue, initialFormat, rea
     setSelectionOffsets(plain.length, plain.length);
   }
 
+  /**
+   * @param {number} start
+   * @param {number} end
+   * @param {string} replacement
+   * @param {number} nextStart
+   * @param {number} nextEnd
+   * @returns {void}
+   */
   function spliceEdit(start, end, replacement, nextStart, nextEnd) {
     const prev = textNode.data;
     const next = prev.slice(0, start) + replacement + prev.slice(end);
@@ -348,10 +515,12 @@ function createHighlightApiAdapter(containerEl, initialValue, initialFormat, rea
     hooks.onValueChanged(next);
   }
 
+  /** @returns {void} */
   const onScroll = () => {
     gutterEl.scrollTop = preEl.scrollTop;
   };
 
+  /** @returns {void} */
   const onInput = () => {
     normalizeTextNode();
     const val = textNode.data;
@@ -360,10 +529,12 @@ function createHighlightApiAdapter(containerEl, initialValue, initialFormat, rea
     hooks.onValueChanged(val);
   };
 
-  const onKeyDown = (e) => {
+  /** @param {!Event} evt */
+  const onKeyDown = (evt) => {
+    const e = /** @type {!KeyboardEvent} */ (evt);
     if ((e.ctrlKey || e.metaKey) && (e.key === 's' || e.key === 'S')) {
       e.preventDefault();
-      hooks.onSaveShortcut?.(textNode.data);
+      hooks.onSaveShortcut(textNode.data);
       return;
     }
     if (readOnly) return;
@@ -388,16 +559,20 @@ function createHighlightApiAdapter(containerEl, initialValue, initialFormat, rea
     }
   };
 
-  const onPaste = (e) => {
+  /** @param {!Event} evt */
+  const onPaste = (evt) => {
     if (readOnly || !needsPlainTextPolyfill) return;
+    const e = /** @type {!ClipboardEvent} */ (evt);
     e.preventDefault();
     const pasteText = e.clipboardData ? e.clipboardData.getData('text/plain') : '';
     const { start, end } = getSelectionOffsets();
     spliceEdit(start, end, pasteText, start + pasteText.length, start + pasteText.length);
   };
 
-  const onBeforeInput = (e) => {
+  /** @param {!Event} evt */
+  const onBeforeInput = (evt) => {
     if (readOnly || !needsPlainTextPolyfill) return;
+    const e = /** @type {!InputEvent} */ (evt);
     if (e.inputType === 'insertFromPaste' || e.inputType === 'formatBold' || e.inputType === 'formatItalic') {
       e.preventDefault();
       if (e.inputType === 'insertFromPaste' && e.dataTransfer) {
@@ -450,6 +625,14 @@ function createHighlightApiAdapter(containerEl, initialValue, initialFormat, rea
   };
 }
 
+/**
+ * @param {!HTMLElement} containerEl
+ * @param {string} initialValue
+ * @param {string} initialFormat
+ * @param {boolean} readOnly
+ * @param {!EditorHooks} hooks
+ * @returns {!EditorAdapter}
+ */
 function createLegacyDualLayerAdapter(containerEl, initialValue, initialFormat, readOnly, hooks) {
   const wrapper = document.createElement('div');
   wrapper.className = 'dual-layer-editor-wrapper mode-rich';
@@ -465,6 +648,7 @@ function createLegacyDualLayerAdapter(containerEl, initialValue, initialFormat, 
   const textarea = document.createElement('textarea');
   textarea.className = 'dual-layer-input code-input';
   textarea.setAttribute('data-testid', 'code-editor-input');
+  textarea.setAttribute('aria-label', 'Payload editor');
   textarea.spellcheck = false;
   textarea.readOnly = Boolean(readOnly);
   textarea.value = initialValue;
@@ -475,11 +659,13 @@ function createLegacyDualLayerAdapter(containerEl, initialValue, initialFormat, 
 
   let format = initialFormat;
 
+  /** @returns {void} */
   function syncScroll() {
     backdrop.scrollTop = textarea.scrollTop;
     backdrop.scrollLeft = textarea.scrollLeft;
   }
 
+  /** @returns {void} */
   function updateBackdrop() {
     const val = textarea.value;
     if (val.length > MAX_HIGHLIGHT_PAYLOAD_CHARS) {
@@ -495,6 +681,14 @@ function createLegacyDualLayerAdapter(containerEl, initialValue, initialFormat, 
     syncScroll();
   }
 
+  /**
+   * @param {number} start
+   * @param {number} end
+   * @param {string} replacement
+   * @param {number} nextStart
+   * @param {number} nextEnd
+   * @returns {void}
+   */
   function applyTextareaEdit(start, end, replacement, nextStart, nextEnd) {
     const prev = textarea.value;
     const next = prev.slice(0, start) + replacement + prev.slice(end);
@@ -504,15 +698,18 @@ function createLegacyDualLayerAdapter(containerEl, initialValue, initialFormat, 
     hooks.onValueChanged(next);
   }
 
+  /** @returns {void} */
   const onInput = () => {
     updateBackdrop();
     hooks.onValueChanged(textarea.value);
   };
 
-  const onKeyDown = (e) => {
+  /** @param {!Event} evt */
+  const onKeyDown = (evt) => {
+    const e = /** @type {!KeyboardEvent} */ (evt);
     if ((e.ctrlKey || e.metaKey) && (e.key === 's' || e.key === 'S')) {
       e.preventDefault();
-      hooks.onSaveShortcut?.(textarea.value);
+      hooks.onSaveShortcut(textarea.value);
       return;
     }
     if (readOnly) return;
@@ -568,24 +765,30 @@ function createLegacyDualLayerAdapter(containerEl, initialValue, initialFormat, 
  * Mounts a unified syntax-highlighted code editor inside `containerEl`.
  * Supports hot-swapping between `'highlight-api'` and `'legacy-duallayer'` adapters while preserving buffer state.
  *
- * @param {!HTMLElement} containerEl
- * @param {!Object=} options - Editor options (value, format, readOnly, engine, onChange, onSaveShortcut)
- * @returns {?Object}
+ * @param {?HTMLElement} containerEl
+ * @param {!CodeEditorOptions=} options
+ * @returns {?CodeEditorController}
  */
-export function mountCodeEditor(containerEl, {
-  value = '',
-  format = 'json',
-  readOnly = false,
-  engine = null,
-  onChange = null,
-  onSaveShortcut = null
-} = {}) {
+export function mountCodeEditor(containerEl, options = {}) {
   if (!containerEl) return null;
+  const hostEl = /** @type {!HTMLElement} */ (containerEl);
+
+  const opts = /** @type {!CodeEditorOptions} */ (options || {});
+  const value = opts.value !== undefined ? opts.value : '';
+  const format = opts.format !== undefined ? opts.format : 'json';
+  const readOnly = Boolean(opts.readOnly);
+  const engine = opts.engine !== undefined ? opts.engine : null;
+  const onChange = opts.onChange !== undefined ? opts.onChange : null;
+  const onSaveShortcut = opts.onSaveShortcut !== undefined ? opts.onSaveShortcut : null;
 
   let currentValue = typeof value === 'string' ? value : String(value ?? '');
   let currentFormat = format || detectFormat(currentValue);
   let destroyed = false;
 
+  /**
+   * @param {string} requested
+   * @returns {string}
+   */
   function resolveEngine(requested) {
     const target = requested === 'legacy-duallayer' ? 'legacy-duallayer' : 'highlight-api';
     if (target === 'highlight-api' && !isHighlightApiSupported()) {
@@ -595,8 +798,10 @@ export function mountCodeEditor(containerEl, {
   }
 
   let activeEngine = resolveEngine(engine || defaultEngine);
+  /** @type {?EditorAdapter} */
   let adapter = null;
 
+  /** @type {!EditorHooks} */
   const hooks = {
     onValueChanged: (nextVal) => {
       currentValue = nextVal;
@@ -611,11 +816,15 @@ export function mountCodeEditor(containerEl, {
     }
   };
 
+  /**
+   * @param {string} targetEngine
+   * @returns {void}
+   */
   function mountAdapter(targetEngine) {
     activeEngine = resolveEngine(targetEngine);
     adapter = activeEngine === 'highlight-api'
-      ? createHighlightApiAdapter(containerEl, currentValue, currentFormat, readOnly, hooks)
-      : createLegacyDualLayerAdapter(containerEl, currentValue, currentFormat, readOnly, hooks);
+      ? createHighlightApiAdapter(hostEl, currentValue, currentFormat, readOnly, hooks)
+      : createLegacyDualLayerAdapter(hostEl, currentValue, currentFormat, readOnly, hooks);
   }
 
   mountAdapter(activeEngine);
@@ -623,17 +832,17 @@ export function mountCodeEditor(containerEl, {
   return {
     getValue: () => (adapter && !destroyed ? adapter.getValue() : currentValue),
     setValue: (text) => {
-      if (destroyed) return;
+      if (destroyed || !adapter) return;
       currentValue = typeof text === 'string' ? text : String(text ?? '');
       adapter.setValue(currentValue);
     },
     setFormat: (fmt) => {
-      if (destroyed) return;
+      if (destroyed || !adapter) return;
       currentFormat = fmt;
       adapter.setFormat(fmt);
     },
     formatCode: () => {
-      if (destroyed) return currentValue;
+      if (destroyed || !adapter) return currentValue;
       const latest = adapter.getValue();
       const formatted = formatPayload(latest);
       currentValue = formatted;
@@ -644,9 +853,9 @@ export function mountCodeEditor(containerEl, {
       return formatted;
     },
     compactCode: () => {
-      if (destroyed) return currentValue;
+      if (destroyed || !adapter) return currentValue;
       const latest = adapter.getValue();
-      const fmt = currentFormat || detectFormat(latest);
+      const fmt = (currentFormat && currentFormat !== 'text') ? currentFormat : detectFormat(latest);
       let compacted = latest;
       if (fmt === 'json') {
         try {
@@ -664,7 +873,7 @@ export function mountCodeEditor(containerEl, {
     },
     getEngine: () => activeEngine,
     setEngine: (nextEngine) => {
-      if (destroyed) return activeEngine;
+      if (destroyed || !adapter) return activeEngine;
       if (nextEngine !== 'highlight-api' && nextEngine !== 'legacy-duallayer') {
         throw new Error(`Invalid code editor engine: ${nextEngine}`);
       }

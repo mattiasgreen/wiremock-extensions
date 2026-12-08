@@ -25,11 +25,32 @@ export {
   getEffectiveTesterHeaders, LOCAL_HEADERS_KEY, LOCAL_HEADERS_ENABLED_KEY
 };
 
+/** @const {string} */
 const TESTER_HISTORY_KEY = 'wiremock_ui_tester_history';
+/** @const {string} */
 const TESTER_COLLAPSED_KEY = 'wiremock_ui_tester_history_collapsed';
-const getEl = (elemKey, id) => elements[elemKey] || (id ? document.getElementById(id) : null);
-const valOf = (k, id) => (getEl(k, id)?.value || '').trim();
-const setVal = (k, id, v) => { const el = getEl(k, id); if (el && v !== undefined && v !== null) el.value = String(v); };
+/**
+ * @param {string} elemKey
+ * @param {string=} id
+ * @returns {?HTMLElement}
+ */
+const getEl = (elemKey, id) => /** @type {?HTMLElement} */ (elements[elemKey] || (id ? document.getElementById(id) : null));
+/**
+ * @param {string} k
+ * @param {string=} id
+ * @returns {string}
+ */
+const valOf = (k, id) => {
+  const node = getEl(k, id);
+  return (node && typeof node['value'] === 'string' ? node['value'] : '').trim();
+};
+/**
+ * @param {string} k
+ * @param {string} id
+ * @param {*} v
+ * @returns {void}
+ */
+const setVal = (k, id, v) => { const el = getEl(k, id); if (el && v !== undefined && v !== null) el['value'] = String(v); };
 
 const PROTOCOL_ADAPTERS = {
   http: {
