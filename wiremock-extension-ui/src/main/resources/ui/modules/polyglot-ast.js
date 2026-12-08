@@ -18,14 +18,136 @@ import {
   validatePayload
 } from './highlighter.js';
 
+/** @typedef {string} */
+export let ContainerEncoding;
+
+/**
+ * @typedef {{
+ *   start: number,
+ *   end: number
+ * }}
+ */
+export let TextSpan;
+
+/**
+ * @typedef {{
+ *   tokenStart: number,
+ *   tokenEnd: number,
+ *   valueStart: number,
+ *   valueEnd: number,
+ *   rawValue: string,
+ *   path: string,
+ *   key: string
+ * }}
+ */
+export let JsonStringLiteral;
+
+/**
+ * @typedef {{
+ *   tagName: string,
+ *   path: string,
+ *   key: string,
+ *   encoding: ContainerEncoding,
+ *   span: !TextSpan,
+ *   rawValue: string,
+ *   unescapedValue: string
+ * }}
+ */
+export let XmlEmbeddedRegion;
+
+/**
+ * @typedef {{
+ *   id: string,
+ *   path: string,
+ *   parentPath: string,
+ *   key: string,
+ *   format: string,
+ *   encoding: ContainerEncoding,
+ *   charset: string,
+ *   span: !TextSpan,
+ *   rawValue: string,
+ *   unescapedValue: string,
+ *   formattedValue: string,
+ *   wireStyle: string,
+ *   byteLength: number,
+ *   children: !Array<!AstNode>
+ * }}
+ */
+export let AstNode;
+
+/**
+ * @typedef {{
+ *   type: string,
+ *   text: (string|undefined),
+ *   format: (string|undefined),
+ *   node: (!AstNode|undefined)
+ * }}
+ */
+export let PolyglotSegment;
+
+/**
+ * @typedef {{
+ *   wireStyleOverride: (?string|undefined),
+ *   parentPath: (?string|undefined),
+ *   forceInvalid: (boolean|undefined),
+ *   minifyOnSave: (boolean|undefined)
+ * }}
+ */
+export let SpliceOptions;
+
+/**
+ * @typedef {{
+ *   format: (string|undefined),
+ *   encoding: (?string|undefined),
+ *   charset: (string|undefined),
+ *   sizeKb: (string|number|null|undefined)
+ * }}
+ */
+export let PayloadDescriptorOptions;
+
+/**
+ * @typedef {{
+ *   text: (string|undefined),
+ *   payload: (string|undefined),
+ *   descriptor: (!AstNode|undefined),
+ *   targetNode: (!AstNode|undefined)
+ * }}
+ */
+export let LensStackFrame;
+
+/**
+ * @typedef {{
+ *   formattedText: string,
+ *   format: string,
+ *   charset: string,
+ *   nodes: !Array<!AstNode>,
+ *   segments: !Array<!PolyglotSegment>
+ * }}
+ */
+export let PolyglotDocument;
+
+/** @type {number} */
+const MAX_DEPTH = 64;
+
+/** @type {!Set<string>} */
+const FORBIDDEN_PATH_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+/**
+ * Maximum payload size (512 KB) for full AST/Base64 polyglot scanning in `buildPolyglotSegments`.
+ * Payloads exceeding this threshold return a single raw text segment safely.
+ * @type {number}
+ */
+export const MAX_POLYGLOT_SCAN_CHARS = 512 * 1024;
+
 /**
  * Formats a concise payload descriptor badge combining non-trivial container encoding,
  * syntax format, non-UTF-8 character encoding, and byte size.
  *
- * @param {!Object=} opts - Descriptor options (format, encoding, charset, sizeKb)
+ * @param {!PayloadDescriptorOptions=} opts - Descriptor options (format, encoding, charset, sizeKb)
  * @returns {string}
  */
 export function formatPayloadDescriptor({ format = 'TEXT', encoding = null, charset = 'UTF-8', sizeKb = null } = {}) {
+  /** @type {!Array<string>} */
   const parts = [];
   if (encoding) {
     const upperEnc = String(encoding).toUpperCase().trim();
@@ -59,8 +181,8 @@ export function formatPayloadDescriptor({ format = 'TEXT', encoding = null, char
  *
  * @param {string} bufferType
  * @param {string} syntaxFormat
- * @param {string|number} [sizeKb]
- * @param {string} [charset='UTF-8']
+ * @param {(string|number|null)=} sizeKb
+ * @param {string=} charset
  * @returns {string}
  */
 export function formatCasualBufferDescriptor(bufferType, syntaxFormat, sizeKb, charset = 'UTF-8') {
@@ -116,14 +238,16 @@ export function unescapeXmlEntities(str) {
  * `tokenStart` and `tokenEnd` include the surrounding double quotes; `valueStart`/`valueEnd` exclude them.
  *
  * @param {string} jsonText
- * @returns {!Array<{ tokenStart: number, tokenEnd: number, valueStart: number, valueEnd: number, rawValue: string, path: string, key: string }>}
+ * @returns {!Array<!JsonStringLiteral>}
  */
 export function scanJsonStringLiterals(jsonText) {
   if (typeof jsonText !== 'string' || !jsonText.trim()) return [];
+  /** @type {!Array<!JsonStringLiteral>} */
   const literals = [];
   const len = jsonText.length;
   let pos = 0;
 
+  /** @returns {void} */
   function skipWs() {
     while (pos < len) {
       const c = jsonText[pos];
@@ -132,6 +256,7 @@ export function scanJsonStringLiterals(jsonText) {
     }
   }
 
+  /** @returns {{ tokenStart: number, tokenEnd: number, valueStart: number, valueEnd: number, rawValue: string }} */
   function readStringToken() {
     if (jsonText[pos] !== '"') {
       throw new Error('Expected string');
@@ -146,7 +271,7 @@ export function scanJsonStringLiterals(jsonText) {
       } else if (c === '"') {
         pos++;
         const tokenEnd = pos;
-        const rawValue = JSON.parse(jsonText.slice(tokenStart, tokenEnd));
+        const rawValue = /** @type {string} */ (JSON.parse(jsonText.slice(tokenStart, tokenEnd)));
         return {
           tokenStart,
           tokenEnd,
@@ -161,6 +286,7 @@ export function scanJsonStringLiterals(jsonText) {
     throw new Error('Unterminated string');
   }
 
+  /** @returns {void} */
   function readLiteralOrNumber() {
     if (jsonText.startsWith('true', pos)) { pos += 4; return; }
     if (jsonText.startsWith('false', pos)) { pos += 5; return; }
@@ -188,6 +314,11 @@ export function scanJsonStringLiterals(jsonText) {
     }
   }
 
+  /**
+   * @param {string} parentPath
+   * @param {string} key
+   * @returns {string}
+   */
   function formatMemberPath(parentPath, key) {
     if (/^[a-zA-Z0-9_$-]+$/.test(key)) {
       return `${parentPath}.${key}`;
@@ -195,7 +326,16 @@ export function scanJsonStringLiterals(jsonText) {
     return `${parentPath}['${key.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}']`;
   }
 
-  function readValue(currentPath, currentKey) {
+  /**
+   * @param {string} currentPath
+   * @param {string} currentKey
+   * @param {number} depth
+   * @returns {void}
+   */
+  function readValue(currentPath, currentKey, depth) {
+    if (depth > MAX_DEPTH) {
+      throw new Error('Maximum JSON nesting depth exceeded');
+    }
     skipWs();
     if (pos >= len) throw new Error('Unexpected EOF');
     const c = jsonText[pos];
@@ -203,7 +343,11 @@ export function scanJsonStringLiterals(jsonText) {
       const tok = readStringToken();
       if (currentPath !== '$') {
         literals.push({
-          ...tok,
+          tokenStart: tok.tokenStart,
+          tokenEnd: tok.tokenEnd,
+          valueStart: tok.valueStart,
+          valueEnd: tok.valueEnd,
+          rawValue: tok.rawValue,
           path: currentPath,
           key: currentKey
         });
@@ -226,7 +370,7 @@ export function scanJsonStringLiterals(jsonText) {
           throw new Error('Expected :');
         }
         pos++;
-        readValue(formatMemberPath(currentPath, key), key);
+        readValue(formatMemberPath(currentPath, key), key, depth + 1);
         skipWs();
         if (pos < len && jsonText[pos] === ',') {
           pos++;
@@ -249,7 +393,7 @@ export function scanJsonStringLiterals(jsonText) {
       }
       let idx = 0;
       while (pos < len) {
-        readValue(`${currentPath}[${idx}]`, String(idx));
+        readValue(`${currentPath}[${idx}]`, String(idx), depth + 1);
         idx++;
         skipWs();
         if (pos < len && jsonText[pos] === ',') {
@@ -268,7 +412,7 @@ export function scanJsonStringLiterals(jsonText) {
   }
 
   try {
-    readValue('$', '');
+    readValue('$', '', 0);
     skipWs();
     if (pos !== len) return [];
     return literals;
@@ -277,7 +421,13 @@ export function scanJsonStringLiterals(jsonText) {
   }
 }
 
+/**
+ * @param {string} xmlText
+ * @param {number} startIdx
+ * @returns {number}
+ */
 function findTagEndOffset(xmlText, startIdx) {
+  /** @type {?string} */
   let quote = null;
   for (let i = startIdx; i < xmlText.length; i++) {
     const ch = xmlText[i];
@@ -300,10 +450,11 @@ function findTagEndOffset(xmlText, startIdx) {
  *
  * @param {string} xmlText
  * @param {string=} basePath
- * @returns {!Array<{ tagName: string, path: string, key: string, encoding: string, span: { start: number, end: number }, rawValue: string, unescapedValue: string }>}
+ * @returns {!Array<!XmlEmbeddedRegion>}
  */
 export function scanXmlEmbeddedRegions(xmlText, basePath = '$') {
   if (typeof xmlText !== 'string' || !xmlText.trim()) return [];
+  /** @type {!Array<!XmlEmbeddedRegion>} */
   const regions = [];
   const len = xmlText.length;
   let i = 0;
@@ -423,6 +574,10 @@ export function scanXmlEmbeddedRegions(xmlText, basePath = '$') {
   return regions;
 }
 
+/**
+ * @param {string} str
+ * @returns {boolean}
+ */
 function isPrintableText(str) {
   if (typeof str !== 'string' || !str) return false;
   for (let i = 0; i < str.length; i++) {
@@ -434,6 +589,10 @@ function isPrintableText(str) {
   return true;
 }
 
+/**
+ * @param {string} str
+ * @returns {boolean}
+ */
 function isMostlyAsciiText(str) {
   if (!str) return false;
   let asciiCount = 0;
@@ -446,6 +605,10 @@ function isMostlyAsciiText(str) {
   return (asciiCount / str.length) >= 0.9;
 }
 
+/**
+ * @param {string} str
+ * @returns {number}
+ */
 function utf8ByteLength(str) {
   if (!str) return 0;
   if (typeof TextEncoder !== 'undefined') {
@@ -457,11 +620,26 @@ function utf8ByteLength(str) {
   return str.length;
 }
 
+/**
+ * @param {number} depth
+ * @param {number} idx
+ * @param {number} spanStart
+ * @param {string} path
+ * @returns {string}
+ */
 function makeNodeId(depth, idx, spanStart, path) {
   const safePath = String(path || 'root').replace(/[^a-zA-Z0-9_.-]/g, '_');
   return `d${depth}_i${idx}_s${spanStart}_${safePath}`;
 }
 
+/**
+ * @param {!JsonStringLiteral} lit
+ * @param {number} maxDepth
+ * @param {number} currentDepth
+ * @param {string} basePath
+ * @param {number} idx
+ * @returns {?AstNode}
+ */
 function analyzeJsonStringLiteral(lit, maxDepth, currentDepth, basePath, idx) {
   const val = lit.rawValue;
   const trimmedVal = val.trim();
@@ -593,12 +771,13 @@ function analyzeJsonStringLiteral(lit, maxDepth, currentDepth, basePath, idx) {
  * @param {number=} maxDepth
  * @param {number=} currentDepth
  * @param {string=} basePath
- * @returns {!Array<!Object>}
+ * @returns {!Array<!AstNode>}
  */
 export function discoverEmbeddedPayloads(text, maxDepth = 5, currentDepth = 0, basePath = '$') {
   if (typeof text !== 'string' || currentDepth >= maxDepth) return [];
   if (!text.trim()) return [];
 
+  /** @type {!Array<!AstNode>} */
   const results = [];
   const outerFormat = detectFormat(text);
 
@@ -641,12 +820,17 @@ export function discoverEmbeddedPayloads(text, maxDepth = 5, currentDepth = 0, b
   return results;
 }
 
+/**
+ * @param {string} path
+ * @returns {!Array<(string|number)>}
+ */
 function parseJsonPathTokens(path) {
   if (!path || path === '$') return [];
   let clean = path;
   if (clean.startsWith('$.')) clean = clean.slice(2);
   else if (clean.startsWith('$')) clean = clean.slice(1);
 
+  /** @type {!Array<(string|number)>} */
   const tokens = [];
   let i = 0;
   while (i < clean.length) {
@@ -683,23 +867,42 @@ function parseJsonPathTokens(path) {
   return tokens;
 }
 
+/**
+ * @param {*} root
+ * @param {string} path
+ * @param {*} newValue
+ * @returns {*}
+ */
 function setJsonPathValue(root, path, newValue) {
   const tokens = parseJsonPathTokens(path);
   if (tokens.length === 0) return newValue;
 
-  let curr = root;
-  for (let i = 0; i < tokens.length - 1; i++) {
-    const t = tokens[i];
-    if (curr[t] === undefined || curr[t] === null || typeof curr[t] !== 'object') {
-      curr[t] = typeof tokens[i + 1] === 'number' ? [] : {};
+  for (const t of tokens) {
+    if (typeof t === 'string' && FORBIDDEN_PATH_KEYS.has(t)) {
+      return root;
     }
-    curr = curr[t];
   }
 
-  curr[tokens[tokens.length - 1]] = newValue;
+  let curr = /** @type {!Object<(string|number), *>} */ (root);
+  for (let i = 0; i < tokens.length - 1; i++) {
+    const t = tokens[i];
+    const hasOwn = Object.prototype.hasOwnProperty.call(curr, t);
+    if (!hasOwn || curr[t] === undefined || curr[t] === null || typeof curr[t] !== 'object') {
+      curr[t] = typeof tokens[i + 1] === 'number' ? [] : {};
+    }
+    curr = /** @type {!Object<(string|number), *>} */ (curr[t]);
+  }
+
+  const lastKey = tokens[tokens.length - 1];
+  curr[lastKey] = newValue;
   return root;
 }
 
+/**
+ * @param {string} childPath
+ * @param {string} parentPath
+ * @returns {string}
+ */
 function getRelativeJsonPath(childPath, parentPath) {
   if (!childPath) return '';
   if (!parentPath || parentPath === '$') {
@@ -715,6 +918,12 @@ function getRelativeJsonPath(childPath, parentPath) {
   return childPath.startsWith('$.') ? childPath.slice(2) : childPath;
 }
 
+/**
+ * @param {string} editedUnescapedText
+ * @param {string} format
+ * @param {string} effectiveStyle
+ * @returns {string}
+ */
 function resolveWireText(editedUnescapedText, format, effectiveStyle) {
   if (format === 'kv' || format === 'text') {
     return editedUnescapedText;
@@ -734,6 +943,12 @@ function resolveWireText(editedUnescapedText, format, effectiveStyle) {
   return editedUnescapedText;
 }
 
+/**
+ * @param {string} wireText
+ * @param {!AstNode} node
+ * @param {boolean} isParentJson
+ * @returns {{ wireStringVal: string, encodedToken: string }}
+ */
 function encodeNodeWireToken(wireText, node, isParentJson) {
   const enc = node.encoding || 'JSON_STRING';
   if (enc === 'BASE64' || enc === 'BASE64_UTF8') {
@@ -764,9 +979,9 @@ function encodeNodeWireToken(wireText, node, isParentJson) {
  * Falls back to strict JSONPath traversal (never top-level key lookup) only when parentText was externally reformatted.
  *
  * @param {string} parentText
- * @param {!Object} node
+ * @param {!AstNode} node
  * @param {string} editedUnescapedText
- * @param {!Object=} options - Splice options (wireStyleOverride, parentPath)
+ * @param {!SpliceOptions=} options - Splice options (wireStyleOverride, parentPath)
  * @returns {string}
  */
 export function spliceEmbeddedPayloadEdit(parentText, node, editedUnescapedText, { wireStyleOverride = null, parentPath = null } = {}) {
@@ -838,9 +1053,9 @@ export function spliceEmbeddedPayloadEdit(parentText, node, editedUnescapedText,
  * up through all intermediate parents back to `rootText`.
  *
  * @param {string} rootText
- * @param {(!Array<!Object>|!Object)} nodePathChain
+ * @param {(!Array<!AstNode>|!AstNode)} nodePathChain
  * @param {string} editedLeafText
- * @param {!Object=} options
+ * @param {!SpliceOptions=} options
  * @returns {string}
  */
 export function applyNestedPathEdit(rootText, nodePathChain, editedLeafText, options = {}) {
@@ -852,6 +1067,7 @@ export function applyNestedPathEdit(rootText, nodePathChain, editedLeafText, opt
     const node = chain[i];
     const parentText = i === 0 ? rootText : chain[i - 1].unescapedValue;
     const isLeaf = i === chain.length - 1;
+    /** @type {!SpliceOptions} */
     const stepOpts = isLeaf
       ? options
       : { parentPath: i > 0 ? chain[i - 1].path : '$' };
@@ -864,10 +1080,10 @@ export function applyNestedPathEdit(rootText, nodePathChain, editedLeafText, opt
  * Applies edited text of a single child node back into its parent container text with optional validation.
  *
  * @param {string} parentText
- * @param {!Object} nodeDescriptor
+ * @param {!AstNode} nodeDescriptor
  * @param {string} editedChildText
- * @param {!Object=} options
- * @param {?Object=} parentDescriptor
+ * @param {!SpliceOptions=} options
+ * @param {?AstNode=} parentDescriptor
  * @returns {string}
  */
 export function applyNestedPayloadEdit(parentText, nodeDescriptor, editedChildText, options = {}, parentDescriptor = null) {
@@ -881,7 +1097,7 @@ export function applyNestedPayloadEdit(parentText, nodeDescriptor, editedChildTe
   }
 
   let wireStyleOverride = options.wireStyleOverride || null;
-  if (!wireStyleOverride && options['minifyOnSave'] === true) {
+  if (!wireStyleOverride && options.minifyOnSave === true) {
     wireStyleOverride = 'compact';
   }
 
@@ -894,9 +1110,9 @@ export function applyNestedPayloadEdit(parentText, nodeDescriptor, editedChildTe
 /**
  * Cascades edits from a legacy lens stack frame list up to root wire text.
  *
- * @param {!Array<!Object>} stackFrames
+ * @param {!Array<!LensStackFrame>} stackFrames
  * @param {string} deepestEditedText
- * @param {!Object=} options
+ * @param {!SpliceOptions=} options
  * @returns {string}
  */
 export function cascadeLensStackToRoot(stackFrames, deepestEditedText, options = {}) {
@@ -907,9 +1123,10 @@ export function cascadeLensStackToRoot(stackFrames, deepestEditedText, options =
   for (let i = stackFrames.length - 1; i > 0; i--) {
     const childFrame = stackFrames[i];
     const parentFrame = stackFrames[i - 1];
-    const parentText = parentFrame.text !== undefined ? parentFrame.text : parentFrame.payload;
+    const parentText = parentFrame.text !== undefined ? parentFrame.text : (parentFrame.payload || '');
     const descriptor = childFrame.descriptor || childFrame.targetNode;
-    const parentDescriptor = parentFrame.descriptor || parentFrame.targetNode;
+    const parentDescriptor = parentFrame.descriptor || parentFrame.targetNode || null;
+    if (!descriptor) continue;
     currentText = applyNestedPayloadEdit(
       parentText,
       descriptor,
@@ -927,15 +1144,27 @@ export function cascadeLensStackToRoot(stackFrames, deepestEditedText, options =
 /**
  * Formats input text, discovers embedded payloads directly against that formatted text,
  * filters any overlapping spans, and slices into ordered code/embedded segments with zero placeholders.
+ * Payloads exceeding MAX_POLYGLOT_SCAN_CHARS return a single raw text segment safely.
  *
  * @param {string} text
  * @param {number=} maxDepth
- * @param {(Object|string|!Array<string>|null)=} headers
- * @returns {{ formattedText: string, format: string, charset: string, nodes: !Array<!Object>, segments: !Array<!Object> }}
+ * @param {(!Object<string, *>|string|!Array<string>|null)=} headers
+ * @returns {!PolyglotDocument}
  */
 export function buildPolyglotSegments(text, maxDepth = 5, headers = null) {
   if (typeof text !== 'string' || !text) {
     return { formattedText: '', format: 'text', charset: 'UTF-8', nodes: [], segments: [] };
+  }
+
+  if (text.length > MAX_POLYGLOT_SCAN_CHARS) {
+    const charset = detectCharset(text.slice(0, 512), headers);
+    return {
+      formattedText: text,
+      format: 'text',
+      charset,
+      nodes: [],
+      segments: [{ type: 'code', text, format: 'text' }]
+    };
   }
 
   const formattedText = formatPayload(text);
@@ -946,6 +1175,7 @@ export function buildPolyglotSegments(text, maxDepth = 5, headers = null) {
     : [];
 
   const sorted = [...rawNodes].sort((a, b) => a.span.start - b.span.start);
+  /** @type {!Array<!AstNode>} */
   const nodes = [];
   let lastEnd = 0;
   for (const node of sorted) {
@@ -954,6 +1184,7 @@ export function buildPolyglotSegments(text, maxDepth = 5, headers = null) {
     lastEnd = node.span.end;
   }
 
+  /** @type {!Array<!PolyglotSegment>} */
   const segments = [];
   let cursor = 0;
   for (const node of nodes) {

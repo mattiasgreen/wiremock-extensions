@@ -7,19 +7,46 @@ import { parsePseudoJson, formatPseudoJson } from './pseudo-json.js';
 
 export { parsePseudoJson, formatPseudoJson };
 
+/** @typedef {string} */
+export let PayloadFormat;
+
+/**
+ * @typedef {{
+ *   valid: boolean,
+ *   errorMessage: (string|undefined)
+ * }}
+ */
+export let ValidationResult;
+
+/**
+ * @typedef {{
+ *   type: string,
+ *   start: number,
+ *   end: number
+ * }}
+ */
+export let TokenSpan;
+
 /**
  * Maximum character length of a payload to highlight with CSS Highlight ranges or legacy backdrop check.
  * Payloads exceeding this threshold (50 KB) degrade cleanly to plain escaped text.
+ * @type {number}
  */
 export const MAX_HIGHLIGHT_PAYLOAD_CHARS = 50 * 1024;
 
 /**
  * Maximum character length for HTML &lt;span&gt;-based highlighting in read-only viewers.
  * Caps DOM span expansion (16 KB) so multi-viewer tabs (Request/Sent/Response) stay well under DOM budgets.
+ * @type {number}
  */
 export const MAX_DOM_SPAN_HIGHLIGHT_CHARS = 16 * 1024;
 
+/**
+ * @param {string} trimmed
+ * @returns {boolean}
+ */
 function isBalancedXmlFallback(trimmed) {
+  /** @type {!Array<string>} */
   const stack = [];
   let i = 0;
   const len = trimmed.length;
@@ -68,7 +95,13 @@ function isBalancedXmlFallback(trimmed) {
   return stack.length === 0;
 }
 
+/**
+ * @param {string} str
+ * @param {number} startIdx
+ * @returns {number}
+ */
 function findXmlTagClose(str, startIdx) {
+  /** @type {?string} */
   let quote = null;
   for (let i = startIdx; i < str.length; i++) {
     const c = str[i];
@@ -89,7 +122,7 @@ function findXmlTagClose(str, startIdx) {
  * Detects whether an input string is JSON, XML, KV pseudo-JSON, or plain text.
  *
  * @param {*} input
- * @returns {string}
+ * @returns {PayloadFormat}
  */
 export function detectFormat(input) {
   if (input === null || input === undefined) return 'text';
@@ -141,8 +174,8 @@ export function detectFormat(input) {
  * Validates payload syntax for JSON, XML, or KV.
  *
  * @param {string} text
- * @param {string} format
- * @returns {{ valid: boolean, errorMessage: (string|undefined) }}
+ * @param {PayloadFormat} format
+ * @returns {!ValidationResult}
  */
 export function validatePayload(text, format) {
   if (typeof text !== 'string') {
@@ -202,8 +235,8 @@ export function validatePayload(text, format) {
  * Returns empty array if text is empty, exceeds MAX_HIGHLIGHT_PAYLOAD_CHARS, or format is unsupported.
  *
  * @param {string} text
- * @param {string} format
- * @returns {!Array<{ type: string, start: number, end: number }>}
+ * @param {PayloadFormat} format
+ * @returns {!Array<!TokenSpan>}
  */
 export function tokenizeOffsets(text, format) {
   if (!text || typeof text !== 'string' || text.length > MAX_HIGHLIGHT_PAYLOAD_CHARS) {
@@ -219,7 +252,12 @@ export function tokenizeOffsets(text, format) {
   return tokenizeXmlOffsets(text);
 }
 
+/**
+ * @param {string} text
+ * @returns {!Array<!TokenSpan>}
+ */
 function tokenizeJsonOffsets(text) {
+  /** @type {!Array<!TokenSpan>} */
   const tokens = [];
   const len = text.length;
   let i = 0;
@@ -311,6 +349,10 @@ function tokenizeJsonOffsets(text) {
   return tokens;
 }
 
+/**
+ * @param {string} ch
+ * @returns {boolean}
+ */
 function isXmlNameChar(ch) {
   return (ch >= 'a' && ch <= 'z')
     || (ch >= 'A' && ch <= 'Z')
@@ -318,7 +360,12 @@ function isXmlNameChar(ch) {
     || ch === '_' || ch === '-' || ch === ':' || ch === '.';
 }
 
+/**
+ * @param {string} text
+ * @returns {!Array<!TokenSpan>}
+ */
 function tokenizeXmlOffsets(text) {
+  /** @type {!Array<!TokenSpan>} */
   const tokens = [];
   const len = text.length;
   let i = 0;
@@ -455,6 +502,7 @@ function tokenizeXmlOffsets(text) {
   return tokens;
 }
 
+/** @type {!Object<string, string>} */
 const JSON_CLASS_MAP = {
   key: 'json-key',
   string: 'json-string',
@@ -532,8 +580,126 @@ export function highlightJson(input, forceJson = false) {
 }
 
 /**
+ * Quote-aware XML tokenizer for formatting and minifying.
+ * Keeps quoted attribute values (including `>` inside quotes), comments, prologs,
+ * declarations, and CDATA sections intact as single tokens.
+ *
+ * @param {string} xmlStr
+ * @returns {!Array<string>}
+ */
+function tokenizeXmlForFormat(xmlStr) {
+  /** @type {!Array<string>} */
+  const tokens = [];
+  const len = xmlStr.length;
+  let i = 0;
+
+  while (i < len) {
+    const lt = xmlStr.indexOf('<', i);
+    if (lt < 0) {
+      tokens.push(xmlStr.slice(i));
+      break;
+    }
+    if (lt > i) {
+      tokens.push(xmlStr.slice(i, lt));
+      i = lt;
+    }
+
+    if (xmlStr.startsWith('<!--', i)) {
+      const end = xmlStr.indexOf('-->', i + 4);
+      const next = end >= 0 ? end + 3 : len;
+      tokens.push(xmlStr.slice(i, next));
+      i = next;
+      continue;
+    }
+    if (xmlStr.startsWith('<![CDATA[', i)) {
+      const end = xmlStr.indexOf(']]>', i + 9);
+      const next = end >= 0 ? end + 3 : len;
+      tokens.push(xmlStr.slice(i, next));
+      i = next;
+      continue;
+    }
+    if (xmlStr.startsWith('<?', i)) {
+      const end = xmlStr.indexOf('?>', i + 2);
+      const next = end >= 0 ? end + 2 : len;
+      tokens.push(xmlStr.slice(i, next));
+      i = next;
+      continue;
+    }
+    if (xmlStr.startsWith('<!', i)) {
+      const end = findXmlTagClose(xmlStr, i + 2);
+      const next = end >= 0 ? end + 1 : len;
+      tokens.push(xmlStr.slice(i, next));
+      i = next;
+      continue;
+    }
+
+    const gt = findXmlTagClose(xmlStr, i + 1);
+    if (gt >= 0) {
+      tokens.push(xmlStr.slice(i, gt + 1));
+      i = gt + 1;
+    } else {
+      tokens.push(xmlStr.slice(i));
+      i = len;
+    }
+  }
+
+  return tokens;
+}
+
+/**
+ * Compacts inter-attribute whitespace inside a single XML tag token while
+ * preserving all characters inside quoted attribute values verbatim.
+ *
+ * @param {string} tagToken
+ * @returns {string}
+ */
+function compactXmlTag(tagToken) {
+  let out = '';
+  /** @type {?string} */
+  let quote = null;
+  let pendingSpace = false;
+
+  for (let i = 0; i < tagToken.length; i++) {
+    const ch = tagToken[i];
+    if (quote) {
+      out += ch;
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      if (pendingSpace) {
+        out += ' ';
+        pendingSpace = false;
+      }
+      quote = ch;
+      out += ch;
+      continue;
+    }
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+      if (out.length > 0 && out[out.length - 1] !== '<' && !out.endsWith('</')) {
+        pendingSpace = true;
+      }
+      continue;
+    }
+    if (ch === '>' || (ch === '/' && i + 1 < tagToken.length && tagToken[i + 1] === '>')) {
+      pendingSpace = false;
+      out += ch;
+      continue;
+    }
+    if (pendingSpace) {
+      out += ' ';
+      pendingSpace = false;
+    }
+    out += ch;
+  }
+
+  return out;
+}
+
+/**
  * Pretty-prints an XML string with indentation.
- * Correctly preserves prologs, CDATA sections, comments, and inline text elements.
+ * Correctly preserves prologs, CDATA sections, comments, quoted attributes containing `>`,
+ * and inline text elements.
  *
  * @param {string} xmlStr
  * @param {string=} indent
@@ -545,7 +711,7 @@ export function formatXml(xmlStr, indent = '  ') {
   let formatted = '';
   let depth = 0;
 
-  const tokens = trimmed.split(/(<!\[CDATA\[[\s\S]*?\]\]>|<!--[\s\S]*?-->|<\?[^?]*\?>|<\/?[^>]+>)/g);
+  const tokens = tokenizeXmlForFormat(trimmed);
 
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i];
@@ -553,7 +719,7 @@ export function formatXml(xmlStr, indent = '  ') {
     const tTrim = token.trim();
     if (!tTrim) continue;
 
-    if (tTrim.startsWith('<!--') || tTrim.startsWith('<?') || tTrim.startsWith('<![CDATA[')) {
+    if (tTrim.startsWith('<!--') || tTrim.startsWith('<?') || tTrim.startsWith('<![CDATA[') || tTrim.startsWith('<!')) {
       formatted += (formatted ? '\n' : '') + indent.repeat(depth) + tTrim;
     } else if (tTrim.startsWith('</')) {
       depth = Math.max(0, depth - 1);
@@ -589,28 +755,36 @@ export function formatXml(xmlStr, indent = '  ') {
 }
 
 /**
- * Compacts/minifies an XML string by removing whitespace between tags,
- * while safely preserving CDATA sections intact.
+ * Compacts/minifies an XML string by removing inter-tag whitespace,
+ * while preserving text node whitespace, quoted attribute values, and CDATA sections verbatim.
  *
  * @param {string} xmlStr
  * @returns {string}
  */
 export function minifyXml(xmlStr) {
   if (typeof xmlStr !== 'string' || !xmlStr.trim()) return '';
-  const cdataParts = [];
-  let placeholderXml = xmlStr.replace(/<!\[CDATA\[[\s\S]*?\]\]>/g, match => {
-    cdataParts.push(match);
-    return `___XML_CDATA_${cdataParts.length - 1}___`;
-  });
+  const tokens = tokenizeXmlForFormat(xmlStr.trim());
+  let out = '';
 
-  placeholderXml = placeholderXml
-    .replace(/>\s+</g, '><')
-    .replace(/\s+/g, ' ')
-    .trim();
+  for (const token of tokens) {
+    if (!token) continue;
+    if (token.startsWith('<![CDATA[') || token.startsWith('<!--') || token.startsWith('<?') || token.startsWith('<!')) {
+      out += token;
+    } else if (token.startsWith('<')) {
+      out += compactXmlTag(token);
+    } else if (token.trim() !== '') {
+      out += token;
+    }
+  }
 
-  return placeholderXml.replace(/___XML_CDATA_(\d+)___/g, (_, idx) => cdataParts[parseInt(idx, 10)]);
+  return out;
 }
 
+/**
+ * @param {string} tagText
+ * @param {boolean} isClosing
+ * @returns {string}
+ */
 function renderXmlTagNameHtml(tagText, isClosing) {
   const prefixIdx = tagText.indexOf(':');
   if (prefixIdx > 0) {
@@ -738,6 +912,10 @@ export function highlightXml(xmlStr) {
   return html;
 }
 
+/**
+ * @param {string} kvStr
+ * @returns {string}
+ */
 function highlightKv(kvStr) {
   if (!kvStr || typeof kvStr !== 'string') return '';
   if (kvStr.length > MAX_DOM_SPAN_HIGHLIGHT_CHARS) {
@@ -747,6 +925,7 @@ function highlightKv(kvStr) {
   let html = '';
   let i = 0;
   let expectKey = false;
+  /** @type {!Array<string>} */
   const stack = [];
 
   while (i < len) {
@@ -855,7 +1034,9 @@ export function highlightPayload(input, format = null) {
     return highlightJson(input, format === 'json');
   }
   if (fmt === 'kv') {
-    const str = typeof input === 'string' ? input : formatPseudoJson(/** @type {(string|Object|Array)} */ (input));
+    const str = typeof input === 'string'
+      ? input
+      : formatPseudoJson(/** @type {(string|!Object<string, *>|!Array<*>|null)} */ (input));
     return highlightKv(str);
   }
   if (fmt === 'xml') {

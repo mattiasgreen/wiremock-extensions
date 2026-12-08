@@ -3,13 +3,19 @@
  * Preserves {key = value} KV notation without converting structures into JSON.
  */
 
+/** @type {number} */
+const MAX_DEPTH = 64;
+
+/** @type {!Set<string>} */
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 /**
  * Strict recursive-descent parser for Java Map.toString() and key-value pseudo-JSON.
  * Handles {key=val, nested={a=1, arr=[x, y]}} and {messages=null; deviations=[]}.
- * Returns null on empty, unbalanced, or invalid input.
+ * Returns null on empty, unbalanced, overly nested, or invalid input.
  *
  * @param {string} input
- * @returns {(Object|Array|null)}
+ * @returns {(!Object<string, *>|!Array<*>|null)}
  */
 export function parsePseudoJson(input) {
   if (typeof input !== 'string') return null;
@@ -22,10 +28,15 @@ export function parsePseudoJson(input) {
   let pos = 0;
   const len = str.length;
 
+  /** @returns {void} */
   function skipWhitespace() {
     while (pos < len && /\s/.test(str[pos])) pos++;
   }
 
+  /**
+   * @param {string} quote
+   * @returns {string}
+   */
   function parseQuoted(quote) {
     pos++; // skip opening quote
     let res = '';
@@ -66,6 +77,7 @@ export function parsePseudoJson(input) {
     throw new Error('Unterminated quoted string');
   }
 
+  /** @returns {{ key: string, quoted: boolean }} */
   function parseKey() {
     skipWhitespace();
     if (pos >= len) {
@@ -89,6 +101,10 @@ export function parsePseudoJson(input) {
     return { key, quoted: false };
   }
 
+  /**
+   * @param {string} raw
+   * @returns {(string|number|boolean|null)}
+   */
   function coerceScalar(raw) {
     if (raw === 'null') return null;
     if (raw === 'true') return true;
@@ -103,6 +119,10 @@ export function parsePseudoJson(input) {
     return raw;
   }
 
+  /**
+   * @param {boolean} allowEmpty
+   * @returns {(string|number|boolean|null)}
+   */
   function parseLiteral(allowEmpty) {
     const start = pos;
     while (pos < len) {
@@ -122,20 +142,33 @@ export function parsePseudoJson(input) {
     return coerceScalar(raw);
   }
 
-  function parseValue(allowEmptyLiteral = false) {
+  /**
+   * @param {boolean=} allowEmptyLiteral
+   * @param {number=} depth
+   * @returns {*}
+   */
+  function parseValue(allowEmptyLiteral = false, depth = 0) {
+    if (depth > MAX_DEPTH) {
+      throw new Error('Maximum nesting depth exceeded');
+    }
     skipWhitespace();
     if (pos >= len) {
       throw new Error('Unexpected end of input while reading value');
     }
     const c = str[pos];
-    if (c === '{') return parseObject();
-    if (c === '[') return parseArray();
+    if (c === '{') return parseObject(depth);
+    if (c === '[') return parseArray(depth);
     if (c === '"' || c === "'") return parseQuoted(c);
     return parseLiteral(allowEmptyLiteral);
   }
 
-  function parseObject() {
+  /**
+   * @param {number} depth
+   * @returns {!Object<string, *>}
+   */
+  function parseObject(depth) {
     pos++; // skip '{'
+    /** @type {!Object<string, *>} */
     const obj = {};
     skipWhitespace();
     if (pos < len && str[pos] === '}') {
@@ -149,8 +182,15 @@ export function parsePseudoJson(input) {
         throw new Error('Expected = or : after key');
       }
       pos++; // skip '=' or ':'
-      const val = parseValue(true);
-      obj[key] = val;
+      const val = parseValue(true, depth + 1);
+      if (!FORBIDDEN_KEYS.has(key)) {
+        Object.defineProperty(obj, key, {
+          value: val,
+          enumerable: true,
+          writable: true,
+          configurable: true
+        });
+      }
       skipWhitespace();
       if (pos >= len) {
         throw new Error('Unterminated object');
@@ -172,8 +212,13 @@ export function parsePseudoJson(input) {
     throw new Error('Unterminated object');
   }
 
-  function parseArray() {
+  /**
+   * @param {number} depth
+   * @returns {!Array<*>}
+   */
+  function parseArray(depth) {
     pos++; // skip '['
+    /** @type {!Array<*>} */
     const arr = [];
     skipWhitespace();
     if (pos < len && str[pos] === ']') {
@@ -181,7 +226,7 @@ export function parsePseudoJson(input) {
       return arr;
     }
     while (pos < len) {
-      const item = parseValue(false);
+      const item = parseValue(false, depth + 1);
       arr.push(item);
       skipWhitespace();
       if (pos >= len) {
@@ -205,17 +250,23 @@ export function parsePseudoJson(input) {
   }
 
   try {
-    const parsed = parseValue(false);
+    const parsed = parseValue(false, 0);
     skipWhitespace();
     if (pos !== len) {
       return null;
     }
-    return (parsed && typeof parsed === 'object') ? parsed : null;
+    return (parsed && typeof parsed === 'object')
+      ? /** @type {(!Object<string, *>|!Array<*>)} */ (parsed)
+      : null;
   } catch (_) {
     return null;
   }
 }
 
+/**
+ * @param {string} key
+ * @returns {string}
+ */
 function formatPseudoKey(key) {
   if (/^[a-zA-Z0-9_.-]+$/.test(key)) {
     return key;
@@ -223,6 +274,10 @@ function formatPseudoKey(key) {
   return JSON.stringify(key);
 }
 
+/**
+ * @param {string} val
+ * @returns {string}
+ */
 function formatPseudoString(val) {
   if (val === '' || val === 'null' || val === 'true' || val === 'false') {
     return JSON.stringify(val);
@@ -236,10 +291,19 @@ function formatPseudoString(val) {
   return val;
 }
 
+/**
+ * @param {*} val
+ * @param {string} indentUnit
+ * @param {number} depth
+ * @returns {string}
+ */
 function formatPseudoValue(val, indentUnit, depth) {
   if (val === null || val === undefined) return 'null';
   if (typeof val === 'boolean' || typeof val === 'number') return String(val);
   if (typeof val === 'string') return formatPseudoString(val);
+  if (depth >= MAX_DEPTH) {
+    return Array.isArray(val) ? '[...]' : '{...}';
+  }
 
   if (Array.isArray(val)) {
     if (val.length === 0) return '[]';
@@ -249,12 +313,13 @@ function formatPseudoValue(val, indentUnit, depth) {
     return `[\n${items.join(',\n')}\n${closeIndent}]`;
   }
 
-  const entries = Object.entries(val);
-  if (entries.length === 0) return '{}';
+  const objVal = /** @type {!Object<string, *>} */ (val);
+  const keys = Object.keys(objVal);
+  if (keys.length === 0) return '{}';
   const childIndent = indentUnit.repeat(depth + 1);
   const closeIndent = indentUnit.repeat(depth);
-  const lines = entries.map(
-    ([k, v]) => `${childIndent}${formatPseudoKey(k)} = ${formatPseudoValue(v, indentUnit, depth + 1)}`
+  const lines = keys.map(
+    k => `${childIndent}${formatPseudoKey(k)} = ${formatPseudoValue(objVal[k], indentUnit, depth + 1)}`
   );
   return `{\n${lines.join(',\n')}\n${closeIndent}}`;
 }
@@ -263,7 +328,7 @@ function formatPseudoValue(val, indentUnit, depth) {
  * Formats a Java Map.toString() / KV pseudo-JSON structure for readable multi-line {key = value} display
  * without converting it into JSON.
  *
- * @param {(string|Object|Array)} input
+ * @param {(string|!Object<string, *>|!Array<*>|null)} input
  * @param {(number|string)=} indent
  * @returns {string}
  */
