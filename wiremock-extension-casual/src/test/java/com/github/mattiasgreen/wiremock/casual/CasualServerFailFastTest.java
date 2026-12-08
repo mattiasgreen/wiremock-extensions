@@ -1,8 +1,10 @@
 package com.github.mattiasgreen.wiremock.casual;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.netty.channel.embedded.EmbeddedChannel;
+import java.net.ServerSocket;
 import java.util.List;
 import java.util.UUID;
 import org.junit.jupiter.api.DisplayName;
@@ -65,5 +67,52 @@ class CasualServerFailFastTest {
         channel.pipeline().fireExceptionCaught(new RuntimeException("Simulated socket error"));
 
         assertThat(channel.isOpen()).isFalse();
+    }
+
+    @Test
+    @DisplayName("Should guard against double-start and transition ServerState cleanly on close")
+    void shouldGuardDoubleStartAndTransitionServerStateCleanly() throws Exception {
+        CasualServer server =
+                CasualServer.builder().port(0).serviceHandler(req -> null).build();
+        assertThat(server.getState()).isInstanceOf(CasualServer.ServerState.Stopped.class);
+        assertThat(server.isRunning()).isFalse();
+
+        try {
+            server.start();
+            assertThat(server.getState()).isInstanceOf(CasualServer.ServerState.Running.class);
+            assertThat(server.isRunning()).isTrue();
+            assertThat(server.getPort()).isPositive();
+
+            assertThatThrownBy(server::start)
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("already running");
+        } finally {
+            server.close();
+            // Idempotent second close must be safe
+            server.close();
+        }
+
+        assertThat(server.getState()).isInstanceOf(CasualServer.ServerState.Stopped.class);
+        assertThat(server.isRunning()).isFalse();
+    }
+
+    @Test
+    @DisplayName("Should clean up Netty resources and stay Stopped when bind fails")
+    void shouldCleanUpResourcesWhenBindFails() throws Exception {
+        try (ServerSocket occupied = new ServerSocket(0)) {
+            int busyPort = occupied.getLocalPort();
+            CasualServer server = CasualServer.builder()
+                    .port(busyPort)
+                    .serviceHandler(req -> null)
+                    .build();
+
+            assertThatThrownBy(server::start).isInstanceOf(Throwable.class);
+            assertThat(server.getState()).isInstanceOf(CasualServer.ServerState.Stopped.class);
+            assertThat(server.isRunning()).isFalse();
+
+            // close() after failed bind must remain safe
+            server.close();
+            assertThat(server.getState()).isInstanceOf(CasualServer.ServerState.Stopped.class);
+        }
     }
 }

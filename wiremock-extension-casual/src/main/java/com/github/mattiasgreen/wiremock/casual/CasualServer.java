@@ -1,6 +1,7 @@
 package com.github.mattiasgreen.wiremock.casual;
 
 import io.netty.bootstrap.ServerBootstrap;
+import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInitializer;
@@ -10,13 +11,19 @@ import io.netty.channel.SimpleChannelInboundHandler;
 import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.channel.socket.SocketChannel;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
+import io.netty.util.concurrent.Future;
 import java.net.InetSocketAddress;
 import java.util.Collections;
+import java.util.EnumMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
 import javax.transaction.xa.Xid;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -100,6 +107,31 @@ public class CasualServer implements AutoCloseable {
         CasualTransactionResourceRollbackReplyMessage rollback(CasualTransactionResourceRollbackRequestMessage request);
     }
 
+    private static final long SHUTDOWN_DRAIN_SECONDS = 2L;
+
+    /**
+     * Sealed lifecycle state for {@link CasualServer}, replacing scattered nullable fields.
+     */
+    public sealed interface ServerState permits ServerState.Stopped, ServerState.Running {
+
+        record Stopped() implements ServerState {}
+
+        record Running(
+                EventLoopGroup bossGroup,
+                EventLoopGroup workerGroup,
+                ExecutorService requestExecutor,
+                Channel channel,
+                int boundPort)
+                implements ServerState {
+            public Running {
+                Objects.requireNonNull(bossGroup, "bossGroup must not be null");
+                Objects.requireNonNull(workerGroup, "workerGroup must not be null");
+                Objects.requireNonNull(requestExecutor, "requestExecutor must not be null");
+                Objects.requireNonNull(channel, "channel must not be null");
+            }
+        }
+    }
+
     private final int port;
     private final UUID domainId;
     private final String domainName;
@@ -110,11 +142,7 @@ public class CasualServer implements AutoCloseable {
     private final QueueDiscoveryHandler queueDiscoveryHandler;
     private final int workerThreads;
 
-    private EventLoopGroup bossGroup;
-    private EventLoopGroup workerGroup;
-    private volatile ExecutorService requestExecutor;
-    private ChannelFuture channelFuture;
-    private volatile int boundPort;
+    private final AtomicReference<ServerState> state = new AtomicReference<>(new ServerState.Stopped());
 
     public CasualServer(
             int port,
@@ -252,12 +280,31 @@ public class CasualServer implements AutoCloseable {
     }
 
     public synchronized void start() throws InterruptedException {
-        bossGroup = new NioEventLoopGroup(1);
-        workerGroup = workerThreads > 0 ? new NioEventLoopGroup(workerThreads) : new NioEventLoopGroup();
-        requestExecutor = Executors.newVirtualThreadPerTaskExecutor();
+        if (state.get() instanceof ServerState.Running running) {
+            throw new IllegalStateException("CasualServer is already running on port " + running.boundPort());
+        }
 
+        EventLoopGroup bossGroup = new NioEventLoopGroup(1);
+        EventLoopGroup workerGroup = workerThreads > 0 ? new NioEventLoopGroup(workerThreads) : new NioEventLoopGroup();
+        ExecutorService requestExecutor = Executors.newVirtualThreadPerTaskExecutor();
+        Channel channel = null;
+        try {
+            ServerBootstrap bootstrap = createBootstrap(bossGroup, workerGroup);
+            ChannelFuture channelFuture = bootstrap.bind(port).sync();
+            channel = channelFuture.channel();
+            InetSocketAddress socketAddress = (InetSocketAddress) channel.localAddress();
+            int boundPort = socketAddress.getPort();
+            state.set(new ServerState.Running(bossGroup, workerGroup, requestExecutor, channel, boundPort));
+            LOG.info("CasualServer listening on TCP port {}", boundPort);
+        } catch (Throwable t) {
+            shutdownResources(channel, bossGroup, workerGroup, requestExecutor);
+            throw t;
+        }
+    }
+
+    private ServerBootstrap createBootstrap(EventLoopGroup bossGroup, EventLoopGroup workerGroup) {
         ServerBootstrap bootstrap = new ServerBootstrap();
-        bootstrap
+        return bootstrap
                 .group(bossGroup, workerGroup)
                 .channel(NioServerSocketChannel.class)
                 .childOption(ChannelOption.SO_KEEPALIVE, true)
@@ -271,41 +318,53 @@ public class CasualServer implements AutoCloseable {
                         ch.pipeline().addLast(new ServerInboundHandler(protocolHolder));
                     }
                 });
-
-        channelFuture = bootstrap.bind(port).sync();
-        InetSocketAddress socketAddress =
-                (InetSocketAddress) channelFuture.channel().localAddress();
-        this.boundPort = socketAddress.getPort();
-        LOG.info("CasualServer listening on TCP port {}", boundPort);
     }
 
-    public synchronized int getPort() {
-        return boundPort > 0 ? boundPort : port;
+    public ServerState getState() {
+        return state.get();
     }
 
-    public synchronized boolean isRunning() {
-        return channelFuture != null && channelFuture.channel().isOpen();
+    public int getPort() {
+        return state.get() instanceof ServerState.Running running ? running.boundPort() : port;
+    }
+
+    public boolean isRunning() {
+        return state.get() instanceof ServerState.Running running
+                && running.channel().isOpen();
     }
 
     @Override
     public synchronized void close() {
-        if (channelFuture != null) {
-            channelFuture.channel().close();
-            channelFuture = null;
+        ServerState previous = state.getAndSet(new ServerState.Stopped());
+        if (!(previous instanceof ServerState.Running running)) {
+            return;
         }
-        if (workerGroup != null) {
-            workerGroup.shutdownGracefully();
-            workerGroup = null;
-        }
-        if (bossGroup != null) {
-            bossGroup.shutdownGracefully();
-            bossGroup = null;
-        }
-        if (requestExecutor != null) {
-            requestExecutor.shutdownNow();
-            requestExecutor = null;
-        }
+        shutdownResources(running.channel(), running.bossGroup(), running.workerGroup(), running.requestExecutor());
         LOG.info("CasualServer stopped");
+    }
+
+    private static void shutdownResources(
+            Channel channel, EventLoopGroup bossGroup, EventLoopGroup workerGroup, ExecutorService requestExecutor) {
+        if (channel != null) {
+            channel.close().awaitUninterruptibly(SHUTDOWN_DRAIN_SECONDS, TimeUnit.SECONDS);
+        }
+        drainExecutor(requestExecutor);
+        Future<?> workerShutdown = workerGroup.shutdownGracefully(0, SHUTDOWN_DRAIN_SECONDS, TimeUnit.SECONDS);
+        Future<?> bossShutdown = bossGroup.shutdownGracefully(0, SHUTDOWN_DRAIN_SECONDS, TimeUnit.SECONDS);
+        workerShutdown.awaitUninterruptibly(SHUTDOWN_DRAIN_SECONDS, TimeUnit.SECONDS);
+        bossShutdown.awaitUninterruptibly(SHUTDOWN_DRAIN_SECONDS, TimeUnit.SECONDS);
+    }
+
+    private static void drainExecutor(ExecutorService executor) {
+        executor.shutdown();
+        try {
+            if (!executor.awaitTermination(SHUTDOWN_DRAIN_SECONDS, TimeUnit.SECONDS)) {
+                executor.shutdownNow();
+            }
+        } catch (InterruptedException e) {
+            executor.shutdownNow();
+            Thread.currentThread().interrupt();
+        }
     }
 
     public ServerInboundHandler createInboundHandler() {
@@ -319,6 +378,7 @@ public class CasualServer implements AutoCloseable {
     public class ServerInboundHandler extends SimpleChannelInboundHandler<CasualNWMessage<?>> {
 
         private final ProtocolVersionValueHolder protocolHolder;
+        private final Map<CasualNWMessageType, BiConsumer<ChannelHandlerContext, CasualNWMessage<?>>> frameHandlers;
 
         public ServerInboundHandler() {
             this(ProtocolVersionValueHolder.of());
@@ -326,13 +386,57 @@ public class CasualServer implements AutoCloseable {
 
         public ServerInboundHandler(ProtocolVersionValueHolder protocolHolder) {
             this.protocolHolder = Objects.requireNonNull(protocolHolder, "protocolHolder cannot be null");
+            this.frameHandlers = buildFrameHandlers();
+        }
+
+        @SuppressWarnings("unchecked")
+        private Map<CasualNWMessageType, BiConsumer<ChannelHandlerContext, CasualNWMessage<?>>> buildFrameHandlers() {
+            Map<CasualNWMessageType, BiConsumer<ChannelHandlerContext, CasualNWMessage<?>>> handlers =
+                    new EnumMap<>(CasualNWMessageType.class);
+            handlers.put(
+                    CasualNWMessageType.DOMAIN_CONNECT_REQUEST,
+                    (ctx, msg) -> handleDomainConnect(ctx, (CasualNWMessage<CasualDomainConnectRequestMessage>) msg));
+            handlers.put(
+                    CasualNWMessageType.DOMAIN_DISCOVERY_REQUEST,
+                    (ctx, msg) -> dispatch(
+                            ctx,
+                            () -> handleDomainDiscovery(
+                                    ctx, (CasualNWMessage<CasualDomainDiscoveryRequestMessage>) msg)));
+            BiConsumer<ChannelHandlerContext, CasualNWMessage<?>> serviceCallDispatcher = (ctx, msg) ->
+                    dispatch(ctx, () -> handleServiceCall(ctx, (CasualNWMessage<CasualServiceCallRequestMessage>) msg));
+            handlers.put(CasualNWMessageType.SERVICE_CALL_REQUEST, serviceCallDispatcher);
+            handlers.put(CasualNWMessageType.SERVICE_CALL_REQUEST_V_1_3, serviceCallDispatcher);
+            handlers.put(CasualNWMessageType.SERVICE_CALL_REQUEST_V_1_5, serviceCallDispatcher);
+            handlers.put(
+                    CasualNWMessageType.PREPARE_REQUEST,
+                    (ctx, msg) -> dispatch(
+                            ctx,
+                            () -> handlePrepare(
+                                    ctx, (CasualNWMessage<CasualTransactionResourcePrepareRequestMessage>) msg)));
+            handlers.put(
+                    CasualNWMessageType.COMMIT_REQUEST,
+                    (ctx, msg) -> dispatch(
+                            ctx,
+                            () -> handleCommit(
+                                    ctx, (CasualNWMessage<CasualTransactionResourceCommitRequestMessage>) msg)));
+            handlers.put(
+                    CasualNWMessageType.REQUEST_ROLLBACK,
+                    (ctx, msg) -> dispatch(
+                            ctx,
+                            () -> handleRollback(
+                                    ctx, (CasualNWMessage<CasualTransactionResourceRollbackRequestMessage>) msg)));
+            handlers.put(
+                    CasualNWMessageType.ENQUEUE_REQUEST,
+                    (ctx, msg) -> handleEnqueue(ctx, (CasualNWMessage<CasualEnqueueRequestMessage>) msg));
+            handlers.put(
+                    CasualNWMessageType.DEQUEUE_REQUEST,
+                    (ctx, msg) -> handleDequeue(ctx, (CasualNWMessage<CasualDequeueRequestMessage>) msg));
+            return handlers;
         }
 
         @Override
-        @SuppressWarnings("unchecked")
         public void channelRead0(ChannelHandlerContext ctx, CasualNWMessage<?> msg) {
             CasualNWMessageType type = msg.getType();
-
             if (LOG.isDebugEnabled()) {
                 LOG.debug(
                         "[CASUAL-SERVER-INBOUND] Received frame type={} correlationId={} from={}",
@@ -340,44 +444,19 @@ public class CasualServer implements AutoCloseable {
                         msg.getCorrelationId(),
                         ctx.channel().remoteAddress());
             }
-
-            if (type == CasualNWMessageType.DOMAIN_CONNECT_REQUEST) {
-                handleDomainConnect(ctx, (CasualNWMessage<CasualDomainConnectRequestMessage>) msg);
-            } else if (type == CasualNWMessageType.DOMAIN_DISCOVERY_REQUEST) {
-                dispatch(
-                        ctx,
-                        () -> handleDomainDiscovery(ctx, (CasualNWMessage<CasualDomainDiscoveryRequestMessage>) msg));
-            } else if (type == CasualNWMessageType.SERVICE_CALL_REQUEST
-                    || type == CasualNWMessageType.SERVICE_CALL_REQUEST_V_1_3
-                    || type == CasualNWMessageType.SERVICE_CALL_REQUEST_V_1_5) {
-                dispatch(ctx, () -> handleServiceCall(ctx, (CasualNWMessage<CasualServiceCallRequestMessage>) msg));
-            } else if (type == CasualNWMessageType.PREPARE_REQUEST) {
-                dispatch(
-                        ctx,
-                        () -> handlePrepare(
-                                ctx, (CasualNWMessage<CasualTransactionResourcePrepareRequestMessage>) msg));
-            } else if (type == CasualNWMessageType.COMMIT_REQUEST) {
-                dispatch(
-                        ctx,
-                        () -> handleCommit(ctx, (CasualNWMessage<CasualTransactionResourceCommitRequestMessage>) msg));
-            } else if (type == CasualNWMessageType.REQUEST_ROLLBACK) {
-                dispatch(
-                        ctx,
-                        () -> handleRollback(
-                                ctx, (CasualNWMessage<CasualTransactionResourceRollbackRequestMessage>) msg));
-            } else if (type == CasualNWMessageType.ENQUEUE_REQUEST) {
-                handleEnqueue(ctx, (CasualNWMessage<CasualEnqueueRequestMessage>) msg);
-            } else if (type == CasualNWMessageType.DEQUEUE_REQUEST) {
-                handleDequeue(ctx, (CasualNWMessage<CasualDequeueRequestMessage>) msg);
-            } else {
-                String safeType = String.valueOf(type).replaceAll("[\r\n]", "");
-                LOG.error(
-                        "[CASUAL-SERVER-UNSUPPORTED] Unhandled Casual message type [{}] (correlationId={}) from [{}]. Closing channel immediately to fail fast and prevent client hang.",
-                        safeType,
-                        msg.getCorrelationId(),
-                        ctx.channel().remoteAddress());
-                ctx.close();
+            BiConsumer<ChannelHandlerContext, CasualNWMessage<?>> handler =
+                    type != null ? frameHandlers.get(type) : null;
+            if (handler != null) {
+                handler.accept(ctx, msg);
+                return;
             }
+            String safeType = String.valueOf(type).replaceAll("[\r\n]", "");
+            LOG.error(
+                    "[CASUAL-SERVER-UNSUPPORTED] Unhandled Casual message type [{}] (correlationId={}) from [{}]. Closing channel immediately to fail fast and prevent client hang.",
+                    safeType,
+                    msg.getCorrelationId(),
+                    ctx.channel().remoteAddress());
+            ctx.close();
         }
 
         @Override
@@ -388,6 +467,16 @@ public class CasualServer implements AutoCloseable {
                     cause.getMessage(),
                     cause);
             ctx.close();
+        }
+
+        private ProtocolVersion resolveProtocolVersion(String operation) {
+            try {
+                ProtocolVersion version = protocolHolder.get();
+                return version != null ? version : ProtocolVersion.VERSION_1_0;
+            } catch (CasualProtocolException e) {
+                LOG.debug("Protocol version not yet available on {}: {}", operation, e.getMessage());
+                return ProtocolVersion.VERSION_1_0;
+            }
         }
 
         private void handleDomainConnect(
@@ -416,20 +505,13 @@ public class CasualServer implements AutoCloseable {
                     .withProtocolVersion(matchedVersion)
                     .build();
 
-            CasualNWMessage<CasualDomainConnectReplyMessage> replyMsg =
-                    CasualNWMessageImpl.of(msg.getCorrelationId(), reply);
-            ctx.writeAndFlush(replyMsg);
+            ctx.writeAndFlush(CasualNWMessageImpl.of(msg.getCorrelationId(), reply));
         }
 
         private void handleDomainDiscovery(
                 ChannelHandlerContext ctx, CasualNWMessage<CasualDomainDiscoveryRequestMessage> msg) {
             CasualDomainDiscoveryRequestMessage req = msg.getMessage();
-            ProtocolVersion version = ProtocolVersion.VERSION_1_0;
-            try {
-                version = protocolHolder.get();
-            } catch (CasualProtocolException e) {
-                LOG.debug("Protocol version not yet available on discovery: {}", e.getMessage());
-            }
+            ProtocolVersion version = resolveProtocolVersion("discovery");
             CasualDomainDiscoveryReplyMessage reply =
                     CasualDomainDiscoveryReplyMessage.of(req.getExecution(), domainId, domainName, version);
 
@@ -442,13 +524,12 @@ public class CasualServer implements AutoCloseable {
                     : Collections.emptyList();
             reply.setQueues(queues);
 
-            CasualNWMessage<CasualDomainDiscoveryReplyMessage> replyMsg =
-                    CasualNWMessageImpl.of(msg.getCorrelationId(), reply);
-            ctx.writeAndFlush(replyMsg);
+            ctx.writeAndFlush(CasualNWMessageImpl.of(msg.getCorrelationId(), reply));
         }
 
         private void dispatch(ChannelHandlerContext ctx, Runnable task) {
-            ExecutorService executor = requestExecutor;
+            ExecutorService executor =
+                    state.get() instanceof ServerState.Running running ? running.requestExecutor() : null;
             if (executor == null || executor.isShutdown()) {
                 runSafely(ctx, task);
                 return;
@@ -478,16 +559,9 @@ public class CasualServer implements AutoCloseable {
                 return;
             }
             dispatch(ctx, () -> {
-                ProtocolVersion version = ProtocolVersion.VERSION_1_0;
-                try {
-                    version = protocolHolder.get();
-                } catch (CasualProtocolException e) {
-                    LOG.debug("Protocol version not yet available on enqueue: {}", e.getMessage());
-                }
+                ProtocolVersion version = resolveProtocolVersion("enqueue");
                 CasualEnqueueReplyMessage reply = queueHandler.enqueue(msg.getMessage(), version);
-                CasualNWMessage<CasualEnqueueReplyMessage> replyMsg =
-                        CasualNWMessageImpl.of(msg.getCorrelationId(), reply);
-                ctx.writeAndFlush(replyMsg);
+                ctx.writeAndFlush(CasualNWMessageImpl.of(msg.getCorrelationId(), reply));
             });
         }
 
@@ -499,16 +573,9 @@ public class CasualServer implements AutoCloseable {
                 return;
             }
             dispatch(ctx, () -> {
-                ProtocolVersion version = ProtocolVersion.VERSION_1_0;
-                try {
-                    version = protocolHolder.get();
-                } catch (CasualProtocolException e) {
-                    LOG.debug("Protocol version not yet available on dequeue: {}", e.getMessage());
-                }
+                ProtocolVersion version = resolveProtocolVersion("dequeue");
                 CasualDequeueReplyMessage reply = queueHandler.dequeue(msg.getMessage(), version);
-                CasualNWMessage<CasualDequeueReplyMessage> replyMsg =
-                        CasualNWMessageImpl.of(msg.getCorrelationId(), reply);
-                ctx.writeAndFlush(replyMsg);
+                ctx.writeAndFlush(CasualNWMessageImpl.of(msg.getCorrelationId(), reply));
             });
         }
 
@@ -521,49 +588,46 @@ public class CasualServer implements AutoCloseable {
                 // TPNOREPLY is fire-and-forget on the wire: never send a SERVICE_CALL_REPLY back.
                 return;
             }
-            ProtocolVersion connVersion = ProtocolVersion.VERSION_1_0;
-            try {
-                connVersion = protocolHolder.get();
-            } catch (CasualProtocolException e) {
-                LOG.debug("Protocol version not yet available on service call: {}", e.getMessage());
+            ProtocolVersion connVersion = resolveProtocolVersion("service call");
+            CasualServiceCallReplyMessage normalized = normalizeReplyForVersion(reply, req, connVersion);
+            ctx.writeAndFlush(CasualNWMessageImpl.of(msg.getCorrelationId(), normalized));
+        }
+
+        private CasualServiceCallReplyMessage normalizeReplyForVersion(
+                CasualServiceCallReplyMessage reply, CasualServiceCallRequestMessage req, ProtocolVersion connVersion) {
+            if (reply.getType() == expectedReplyType(connVersion)) {
+                return reply;
             }
-            if (connVersion != null) {
-                boolean needsRebuild = false;
-                if (connVersion.isGreaterThanOrEqualTo(ProtocolVersion.VERSION_1_5)) {
-                    if (reply.getType() != CasualNWMessageType.SERVICE_CALL_REPLY_V_1_5) {
-                        needsRebuild = true;
-                    }
-                } else if (connVersion.isGreaterThanOrEqualTo(ProtocolVersion.VERSION_1_3)) {
-                    if (reply.getType() != CasualNWMessageType.SERVICE_CALL_REPLY_V_1_3) {
-                        needsRebuild = true;
-                    }
-                } else {
-                    if (reply.getType() != CasualNWMessageType.SERVICE_CALL_REPLY) {
-                        needsRebuild = true;
-                    }
-                }
-                if (needsRebuild) {
-                    CasualServiceCallReplyMessage.Builder b = CasualServiceCallReplyMessage.createBuilder()
-                            .setProtocolVersion(connVersion)
-                            .setExecution(reply.getExecution())
-                            .setError(reply.getError())
-                            .setUserSuppliedError(reply.getUserDefinedCode())
-                            .setTransactionState(reply.getTransactionState())
-                            .setServiceBuffer(reply.getServiceBuffer());
-                    if (connVersion.isLessThan(ProtocolVersion.VERSION_1_3)) {
-                        Xid replyXid =
-                                (reply.getType() == CasualNWMessageType.SERVICE_CALL_REPLY) ? reply.getXid() : null;
-                        if (replyXid == null && msg.getMessage() != null) {
-                            replyXid = msg.getMessage().getXid();
-                        }
-                        b.setXid(replyXid != null ? replyXid : XID.NULL_XID);
-                    }
-                    reply = b.build();
-                }
+            CasualServiceCallReplyMessage.Builder builder = CasualServiceCallReplyMessage.createBuilder()
+                    .setProtocolVersion(connVersion)
+                    .setExecution(reply.getExecution())
+                    .setError(reply.getError())
+                    .setUserSuppliedError(reply.getUserDefinedCode())
+                    .setTransactionState(reply.getTransactionState())
+                    .setServiceBuffer(reply.getServiceBuffer());
+            if (connVersion.isLessThan(ProtocolVersion.VERSION_1_3)) {
+                builder.setXid(resolveLegacyReplyXid(reply, req));
             }
-            CasualNWMessage<CasualServiceCallReplyMessage> replyMsg =
-                    CasualNWMessageImpl.of(msg.getCorrelationId(), reply);
-            ctx.writeAndFlush(replyMsg);
+            return builder.build();
+        }
+
+        private CasualNWMessageType expectedReplyType(ProtocolVersion connVersion) {
+            if (connVersion.isGreaterThanOrEqualTo(ProtocolVersion.VERSION_1_5)) {
+                return CasualNWMessageType.SERVICE_CALL_REPLY_V_1_5;
+            }
+            if (connVersion.isGreaterThanOrEqualTo(ProtocolVersion.VERSION_1_3)) {
+                return CasualNWMessageType.SERVICE_CALL_REPLY_V_1_3;
+            }
+            return CasualNWMessageType.SERVICE_CALL_REPLY;
+        }
+
+        private Xid resolveLegacyReplyXid(CasualServiceCallReplyMessage reply, CasualServiceCallRequestMessage req) {
+            Xid replyXid = reply.getType() == CasualNWMessageType.SERVICE_CALL_REPLY ? reply.getXid() : null;
+            if (replyXid != null) {
+                return replyXid;
+            }
+            Xid reqXid = req != null ? req.getXid() : null;
+            return reqXid != null ? reqXid : XID.NULL_XID;
         }
 
         private void handlePrepare(
