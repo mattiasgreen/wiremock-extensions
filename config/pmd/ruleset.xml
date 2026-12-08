@@ -32,7 +32,6 @@
             <property name="violationSuppressXPath" value="ancestor-or-self::*[self::ClassDeclaration or self::RecordDeclaration or self::EnumDeclaration][@SimpleName = (
                 'AmqpMessageBroker',
                 'BooleanQueryEvaluator',
-                'CasualTransactionCoordinator',
                 'IbmMqMessageBroker',
                 'JsonLoggingListener',
                 'KafkaMessageBroker',
@@ -58,7 +57,6 @@
                 'AmqpMessageBroker',
                 'AsyncEngine',
                 'BooleanQueryEvaluator',
-                'CasualTransactionCoordinator',
                 'CompressedRequestJournalStore',
                 'IbmMqMessageBroker',
                 'JsonLoggingListener',
