@@ -7,6 +7,7 @@ import { elements, escapeHtml } from './dom.js';
 import { showToast } from './dialog.js';
 import { detectFormat } from './highlighter.js';
 import {
+  PolyglotViewerController,
   mountPolyglotViewer,
   formatCasualBufferDescriptor,
   formatPayloadDescriptor,
@@ -49,7 +50,7 @@ let currentRawStubJson = '';
 let currentStubHeaders = {};
 /** @type {string} */
 let currentStubTitle = '';
-/** @type {?Object} */
+/** @type {?PolyglotViewerController} */
 let stubViewerController = null;
 
 /** @returns {void} */

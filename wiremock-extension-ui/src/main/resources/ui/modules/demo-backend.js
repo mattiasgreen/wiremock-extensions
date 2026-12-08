@@ -17,24 +17,57 @@ import {
 import { matchesJournalEntry } from './filter.js';
 import { dispatch } from './state.js';
 
+/**
+ * @typedef {{
+ *   forEach: function(function(string, string): void): void,
+ *   get: function(string): ?string
+ * }}
+ */
+let MockHeaders;
+
+/**
+ * @typedef {{
+ *   status: number,
+ *   statusText: string,
+ *   ok: boolean,
+ *   headers: !MockHeaders,
+ *   text: function(): !Promise<string>,
+ *   json: function(): !Promise<*>
+ * }}
+ */
+let MockFetchResponse;
+
+/** @returns {string} */
 const uuid = () => (typeof crypto !== 'undefined' && crypto.randomUUID)
   ? crypto.randomUUID()
-  : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => (((c === 'x' ? Math.random() * 16 : (Math.random() * 16 & 0x3) | 0x8)) | 0).toString(16));
+  : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => (((c === 'x' ? Math.random() * 16 : (Math.random() * 16 & 0x3) | 0x8)) | 0).toString(16));
 
+/**
+ * @param {*} raw
+ * @returns {!Object<string, *>}
+ */
 const parseBody = (raw) => {
   if (!raw) return {};
-  if (typeof raw !== 'string') return raw;
-  try { return JSON.parse(raw); } catch { return {}; }
+  if (typeof raw !== 'string') return /** @type {!Object<string, *>} */ (raw);
+  try { return /** @type {!Object<string, *>} */ (JSON.parse(raw)); } catch { return {}; }
 };
 
+/**
+ * @param {number} status
+ * @param {!Object<string, string>} headersMap
+ * @param {string} bodyText
+ * @returns {!MockFetchResponse}
+ */
 function createFetchResponse(status, headersMap, bodyText) {
+  /** @const {!Object<number, string>} */
   const statusTexts = { 200: 'OK', 201: 'Created', 204: 'No Content', 400: 'Bad Request', 404: 'Not Found', 500: 'Internal Server Error' };
+  /** @type {!MockHeaders} */
   const headers = {
-    forEach(cb) { Object.entries(headersMap).forEach(([k, v]) => cb(v, k)); },
+    forEach(cb) { Object.entries(headersMap).forEach(([k, v]) => cb(String(v), String(k))); },
     get(name) {
       const lower = name.toLowerCase();
-      const found = Object.entries(headersMap).find(([k]) => k.toLowerCase() === lower);
-      return found ? found[1] : null;
+      const found = Object.entries(headersMap).find(([k]) => String(k).toLowerCase() === lower);
+      return found ? String(found[1]) : null;
     }
   };
   return {
@@ -47,34 +80,65 @@ function createFetchResponse(status, headersMap, bodyText) {
   };
 }
 
+/**
+ * @param {number} status
+ * @param {*} obj
+ * @param {!Object<string, string>=} headers
+ * @returns {!Promise<!Response>}
+ */
 const resJson = (status, obj, headers = {}) =>
-  Promise.resolve(createFetchResponse(status, { 'Content-Type': 'application/json', ...headers }, JSON.stringify(obj, null, 2)));
+  Promise.resolve(/** @type {!Response} */ (/** @type {*} */ (createFetchResponse(status, /** @type {!Object<string, string>} */ ({ 'Content-Type': 'application/json', ...headers }), JSON.stringify(obj, null, 2)))));
+
+/**
+ * @param {number} status
+ * @param {string} text
+ * @param {!Object<string, string>=} headers
+ * @returns {!Promise<!Response>}
+ */
 const resText = (status, text, headers = {}) =>
-  Promise.resolve(createFetchResponse(status, { 'Content-Type': 'text/plain', ...headers }, text));
+  Promise.resolve(/** @type {!Response} */ (/** @type {*} */ (createFetchResponse(status, /** @type {!Object<string, string>} */ ({ 'Content-Type': 'text/plain', ...headers }), text))));
 
 class InMemoryDemoBackend {
   constructor() {
+    /** @type {!StubCatalog} */
     this.catalog = new StubCatalog();
+    /** @type {boolean} */
     this.enabled = false;
+    /** @type {!Array<!Object<string, *>>} */
     this.requests = [];
+    /** @type {!Array<!Object<string, *>>} */
     this.scenarios = [];
+    /** @type {!Array<!Object<string, *>>} */
     this.netemProxies = [];
+    /** @type {!Object<string, *>} */
     this.casualConfig = { enabled: true, port: 7772, running: true };
+    /** @type {!Array<!Object<string, *>>} */
     this.asyncConnections = [];
+    /** @type {!Array<!Object<string, *>>} */
     this.asyncDestinations = [];
+    /** @type {!Object<string, !Array<!Object<string, *>>>} */
     this.asyncMessages = {};
+    /** @type {!Array<!Object<string, *>>} */
     this.netemJournal = [];
     this.reset();
   }
 
+  /** @returns {!Array<!Object<string, *>>} */
   get stubs() { return this.catalog._mappings; }
+  /** @param {!Array<!Object<string, *>>} list */
   set stubs(list) { this.catalog.setMappings(list); }
+  /** @returns {boolean} */
   isDemoMode() { return this.enabled; }
+  /**
+   * @param {boolean} val
+   * @returns {void}
+   */
   setDemoMode(val) {
     this.enabled = Boolean(val);
     dispatch({ type: 'SET_DEMO_MODE', enabled: this.enabled });
   }
 
+  /** @returns {void} */
   reset() {
     const snap = JSON.parse(JSON.stringify(DEMO_SNAPSHOT));
     this.stubs = snap.mappings || [];
@@ -88,6 +152,11 @@ class InMemoryDemoBackend {
     this.netemJournal = [];
   }
 
+  /**
+   * @param {string} method
+   * @param {string} path
+   * @returns {?Object<string, *>}
+   */
   matchStub(method, path) {
     const cleanPath = path.split('?')[0];
     const sorted = this.stubs.filter(s => s && !isStubParked(s))
@@ -112,6 +181,11 @@ class InMemoryDemoBackend {
     return null;
   }
 
+  /**
+   * @param {string} url
+   * @param {!Object<string, *>=} options
+   * @returns {!Promise<!Response>}
+   */
   handleRequest(url, options = {}) {
     const method = (options.method || 'GET').toUpperCase();
     const cleanUrl = url.startsWith('/') ? url : `/${url}`;
@@ -200,6 +274,12 @@ class InMemoryDemoBackend {
     return this.executeHttp(method, pathname, cleanUrl, options);
   }
 
+  /**
+   * @param {string} pathname
+   * @param {string} method
+   * @param {*} rawBody
+   * @returns {!Promise<!Response>}
+   */
   handleLifecycle(pathname, method, rawBody) {
     if (pathname === '/__admin/lifecycle/status' && method === 'GET') return resJson(200, { status: 'UP' });
     if (pathname === '/__admin/lifecycle/snapshots' && method === 'POST') {
@@ -223,6 +303,12 @@ class InMemoryDemoBackend {
     return resText(404, 'Not found');
   }
 
+  /**
+   * @param {string} pathname
+   * @param {string} method
+   * @param {*} rawBody
+   * @returns {!Promise<!Response>}
+   */
   handleNetEm(pathname, method, rawBody) {
     if (pathname === '/__admin/tcp-netem/proxies' && method === 'GET') return resJson(200, this.netemProxies);
     if (pathname === '/__admin/tcp-netem/reset' && method === 'POST') {
@@ -257,6 +343,12 @@ class InMemoryDemoBackend {
     return resText(404, 'Not found');
   }
 
+  /**
+   * @param {string} pathname
+   * @param {string} method
+   * @param {*} rawBody
+   * @returns {!Promise<!Response>}
+   */
   handleCasual(pathname, method, rawBody) {
     if (pathname === '/__admin/casual/config' && method === 'GET') return resJson(200, this.casualConfig);
     if (pathname === '/__admin/casual/call' && method === 'POST') {
@@ -294,6 +386,12 @@ class InMemoryDemoBackend {
     return resText(404, 'Not found');
   }
 
+  /**
+   * @param {string} pathname
+   * @param {string} method
+   * @param {*} rawBody
+   * @returns {!Promise<!Response>}
+   */
   handleAsync(pathname, method, rawBody) {
     const syncCount = (proto, name, key) => {
       const dest = this.asyncDestinations.find(x => x.protocol === proto && x.name === name);
@@ -374,6 +472,13 @@ class InMemoryDemoBackend {
     return resText(404, 'Not found');
   }
 
+  /**
+   * @param {string} method
+   * @param {string} pathname
+   * @param {string} cleanUrl
+   * @param {!Object<string, *>} options
+   * @returns {!Promise<!Response>}
+   */
   executeHttp(method, pathname, cleanUrl, options) {
     const matched = this.matchStub(method, pathname);
     const status = matched ? (matched.response?.status || 200) : 404;
@@ -390,7 +495,7 @@ class InMemoryDemoBackend {
       response: { status, headers, body },
       wasMatched: Boolean(matched), timing: { serveTime: matched ? 8 : 3, totalTime: matched ? 10 : 4 }, stubMapping: matched || undefined
     });
-    return Promise.resolve(createFetchResponse(status, headers, body));
+    return Promise.resolve(/** @type {!Response} */ (/** @type {*} */ (createFetchResponse(status, headers, body))));
   }
 }
 

@@ -3892,4 +3892,160 @@ public class UiModuleUnitTest {
                 .isEqualTo(
                         "<root attr=\"a  b\" cond=\"x>y\"><child>hello  world</child><marker>___XML_CDATA_0___</marker><raw><![CDATA[keep  me   verbatim]]></raw></root>");
     }
+
+    @Test
+    @DisplayName(
+            "Phase B pure WorkspaceState statechart: transitions, editable guard, derived dirty, formattable formats, collapsedPaths, and sessionToken")
+    void testWorkspaceStatechartTransitionsAndInvariants() {
+        String script =
+                """
+            async () => {
+                const {
+                    createClosedWorkspaceState,
+                    reduceWorkspaceState,
+                    isWorkspaceOpenState,
+                    isWorkspaceDirty,
+                    isSectionDirty,
+                    isFormattableFormat,
+                    isSessionTokenCurrent
+                } = await import('./modules/core/workspace-state.js');
+                const { modalDocumentWorkspace } = await import('./modules/core/app-state.js');
+
+                // 1. Closed -> Viewer -> SectionEditor -> Saving -> Closed
+                const s0 = createClosedWorkspaceState();
+                const s1 = reduceWorkspaceState(s0, {
+                    type: 'OPEN',
+                    title: 'Edit Stub',
+                    rootText: '{"payload":"{\\"a\\":1}"}',
+                    rootFormat: 'json',
+                    isEditable: true
+                });
+                const openToken = s1.sessionToken;
+
+                const s2 = reduceWorkspaceState(s1, {
+                    type: 'TOGGLE_COLLAPSED_PATH',
+                    path: '$.payload',
+                    collapsed: true
+                });
+                const s3 = reduceWorkspaceState(s2, {
+                    type: 'ENTER_SECTION_EDITOR',
+                    sectionInitialText: '{"a":1}',
+                    sectionFormat: 'json'
+                });
+                const dirtyBeforeDraft = isWorkspaceDirty(s3);
+                const s4 = reduceWorkspaceState(s3, {
+                    type: 'UPDATE_SECTION_DRAFT',
+                    draft: '{"a":2}'
+                });
+                const dirtyDuringDraft = isWorkspaceDirty(s4);
+                const sectionDirtyDuringDraft = isSectionDirty(s4);
+
+                const s5 = reduceWorkspaceState(s4, {
+                    type: 'APPLY_SECTION',
+                    nextRootText: '{"payload":"{\\"a\\":2}"}'
+                });
+                const dirtyAfterApply = isWorkspaceDirty(s5);
+                const collapsedPreserved = Array.from(s5.collapsedPaths);
+
+                const s6 = reduceWorkspaceState(s5, { type: 'START_SAVING' });
+                const s7 = reduceWorkspaceState(s6, { type: 'SAVE_FAILED' });
+                const dirtyAfterSaveFailed = isWorkspaceDirty(s7);
+
+                const s8 = reduceWorkspaceState(s7, { type: 'START_SAVING' });
+                const s9 = reduceWorkspaceState(s8, { type: 'SAVE_SUCCEEDED' });
+
+                // 2. isEditable: false can NEVER enter SECTION_EDITOR or SAVING
+                const roOpen = reduceWorkspaceState(s9, {
+                    type: 'OPEN',
+                    title: 'Read Only',
+                    rootText: 'plain text',
+                    rootFormat: 'text',
+                    isEditable: false,
+                    startInEditor: true
+                });
+                const roEditAttempt = reduceWorkspaceState(roOpen, {
+                    type: 'ENTER_SECTION_EDITOR',
+                    sectionInitialText: 'plain text',
+                    sectionFormat: 'text'
+                });
+                const roSaveAttempt = reduceWorkspaceState(roOpen, { type: 'START_SAVING' });
+                const roAppModal = modalDocumentWorkspace('Read Only', false, 'SECTION_EDITOR');
+
+                // 3. isFormattableFormat
+                const formattable = {
+                    json: isFormattableFormat('json'),
+                    xml: isFormattableFormat('xml'),
+                    text: isFormattableFormat('text'),
+                    kv: isFormattableFormat('kv'),
+                    yaml: isFormattableFormat('yaml'),
+                    empty: isFormattableFormat('')
+                };
+
+                // 4. sessionToken invalidation
+                const tokenValidWhileOpen = isSessionTokenCurrent(s1, openToken);
+                const tokenInvalidAfterTransition = isSessionTokenCurrent(s3, openToken);
+                const tokenInvalidAfterClose = isSessionTokenCurrent(s9, s8.sessionToken);
+
+                return {
+                    phases: [s0.phase, s1.phase, s3.phase, s5.phase, s6.phase, s7.phase, s8.phase, s9.phase],
+                    openStates: [isWorkspaceOpenState(s0), isWorkspaceOpenState(s1), isWorkspaceOpenState(s9)],
+                    dirtyBeforeDraft,
+                    dirtyDuringDraft,
+                    sectionDirtyDuringDraft,
+                    dirtyAfterApply,
+                    dirtyAfterSaveFailed,
+                    dirtyAfterClose: isWorkspaceDirty(s9),
+                    collapsedPreserved,
+                    roOpenPhase: roOpen.phase,
+                    roEditPhase: roEditAttempt.phase,
+                    roSavePhase: roSaveAttempt.phase,
+                    roAppModalMode: roAppModal.mode,
+                    formattable,
+                    tokenValidWhileOpen,
+                    tokenInvalidAfterTransition,
+                    tokenInvalidAfterClose,
+                    monotonicTokens: s0.sessionToken < s1.sessionToken && s1.sessionToken < s3.sessionToken && s3.sessionToken < s9.sessionToken
+                };
+            }
+        """;
+
+        @SuppressWarnings("unchecked")
+        java.util.Map<String, Object> r = (java.util.Map<String, Object>) evalJs(script);
+
+        assertThat(r.get("phases"))
+                .isEqualTo(List.of(
+                        "CLOSED",
+                        "DOCUMENT_VIEWER",
+                        "SECTION_EDITOR",
+                        "DOCUMENT_VIEWER",
+                        "SAVING",
+                        "DOCUMENT_VIEWER",
+                        "SAVING",
+                        "CLOSED"));
+        assertThat(r.get("openStates")).isEqualTo(List.of(false, true, false));
+        assertThat(r.get("dirtyBeforeDraft")).isEqualTo(false);
+        assertThat(r.get("dirtyDuringDraft")).isEqualTo(true);
+        assertThat(r.get("sectionDirtyDuringDraft")).isEqualTo(true);
+        assertThat(r.get("dirtyAfterApply")).isEqualTo(true);
+        assertThat(r.get("dirtyAfterSaveFailed")).isEqualTo(true);
+        assertThat(r.get("dirtyAfterClose")).isEqualTo(false);
+        assertThat(r.get("collapsedPreserved")).isEqualTo(List.of("$.payload"));
+        assertThat(r.get("roOpenPhase")).isEqualTo("DOCUMENT_VIEWER");
+        assertThat(r.get("roEditPhase")).isEqualTo("DOCUMENT_VIEWER");
+        assertThat(r.get("roSavePhase")).isEqualTo("DOCUMENT_VIEWER");
+        assertThat(r.get("roAppModalMode")).isEqualTo("DOCUMENT_VIEWER");
+        assertThat(r.get("tokenValidWhileOpen")).isEqualTo(true);
+        assertThat(r.get("tokenInvalidAfterTransition")).isEqualTo(false);
+        assertThat(r.get("tokenInvalidAfterClose")).isEqualTo(false);
+        assertThat(r.get("monotonicTokens")).isEqualTo(true);
+
+        @SuppressWarnings("unchecked")
+        java.util.Map<String, Object> formattable = (java.util.Map<String, Object>) r.get("formattable");
+        assertThat(formattable.get("json")).isEqualTo(true);
+        assertThat(formattable.get("xml")).isEqualTo(true);
+        assertThat(formattable.get("text")).isEqualTo(false);
+        assertThat(formattable.get("kv")).isEqualTo(false);
+        assertThat(formattable.get("yaml")).isEqualTo(false);
+        assertThat(formattable.get("empty")).isEqualTo(false);
+    }
 }

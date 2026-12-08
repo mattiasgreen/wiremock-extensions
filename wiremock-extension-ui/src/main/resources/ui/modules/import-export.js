@@ -9,11 +9,14 @@ import { showToast } from './dialog.js';
 import { importMappings } from './api.js';
 import { getStubProject } from './stub-catalog.js';
 import { validatePayload } from './highlighter.js';
-import { mountPolyglotViewer } from './polyglot-viewer.js';
+import { PolyglotViewerController, mountPolyglotViewer } from './polyglot-viewer.js';
 import { openDocumentWorkspace } from './document-workspace.js';
 
+/** @type {string} */
 let currentBundleText = '';
+/** @type {?PolyglotViewerController} */
 let bundleViewer = null;
+/** @type {boolean} */
 let bundleUiBound = false;
 
 /** @returns {void} */
@@ -55,7 +58,7 @@ function openBundleWorkspace(startInEditor = true) {
   });
 }
 
-/** @returns {?Object} */
+/** @returns {?PolyglotViewerController} */
 function ensureBundleViewer() {
   const host = elements.bundleContentViewer || document.getElementById('bundle-content-viewer');
   if (!host) return null;

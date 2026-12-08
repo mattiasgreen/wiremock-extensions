@@ -3590,7 +3590,8 @@ a[disabled].cap-disabled,
 .editor-mode-toggle .btn.active,
 .action-mode-toggle .btn.active {
   background: var(--primary, #0284c7);
-  color: #fff;
+  color: #0f172a;
+  font-weight: 600;
 }
 
 /* In-place Nested Block Editor & Lint Pill */
@@ -4087,12 +4088,12 @@ a[disabled].cap-disabled,
 ::highlight(wm-hl-key) { color: #7dd3fc; }
 ::highlight(wm-hl-string) { color: #86efac; }
 ::highlight(wm-hl-number) { color: #fdba74; }
-::highlight(wm-hl-boolean) { color: #c4b5fd; }
+::highlight(wm-hl-bool) { color: #c4b5fd; }
 ::highlight(wm-hl-null) { color: #94a3b8; font-style: italic; }
 ::highlight(wm-hl-comment) { color: #64748b; font-style: italic; }
-::highlight(wm-hl-tag) { color: #7dd3fc; }
-::highlight(wm-hl-attr) { color: #fde68a; }
-::highlight(wm-hl-attrval) { color: #86efac; }
+::highlight(wm-hl-xml-tag) { color: #7dd3fc; }
+::highlight(wm-hl-xml-attr) { color: #fde68a; }
+::highlight(wm-hl-xml-val) { color: #86efac; }
 ::highlight(wm-hl-punct) { color: #94a3b8; }
 
 /* ==========================================================================

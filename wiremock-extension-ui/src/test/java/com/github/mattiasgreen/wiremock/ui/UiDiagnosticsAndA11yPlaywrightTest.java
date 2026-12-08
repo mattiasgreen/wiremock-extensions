@@ -107,4 +107,46 @@ class UiDiagnosticsAndA11yPlaywrightTest extends AbstractUiPlaywrightTest {
                                 .toList())
                 .isEmpty();
     }
+
+    @Test
+    void testZeroCriticalOrSeriousWcagViolationsInDocumentWorkspace() {
+        openUi();
+        openNewStubModal();
+        page.waitForSelector("#modal-document-workspace:not(.hidden)");
+        page.waitForSelector("#workspace-viewer-pane:not(.hidden)");
+
+        assertZeroCriticalOrSeriousWorkspaceViolations("Document Workspace Viewer mode");
+
+        page.locator("#btn-workspace-edit-root").click();
+        page.waitForSelector("#workspace-editor-pane:not(.hidden)");
+        page.waitForSelector("[data-testid='code-editor-input']");
+
+        assertZeroCriticalOrSeriousWorkspaceViolations("Document Workspace Editor mode");
+    }
+
+    private void assertZeroCriticalOrSeriousWorkspaceViolations(String contextLabel) {
+        AxeResults results =
+                new AxeBuilder(page).include("#modal-document-workspace").analyze();
+        List<Rule> severeViolations = results.getViolations().stream()
+                .filter(v -> {
+                    String impact = v.getImpact() == null ? "" : v.getImpact().toLowerCase(Locale.ROOT);
+                    return "critical".equals(impact) || "serious".equals(impact);
+                })
+                .toList();
+
+        assertThat(severeViolations)
+                .as(
+                        "Critical/serious WCAG violations in %s: %s",
+                        contextLabel,
+                        severeViolations.stream()
+                                .map(v -> String.format(
+                                        Locale.ROOT,
+                                        "%s [%s] (%s, nodes=%d)",
+                                        v.getId(),
+                                        v.getImpact(),
+                                        v.getDescription(),
+                                        v.getNodes().size()))
+                                .toList())
+                .isEmpty();
+    }
 }

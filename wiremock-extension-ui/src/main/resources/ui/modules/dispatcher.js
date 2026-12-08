@@ -6,10 +6,47 @@
 import { doFetch } from './api.js';
 
 /**
+ * @typedef {{
+ *   protocol: (string|undefined),
+ *   destination: (string|undefined),
+ *   method: (string|undefined),
+ *   headers: (!Object<string, string>|undefined),
+ *   body: (string|undefined),
+ *   key: (string|undefined),
+ *   partition: (number|string|undefined),
+ *   correlationId: (string|undefined),
+ *   replyTo: (string|undefined),
+ *   bufferType: (string|undefined),
+ *   host: (string|undefined),
+ *   port: (number|string|undefined),
+ *   payloadEncoding: (string|undefined),
+ *   timeoutSeconds: (number|undefined)
+ * }}
+ */
+export let DispatchOptions;
+
+/**
+ * @typedef {{
+ *   ok: boolean,
+ *   status: (number|string),
+ *   statusText: string,
+ *   elapsedMs: number,
+ *   responseHeaders: !Array<string>,
+ *   responseBody: string,
+ *   protocol: string,
+ *   method: string,
+ *   destination: string,
+ *   settlement: !Object<string, *>,
+ *   banner: { text: string, type: string }
+ * }}
+ */
+export let SettlementResult;
+
+/**
  * Dispatches an interactive request across the requested transport protocol.
  *
- * @param {!Object} options - Dispatch options (protocol, destination, method, headers, body, key, partition, correlationId, replyTo, bufferType)
- * @returns {!Promise<!Object>} normalized SettlementResult
+ * @param {!DispatchOptions} options
+ * @returns {!Promise<!SettlementResult>} normalized SettlementResult
  */
 export async function dispatchRequest(options) {
   const protocol = (options.protocol || 'http').toLowerCase();
@@ -28,9 +65,9 @@ export async function dispatchRequest(options) {
 }
 
 /**
- * @param {!Object} options
+ * @param {!DispatchOptions} options
  * @param {number} startTime
- * @returns {!Promise<!Object>}
+ * @returns {!Promise<!SettlementResult>}
  */
 async function dispatchKafka(options, startTime) {
   const destination = options.destination || 'orders.events';
@@ -105,9 +142,9 @@ async function dispatchKafka(options, startTime) {
 }
 
 /**
- * @param {!Object} options
+ * @param {!DispatchOptions} options
  * @param {number} startTime
- * @returns {!Promise<!Object>}
+ * @returns {!Promise<!SettlementResult>}
  */
 async function dispatchAmqp(options, startTime) {
   const destination = options.destination || 'orders.inbound';
@@ -191,9 +228,9 @@ async function dispatchAmqp(options, startTime) {
 }
 
 /**
- * @param {!Object} options
+ * @param {!DispatchOptions} options
  * @param {number} startTime
- * @returns {!Promise<!Object>}
+ * @returns {!Promise<!SettlementResult>}
  */
 async function dispatchCasual(options, startTime) {
   const service = options.destination || 'echoService';
@@ -282,9 +319,9 @@ async function dispatchCasual(options, startTime) {
 }
 
 /**
- * @param {!Object} options
+ * @param {!DispatchOptions} options
  * @param {number} startTime
- * @returns {!Promise<!Object>}
+ * @returns {!Promise<!SettlementResult>}
  */
 async function dispatchHttp(options, startTime) {
   let url = (options.destination || '/').trim();

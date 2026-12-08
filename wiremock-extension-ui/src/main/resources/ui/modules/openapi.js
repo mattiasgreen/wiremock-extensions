@@ -9,10 +9,12 @@ import { showToast } from './dialog.js';
 import { doFetch, inspectOpenApi } from './api.js';
 import { loadData } from './app-loader.js';
 import { detectFormat, validatePayload } from './highlighter.js';
-import { mountPolyglotViewer } from './polyglot-viewer.js';
+import { PolyglotViewerController, mountPolyglotViewer } from './polyglot-viewer.js';
 import { openDocumentWorkspace } from './document-workspace.js';
 
+/** @type {string} */
 let currentSpecText = '';
+/** @type {?PolyglotViewerController} */
 let specViewer = null;
 
 /** @returns {string} */
@@ -70,7 +72,7 @@ export function setupOpenApiModal() {
     });
   }
 
-  /** @returns {?Object} */
+  /** @returns {?PolyglotViewerController} */
   function ensureSpecViewer() {
     const host = elements.openapiSpecViewer || document.getElementById('openapi-spec-viewer');
     if (!host) return null;

@@ -4,10 +4,42 @@
  */
 import { escapeHtml } from './dom.js';
 
+/**
+ * @typedef {{
+ *   title: (string|undefined),
+ *   message: (string|undefined),
+ *   confirmLabel: (string|undefined),
+ *   cancelLabel: (string|undefined),
+ *   secondaryLabel: (string|null|undefined),
+ *   danger: (boolean|undefined)
+ * }}
+ */
+export let ConfirmDialogOptions;
+
+/**
+ * @typedef {{
+ *   finish: function(string): void,
+ *   cleanup: function(): void
+ * }}
+ */
+let DialogSession;
+
+/**
+ * @typedef {{
+ *   options: !ConfirmDialogOptions,
+ *   resolve: function(string): void
+ * }}
+ */
+let PendingDialogItem;
+
+/** @const {!WeakSet<!Element>} */
 const INITIALIZED_MODALS = new WeakSet();
+/** @type {?DialogSession} */
 let activeDialogSession = null;
+/** @const {!Array<!PendingDialogItem>} */
 const pendingDialogQueue = [];
 
+/** @returns {!Element} */
 function ensureToastContainer() {
   let container = document.getElementById('toast-container');
   if (container) return container;
@@ -21,6 +53,7 @@ function ensureToastContainer() {
   return container;
 }
 
+/** @returns {!Element} */
 function ensureConfirmModal() {
   let modal = document.getElementById('modal-confirm');
   if (modal) return modal;
@@ -102,6 +135,11 @@ export function showToast(message, options = {}) {
   return toast;
 }
 
+/**
+ * @param {!ConfirmDialogOptions} options
+ * @param {function(string): void} resolve
+ * @returns {void}
+ */
 function openConfirmSession(options, resolve) {
   const {
     title = 'Confirm',
@@ -149,17 +187,21 @@ function openConfirmSession(options, resolve) {
     }
   }
 
+  /** @type {boolean} */
   let settled = false;
 
   const onAccept = () => finish('confirm');
   const onSecondary = () => finish('secondary');
   const onCancel = () => finish('cancel');
-  const onBackdropClick = e => {
+  /** @param {!Event} e */
+  const onBackdropClick = (e) => {
     if (e.target === modal) {
       finish('cancel');
     }
   };
-  const onKeyDown = e => {
+  /** @param {!Event} evt */
+  const onKeyDown = (evt) => {
+    const e = /** @type {!KeyboardEvent} */ (evt);
     if (e.key === 'Escape') {
       e.preventDefault();
       finish('cancel');
@@ -176,6 +218,7 @@ function openConfirmSession(options, resolve) {
     modal.classList.add('hidden');
   };
 
+  /** @param {string} outcome */
   function finish(outcome) {
     if (settled) return;
     settled = true;
@@ -184,7 +227,9 @@ function openConfirmSession(options, resolve) {
     resolve(outcome);
     if (pendingDialogQueue.length > 0) {
       const next = pendingDialogQueue.shift();
-      openConfirmSession(next.options, next.resolve);
+      if (next) {
+        openConfirmSession(next.options, next.resolve);
+      }
     }
   }
 
@@ -216,17 +261,21 @@ function openConfirmSession(options, resolve) {
  * @returns {!Promise<string>}
  */
 export function confirmDialog(options = {}) {
-  return new Promise(resolve => {
+  const opts = /** @type {!ConfirmDialogOptions} */ (options || {});
+  return new Promise((resolve) => {
+    const resolveFn = /** @type {function(string): void} */ (resolve);
     if (activeDialogSession) {
-      pendingDialogQueue.push({ options, resolve });
+      pendingDialogQueue.push({ options: opts, resolve: resolveFn });
       return;
     }
-    openConfirmSession(options, resolve);
+    openConfirmSession(opts, resolveFn);
   });
 }
 
 /**
  * Wires static close/escape handling on #modal-confirm if it exists in the DOM.
+ *
+ * @returns {void}
  */
 export function initDialogSystem() {
   const modal = document.getElementById('modal-confirm');

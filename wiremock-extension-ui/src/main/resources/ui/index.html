@@ -1109,7 +1109,7 @@
   </div>
 
   <!-- Unified Document Workspace Modal -->
-  <div id="modal-document-workspace" class="modal-backdrop fullscreen-viewport hidden" data-testid="modal-document-workspace">
+  <div id="modal-document-workspace" class="modal-backdrop fullscreen-viewport hidden" data-testid="modal-document-workspace" role="dialog" aria-modal="true" aria-labelledby="workspace-title">
     <div class="modal modal-large">
       <div class="modal-header workspace-header">
         <div class="workspace-header-left">
@@ -1117,7 +1117,7 @@
           <span id="workspace-desc-pill" class="preview-pill-badge">JSON</span>
           <span id="workspace-dirty-badge" class="viewport-dirty-badge hidden" data-testid="workspace-dirty-badge">● Unsaved Changes</span>
           <div id="workspace-template-group" class="workspace-template-group hidden" data-testid="workspace-template-group">
-            <select id="workspace-template-select" class="form-control" data-testid="workspace-template-select" title="Select stub template"></select>
+            <select id="workspace-template-select" class="form-control" data-testid="workspace-template-select" aria-label="Select stub template" title="Select stub template"></select>
             <button type="button" id="btn-workspace-open-openapi" class="btn btn-tiny btn-secondary" data-testid="btn-workspace-open-openapi" title="Import stubs from OpenAPI spec">📥 Import OpenAPI Spec</button>
           </div>
         </div>
@@ -1128,7 +1128,7 @@
           </div>
           <button type="button" id="btn-workspace-edit-root" class="btn btn-tiny btn-secondary" data-testid="btn-workspace-edit-root" title="Edit entire document in code editor">✏️ Edit Document</button>
           <button type="button" id="btn-workspace-copy-doc" class="btn btn-tiny btn-secondary" data-testid="btn-workspace-copy-doc" title="Copy document to clipboard">📋 Copy</button>
-          <button type="button" id="btn-close-workspace" class="btn btn-tiny modal-close-btn" data-testid="btn-close-workspace" title="Close Workspace (Esc)">&times;</button>
+          <button type="button" id="btn-close-workspace" class="btn btn-tiny modal-close-btn" data-testid="btn-close-workspace" aria-label="Close Workspace" title="Close Workspace (Esc)">&times;</button>
         </div>
       </div>
 
@@ -1138,7 +1138,7 @@
           <span id="workspace-lint-pill" class="payload-lint-pill hidden" data-testid="workspace-lint-pill"></span>
           <button type="button" id="btn-workspace-format" class="btn btn-tiny btn-secondary" data-testid="btn-workspace-format" title="Format / Prettify">✨ Prettify</button>
           <button type="button" id="btn-workspace-minify" class="btn btn-tiny btn-secondary" data-testid="btn-workspace-minify" title="Compact / Minify">Compact</button>
-          <select id="workspace-wire-style-select" class="form-control workspace-wire-style-select hidden" data-testid="workspace-wire-style-select" title="Wire re-encoding style">
+          <select id="workspace-wire-style-select" class="form-control workspace-wire-style-select hidden" data-testid="workspace-wire-style-select" aria-label="Wire re-encoding style" title="Wire re-encoding style">
             <option value="auto">Auto (Preserve wire style)</option>
             <option value="compact">Compact (1-line)</option>
             <option value="multiline">Pretty (Multi-line)</option>
@@ -1151,10 +1151,10 @@
       </div>
 
       <div class="modal-body workspace-body">
-        <div id="workspace-viewer-pane" class="workspace-viewer-pane" data-testid="workspace-viewer-pane" style="flex: 1; overflow: auto;"></div>
+        <div id="workspace-viewer-pane" class="workspace-viewer-pane" data-testid="workspace-viewer-pane" tabindex="0" role="region" aria-label="Document preview" style="flex: 1; overflow: auto;"></div>
         <div id="workspace-editor-pane" class="workspace-editor-pane hidden" data-testid="workspace-editor-pane">
           <div id="workspace-code-editor-host" data-testid="workspace-code-editor-host" style="flex: 1; min-height: 0; display: flex;"></div>
-          <div id="workspace-validation-banner" class="validation-error hidden" data-testid="workspace-validation-banner"></div>
+          <div id="workspace-validation-banner" class="validation-error hidden" data-testid="workspace-validation-banner" role="alert" aria-live="polite"></div>
         </div>
       </div>
 
