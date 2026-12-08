@@ -1,9 +1,17 @@
 package com.github.mattiasgreen.wiremock.casual;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.github.tomakehurst.wiremock.client.WireMock;
+import com.github.tomakehurst.wiremock.common.Metadata;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import javax.transaction.xa.Xid;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -197,6 +205,100 @@ class CasualWireMockGatewayUnitTest {
         assertThat(koi8ReplyBytes).isEqualTo(expectedKoi8Bytes);
         assertThat(CasualBufferUtils.extractPayload(koi8Reply.getServiceBuffer(), koi8r))
                 .isEqualTo(cyrillicText);
+    }
+
+    @Test
+    @DisplayName("Unit Test: Invalid casual:// proxy URI fails cleanly with TPESVCERR")
+    void testInvalidCasualProxyUriReturnsTpeSvcErr() {
+        store.addStubMapping(WireMock.post(WireMock.urlEqualTo("/__casual/services/bad/uri"))
+                .withMetadata(Metadata.metadata().attr("targetBaseUrl", "casual://missing-port"))
+                .willReturn(WireMock.aResponse().withStatus(200))
+                .build());
+
+        CasualServiceCallReplyMessage reply = gateway.handleServiceCall(buildRequest("bad/uri", "{}"));
+        assertThat(reply.getError()).isEqualTo(ErrorState.TPESVCERR);
+    }
+
+    @Test
+    @DisplayName("Unit Test: Concurrent proxy calls with null execution ID do not trigger false TPENOENT cycle errors")
+    void testConcurrentProxyCallsWithNullExecutionIdDoNotTriggerFalseCycle() throws Exception {
+        CountDownLatch bothEntered = new CountDownLatch(2);
+        CountDownLatch releaseUpstream = new CountDownLatch(1);
+        CasualServer upstream = CasualServer.builder()
+                .port(0)
+                .serviceHandler(req -> {
+                    bothEntered.countDown();
+                    try {
+                        releaseUpstream.await(3, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                    return CasualServiceCallReplyMessage.createBuilder()
+                            .setProtocolVersion(ProtocolVersion.VERSION_1_0)
+                            .setExecution(req.getExecution() != null ? req.getExecution() : UUID.randomUUID())
+                            .setError(ErrorState.OK)
+                            .setTransactionState(TransactionState.TX_ACTIVE)
+                            .setServiceBuffer(ServiceBuffer.of(JsonBuffer.of("{\"ok\":true}")))
+                            .setXid(XID.NULL_XID)
+                            .build();
+                })
+                .build();
+
+        upstream.start();
+        ExecutorService callers = Executors.newFixedThreadPool(2);
+        try {
+            store.addStubMapping(WireMock.post(WireMock.urlEqualTo("/__casual/services/null-exec/svc"))
+                    .withMetadata(Metadata.metadata().attr("targetBaseUrl", "casual://127.0.0.1:" + upstream.getPort()))
+                    .willReturn(WireMock.aResponse().withStatus(200))
+                    .build());
+
+            CasualServiceCallRequestMessage reqWithNullExec1 = CasualServiceCallRequestMessage.createBuilder()
+                    .setProtocolVersion(ProtocolVersion.VERSION_1_0)
+                    .setExecution(null)
+                    .setServiceName("null-exec/svc")
+                    .setServiceBuffer(ServiceBuffer.of(JsonBuffer.of("{\"call\":1}")))
+                    .setXid(XID.NULL_XID)
+                    .build();
+            CasualServiceCallRequestMessage reqWithNullExec2 = CasualServiceCallRequestMessage.createBuilder()
+                    .setProtocolVersion(ProtocolVersion.VERSION_1_0)
+                    .setExecution(null)
+                    .setServiceName("null-exec/svc")
+                    .setServiceBuffer(ServiceBuffer.of(JsonBuffer.of("{\"call\":2}")))
+                    .setXid(XID.NULL_XID)
+                    .build();
+
+            Future<CasualServiceCallReplyMessage> f1 =
+                    callers.submit(() -> gateway.handleServiceCall(reqWithNullExec1));
+            Future<CasualServiceCallReplyMessage> f2 =
+                    callers.submit(() -> gateway.handleServiceCall(reqWithNullExec2));
+
+            assertThat(bothEntered.await(3, TimeUnit.SECONDS)).isTrue();
+            releaseUpstream.countDown();
+
+            CasualServiceCallReplyMessage r1 = f1.get(5, TimeUnit.SECONDS);
+            CasualServiceCallReplyMessage r2 = f2.get(5, TimeUnit.SECONDS);
+            assertThat(r1.getError()).isEqualTo(ErrorState.OK);
+            assertThat(r2.getError()).isEqualTo(ErrorState.OK);
+        } finally {
+            releaseUpstream.countDown();
+            callers.shutdownNow();
+            gateway.close();
+            upstream.close();
+        }
+    }
+
+    @Test
+    @DisplayName("Unit Test: CasualWireMockGateway guards against double-start")
+    void testGatewayGuardsAgainstDoubleStart() throws Exception {
+        try {
+            gateway.start();
+            assertThat(gateway.isRunning()).isTrue();
+            assertThatThrownBy(gateway::start)
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("already running");
+        } finally {
+            gateway.close();
+        }
     }
 
     private CasualServiceCallRequestMessage buildRequest(String serviceName, String jsonPayload) {

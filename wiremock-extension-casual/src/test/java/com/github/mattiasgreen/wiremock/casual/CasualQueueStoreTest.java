@@ -1,7 +1,12 @@
 package com.github.mattiasgreen.wiremock.casual;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.github.mattiasgreen.wiremock.casual.core.CasualQueueRules;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
 import java.util.UUID;
 import javax.transaction.xa.Xid;
 import org.junit.jupiter.api.BeforeEach;
@@ -242,5 +247,101 @@ class CasualQueueStoreTest {
         store.purgeQueue(queue);
         assertThat(store.getQueueSize(queue)).isEqualTo(0);
         assertThat(store.peekMessages(queue)).isEmpty();
+    }
+
+    @Test
+    @DisplayName("Should preserve exact FIFO order (M1, M2, M3) when rolling back multi-message transactional dequeue")
+    void shouldPreserveFifoOrderOnMultiMessageTransactionalRollback() {
+        String queue = "fifo.rollback.q";
+        store.createQueue(queue, 3, 0);
+
+        store.enqueue(createEnqueueReq(queue, "{\"seq\":1}", null), ProtocolVersion.VERSION_1_3);
+        store.enqueue(createEnqueueReq(queue, "{\"seq\":2}", null), ProtocolVersion.VERSION_1_3);
+        store.enqueue(createEnqueueReq(queue, "{\"seq\":3}", null), ProtocolVersion.VERSION_1_3);
+        store.enqueue(createEnqueueReq(queue, "{\"seq\":4}", null), ProtocolVersion.VERSION_1_3);
+
+        Xid tx = XID.of(new byte[] {11, 12}, new byte[] {13, 14}, 77);
+        CasualDequeueReplyMessage d1 = store.dequeue(createDequeueReq(queue, tx), ProtocolVersion.VERSION_1_3);
+        CasualDequeueReplyMessage d2 = store.dequeue(createDequeueReq(queue, tx), ProtocolVersion.VERSION_1_3);
+        CasualDequeueReplyMessage d3 = store.dequeue(createDequeueReq(queue, tx), ProtocolVersion.VERSION_1_3);
+
+        assertThat(CasualBufferUtils.extractPayload(d1.getMessages().get(0).getPayload()))
+                .isEqualTo("{\"seq\":1}");
+        assertThat(CasualBufferUtils.extractPayload(d2.getMessages().get(0).getPayload()))
+                .isEqualTo("{\"seq\":2}");
+        assertThat(CasualBufferUtils.extractPayload(d3.getMessages().get(0).getPayload()))
+                .isEqualTo("{\"seq\":3}");
+        assertThat(store.getQueueSize(queue)).isEqualTo(1);
+
+        // Rollback must restore M1, M2, M3 in exact original FIFO order ahead of M4
+        store.rollback(tx);
+        assertThat(store.getQueueSize(queue)).isEqualTo(4);
+
+        List<String> payloads = store.peekMessages(queue).stream()
+                .map(m -> CasualBufferUtils.extractPayload(m.getPayload()))
+                .toList();
+        assertThat(payloads).containsExactly("{\"seq\":1}", "{\"seq\":2}", "{\"seq\":3}", "{\"seq\":4}");
+    }
+
+    @Test
+    @DisplayName(
+            "Should reap expired abandoned transactions and release both uncommitted enqueues and in-flight dequeues")
+    void shouldReapExpiredTransactionsAndRestoreInFlightMessages() {
+        String queue = "reaper.q";
+        store.createQueue(queue, 3, 0);
+        store.enqueue(createEnqueueReq(queue, "{\"item\":\"A\"}", null), ProtocolVersion.VERSION_1_3);
+        store.enqueue(createEnqueueReq(queue, "{\"item\":\"B\"}", null), ProtocolVersion.VERSION_1_3);
+
+        Xid abandonedTx = XID.of(new byte[] {21, 22}, new byte[] {23, 24}, 88);
+        store.dequeue(createDequeueReq(queue, abandonedTx), ProtocolVersion.VERSION_1_3);
+        store.dequeue(createDequeueReq(queue, abandonedTx), ProtocolVersion.VERSION_1_3);
+        store.enqueue(createEnqueueReq(queue, "{\"staged\":\"discard\"}", abandonedTx), ProtocolVersion.VERSION_1_3);
+
+        assertThat(store.getQueueSize(queue)).isZero();
+        assertThat(store.getActiveTransactionCount()).isEqualTo(1);
+
+        // Not yet expired with a 1-hour TTL
+        assertThat(store.reapExpiredTransactions(Instant.now(), Duration.ofHours(1)))
+                .isZero();
+        assertThat(store.getActiveTransactionCount()).isEqualTo(1);
+
+        // Expired when evaluated 10 minutes in the future with a 5-minute TTL
+        int reaped = store.reapExpiredTransactions(Instant.now().plus(Duration.ofMinutes(10)), Duration.ofMinutes(5));
+        assertThat(reaped).isEqualTo(1);
+        assertThat(store.getActiveTransactionCount()).isZero();
+
+        List<String> restored = store.peekMessages(queue).stream()
+                .map(m -> CasualBufferUtils.extractPayload(m.getPayload()))
+                .toList();
+        assertThat(restored).containsExactly("{\"item\":\"A\"}", "{\"item\":\"B\"}");
+    }
+
+    @Test
+    @DisplayName("Should enforce bounded queue depth and pure CasualQueueRules invariants")
+    void shouldEnforceBoundedQueueDepthAndPureRules() {
+        CasualQueueStore bounded = new CasualQueueStore(2, 10);
+        String queue = "bounded.q";
+        bounded.createQueue(queue, 3, 0);
+
+        assertThat(bounded.enqueue(createEnqueueReq(queue, "{\"n\":1}", null), ProtocolVersion.VERSION_1_3)
+                        .getCode())
+                .isEqualTo(QueueErrorCode.OK);
+        assertThat(bounded.enqueue(createEnqueueReq(queue, "{\"n\":2}", null), ProtocolVersion.VERSION_1_3)
+                        .getCode())
+                .isEqualTo(QueueErrorCode.OK);
+        assertThat(bounded.enqueue(createEnqueueReq(queue, "{\"n\":3}", null), ProtocolVersion.VERSION_1_3)
+                        .getCode())
+                .isEqualTo(QueueErrorCode.SYSTEM);
+        assertThat(bounded.getQueueSize(queue)).isEqualTo(2);
+
+        Instant base = Instant.parse("2026-01-01T00:00:00Z");
+        assertThat(CasualQueueRules.decideRollbackDisposition("q", 1, 3, 500, base))
+                .isEqualTo(new CasualQueueRules.RollbackDisposition.RequeueWithDelay(base.plusMillis(500)));
+        assertThat(CasualQueueRules.decideRollbackDisposition("q", 3, 3, 500, base))
+                .isEqualTo(new CasualQueueRules.RollbackDisposition.RouteToDlq("q.error"));
+        assertThat(CasualQueueRules.reverseForHeadReinsertion(List.of("M1", "M2", "M3")))
+                .containsExactly("M3", "M2", "M1");
+        assertThatThrownBy(() -> CasualQueueRules.isTransactionExpired(base, base, Duration.ofSeconds(-1)))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 }

@@ -1,5 +1,6 @@
 package com.github.mattiasgreen.wiremock.casual;
 
+import com.github.mattiasgreen.wiremock.casual.core.CasualEndpointUri;
 import com.github.tomakehurst.wiremock.WireMockServer;
 import com.github.tomakehurst.wiremock.extension.WireMockServices;
 import com.github.tomakehurst.wiremock.http.ImmutableRequest;
@@ -8,13 +9,8 @@ import com.github.tomakehurst.wiremock.stubbing.StubMapping;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
-import java.net.URI;
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -24,8 +20,6 @@ import org.slf4j.LoggerFactory;
 import se.laz.casual.api.flags.AtmiFlags;
 import se.laz.casual.api.flags.ErrorState;
 import se.laz.casual.network.ProtocolVersion;
-import se.laz.casual.network.messages.domain.TransactionType;
-import se.laz.casual.network.protocol.messages.domain.CasualDomainDiscoveryReplyMessage;
 import se.laz.casual.network.protocol.messages.domain.CasualDomainDiscoveryRequestMessage;
 import se.laz.casual.network.protocol.messages.domain.Service;
 import se.laz.casual.network.protocol.messages.queue.CasualDequeueReplyMessage;
@@ -61,13 +55,12 @@ public class CasualWireMockGateway
 
     private final int port;
     private final CasualStorePort storePort;
-    private final int upstreamTimeoutSeconds;
     private final int workerThreads;
     private final UUID domainId;
     private final String domainName;
 
-    private final ConcurrentHashMap<String, CasualClient> upstreamClients = new ConcurrentHashMap<>();
-    private final Set<UUID> inFlightDiscoveryExecutions = ConcurrentHashMap.newKeySet();
+    private final CasualUpstreamClientPool upstreamClientPool;
+    private final CasualServiceDiscovery serviceDiscovery;
     private final Set<String> inFlightProxyCalls = ConcurrentHashMap.newKeySet();
     private final CasualTransactionCoordinator transactionCoordinator = new CasualTransactionCoordinator();
     private final CasualQueueStore queueStore = new CasualQueueStore();
@@ -98,10 +91,12 @@ public class CasualWireMockGateway
     public CasualWireMockGateway(int port, CasualStorePort storePort, int upstreamTimeoutSeconds, int workerThreads) {
         this.port = port;
         this.storePort = storePort != null ? storePort : resolveDefaultStorePort(null, "http://localhost:8080");
-        this.upstreamTimeoutSeconds = upstreamTimeoutSeconds > 0 ? upstreamTimeoutSeconds : resolveDefaultTimeout();
+        int effectiveTimeout = upstreamTimeoutSeconds > 0 ? upstreamTimeoutSeconds : resolveDefaultTimeout();
         this.workerThreads = Math.max(0, workerThreads);
         this.domainId = UUID.randomUUID();
         this.domainName = "wiremock-casual-domain";
+        this.upstreamClientPool = new CasualUpstreamClientPool(domainId, domainName, effectiveTimeout);
+        this.serviceDiscovery = new CasualServiceDiscovery(this.storePort, this.upstreamClientPool);
     }
 
     static CasualStorePort resolveDefaultStorePort(WireMockServer wireMockServer, String wireMockBaseUrl) {
@@ -180,29 +175,37 @@ public class CasualWireMockGateway
     }
 
     public synchronized void start() throws InterruptedException {
-        server = CasualServer.builder()
+        if (server != null && server.isRunning()) {
+            throw new IllegalStateException("CasualWireMockGateway is already running on port " + server.getPort());
+        }
+        CasualServer newServer = buildCasualServer();
+        newServer.start();
+        server = newServer;
+        LOG.info("CasualWireMockGateway listening on TCP port {}", newServer.getPort());
+    }
+
+    private CasualServer buildCasualServer() {
+        return CasualServer.builder()
                 .port(port)
                 .domainId(domainId)
                 .domainName(domainName)
                 .discoveryHandler(new CasualServer.DiscoveryHandler() {
                     @Override
                     public List<Service> discover(List<String> serviceNames) {
-                        return handleDiscovery(serviceNames);
+                        return serviceDiscovery.discover(serviceNames);
                     }
 
                     @Override
                     public List<Service> discover(CasualDomainDiscoveryRequestMessage request) {
-                        return handleDiscovery(request);
+                        return serviceDiscovery.discover(request);
                     }
                 })
                 .serviceHandler(this)
                 .transactionHandler(this)
                 .queueHandler(this)
-                .queueDiscoveryHandler((names, ver) -> queueStore.getDiscoveredQueues(names, ver))
+                .queueDiscoveryHandler(queueStore::getDiscoveredQueues)
                 .workerThreads(workerThreads)
                 .build();
-        server.start();
-        LOG.info("CasualWireMockGateway listening on TCP port {}", server.getPort());
     }
 
     public synchronized int getPort() {
@@ -234,14 +237,7 @@ public class CasualWireMockGateway
             server.close();
             server = null;
         }
-        for (Map.Entry<String, CasualClient> entry : upstreamClients.entrySet()) {
-            try {
-                entry.getValue().close();
-            } catch (Exception e) {
-                LOG.debug("Error closing pooled upstream client [{}]: {}", entry.getKey(), e.getMessage());
-            }
-        }
-        upstreamClients.clear();
+        upstreamClientPool.close();
         LOG.info("CasualWireMockGateway stopped");
     }
 
@@ -261,96 +257,103 @@ public class CasualWireMockGateway
 
     public CasualServiceCallReplyMessage handleServiceCall(
             CasualServiceCallRequestMessage req, SocketAddress remoteAddress) {
-        String serviceName = req.getServiceName();
         String clientIp = extractClientIp(remoteAddress);
         ImmutableRequest wiremockRequest = CasualHttpMediation.buildProbeRequest(storePort.getBaseUrl(), req, clientIp);
-
         Optional<StubMapping> matchedStubOpt = storePort.findMatchingStub(wiremockRequest);
-
         if (matchedStubOpt.isPresent()) {
-            StubMapping stub = matchedStubOpt.get();
-
-            // Branch A: Matched a Casual Proxy Stub (targetBaseUrl = "casual://host:port")
-            if (isCasualProxyStub(stub)) {
-                String targetUrl = extractCasualTargetUrl(stub);
-                if (LOG.isDebugEnabled()) {
-                    boolean transactional =
-                            !isNoReply(req) && !isNoTran(req) && transactionCoordinator.isTransactional(req.getXid());
-                    LOG.debug(
-                            "[CASUAL-GATEWAY-PROXY] Service [{}] matched proxy stub [{}] -> pure TCP forwarding to {} (flags={}, transactional={}, timeoutNs={})",
-                            sanitizeLog(serviceName),
-                            stub.getId(),
-                            sanitizeLog(targetUrl),
-                            CasualProtocolConfig.safeXatmiFlags(req),
-                            transactional,
-                            req.getTimeout());
-                }
-                return executePureCasualProxy(req, stub, wiremockRequest, targetUrl);
-            }
-
-            // Branch B: Matched an Offline Mock Stub
-            LOG.debug("[CASUAL-GATEWAY-MOCK] Service [{}] matched offline mock stub [{}]", serviceName, stub.getId());
-            CasualHttpMediation.ExecutionResult result =
-                    CasualHttpMediation.translateOfflineStub(req, stub, wiremockRequest, storePort);
-            if (!isNoReply(req) && !isNoTran(req)) {
-                transactionCoordinator.recordLocalCall(
-                        req.getXid(), result.prepareVote(), result.commitVote(), result.rollbackVote());
-            }
-            storePort.recordServeEvent(result.serveEvent());
-            return result.reply();
+            return handleMatchedStub(req, matchedStubOpt.get(), wiremockRequest);
         }
+        return handleUnmatchedService(req, wiremockRequest);
+    }
 
-        // Branch C: Unmatched -> fail fast
-        String bufferType =
-                (req.getServiceBuffer() != null && !req.getServiceBuffer().isEmpty())
-                        ? req.getServiceBuffer().getType()
-                        : "JSON";
+    private CasualServiceCallReplyMessage handleMatchedStub(
+            CasualServiceCallRequestMessage req, StubMapping stub, ImmutableRequest wiremockRequest) {
+        String serviceName = req.getServiceName();
+        if (CasualServiceDiscovery.isCasualTargetStub(stub)) {
+            String targetUrl = CasualServiceDiscovery.extractCasualTargetUrl(stub);
+            logProxyMatch(req, stub, serviceName, targetUrl);
+            return executePureCasualProxy(req, stub, wiremockRequest, targetUrl);
+        }
+        LOG.debug(
+                "[CASUAL-GATEWAY-MOCK] Service [{}] matched offline mock stub [{}]",
+                sanitizeLog(serviceName),
+                stub.getId());
+        CasualHttpMediation.ExecutionResult result =
+                CasualHttpMediation.translateOfflineStub(req, stub, wiremockRequest, storePort);
+        if (!isNoReply(req) && !isNoTran(req)) {
+            transactionCoordinator.recordLocalCall(
+                    req.getXid(), result.prepareVote(), result.commitVote(), result.rollbackVote());
+        }
+        storePort.recordServeEvent(result.serveEvent());
+        return result.reply();
+    }
 
+    private void logProxyMatch(
+            CasualServiceCallRequestMessage req, StubMapping stub, String serviceName, String targetUrl) {
+        if (!LOG.isDebugEnabled()) {
+            return;
+        }
+        boolean transactional =
+                !isNoReply(req) && !isNoTran(req) && transactionCoordinator.isTransactional(req.getXid());
+        LOG.debug(
+                "[CASUAL-GATEWAY-PROXY] Service [{}] matched proxy stub [{}] -> pure TCP forwarding to {} (flags={}, transactional={}, timeoutNs={})",
+                sanitizeLog(serviceName),
+                stub.getId(),
+                sanitizeLog(targetUrl),
+                CasualProtocolConfig.safeXatmiFlags(req),
+                transactional,
+                req.getTimeout());
+    }
+
+    private CasualServiceCallReplyMessage handleUnmatchedService(
+            CasualServiceCallRequestMessage req, ImmutableRequest wiremockRequest) {
+        String serviceName = req.getServiceName();
+        String bufferType = resolveUnmatchedBufferType(req);
         if (!CasualBufferUtils.isJsonType(bufferType) && !CasualBufferUtils.isCStringType(bufferType)) {
             LOG.error(
                     "[CASUAL-GATEWAY-INVALID-TYPE] Service [{}] bufferType [{}] unmatched without proxy. Returning TPEITYPE.",
-                    serviceName,
-                    bufferType);
-            ServeEvent unmatchedEvent =
-                    CasualHttpMediation.buildUnmatchedServeEvent(wiremockRequest, ErrorState.TPEITYPE);
-            storePort.recordServeEvent(unmatchedEvent);
+                    sanitizeLog(serviceName),
+                    sanitizeLog(bufferType));
+            storePort.recordServeEvent(
+                    CasualHttpMediation.buildUnmatchedServeEvent(wiremockRequest, ErrorState.TPEITYPE));
             return CasualHttpMediation.buildErrorReply(req, ErrorState.TPEITYPE);
         }
-
         LOG.error(
-                "[CASUAL-GATEWAY-NOTFOUND] Service [{}] unmatched in WireMock stubs. Returning TPENOENT.", serviceName);
-        ServeEvent unmatchedEvent = CasualHttpMediation.buildUnmatchedServeEvent(wiremockRequest, ErrorState.TPENOENT);
-        storePort.recordServeEvent(unmatchedEvent);
+                "[CASUAL-GATEWAY-NOTFOUND] Service [{}] unmatched in WireMock stubs. Returning TPENOENT.",
+                sanitizeLog(serviceName));
+        storePort.recordServeEvent(CasualHttpMediation.buildUnmatchedServeEvent(wiremockRequest, ErrorState.TPENOENT));
         return CasualHttpMediation.buildErrorReply(req, ErrorState.TPENOENT);
+    }
+
+    private static String resolveUnmatchedBufferType(CasualServiceCallRequestMessage req) {
+        if (req.getServiceBuffer() != null && !req.getServiceBuffer().isEmpty()) {
+            return req.getServiceBuffer().getType();
+        }
+        return "JSON";
     }
 
     private CasualServiceCallReplyMessage executePureCasualProxy(
             CasualServiceCallRequestMessage req, StubMapping stub, ImmutableRequest wiremockRequest, String targetUrl) {
         String serviceName = req.getServiceName() != null ? req.getServiceName() : "";
-        String cycleKey = (req.getExecution() != null ? req.getExecution().toString() : "no-exec") + ":" + serviceName;
-        if (!inFlightProxyCalls.add(cycleKey)) {
+        UUID execution = req.getExecution();
+        String cycleKey = execution != null ? execution + ":" + serviceName : null;
+        if (cycleKey != null && !inFlightProxyCalls.add(cycleKey)) {
             LOG.warn(
                     "[CASUAL-GATEWAY-LOOP] Detected proxy routing cycle for service [{}] (execution={}) -> failing fast with TPENOENT",
                     sanitizeLog(serviceName),
-                    req.getExecution());
-            ServeEvent loopEvent = CasualHttpMediation.buildUnmatchedServeEvent(wiremockRequest, ErrorState.TPENOENT);
-            storePort.recordServeEvent(loopEvent);
+                    execution);
+            storePort.recordServeEvent(
+                    CasualHttpMediation.buildUnmatchedServeEvent(wiremockRequest, ErrorState.TPENOENT));
             return CasualHttpMediation.buildErrorReply(req, ErrorState.TPENOENT);
         }
         try {
-            URI uri = URI.create(targetUrl);
-            CasualClient client = getOrCreateUpstreamClient(uri.getHost(), uri.getPort());
-
-            if (!isNoReply(req) && !isNoTran(req) && transactionCoordinator.isTransactional(req.getXid())) {
-                transactionCoordinator.enlistUpstreamClient(req.getXid(), client);
-            }
+            CasualEndpointUri endpoint = CasualEndpointUri.parse(targetUrl);
+            CasualClient client = upstreamClientPool.getOrConnect(endpoint);
+            enlistIfTransactional(req, client);
 
             CasualServiceCallReplyMessage upstreamReply = client.forwardServiceCall(req);
-
-            ServeEvent proxiedEvent =
-                    CasualHttpMediation.buildProxiedServeEvent(stub, wiremockRequest, targetUrl, upstreamReply);
-            storePort.recordServeEvent(proxiedEvent);
-
+            storePort.recordServeEvent(
+                    CasualHttpMediation.buildProxiedServeEvent(stub, wiremockRequest, targetUrl, upstreamReply));
             return upstreamReply;
         } catch (Exception e) {
             LOG.error(
@@ -361,189 +364,20 @@ public class CasualWireMockGateway
                     e);
             return CasualHttpMediation.buildErrorReply(req, ErrorState.TPESVCERR);
         } finally {
-            inFlightProxyCalls.remove(cycleKey);
-        }
-    }
-
-    private List<Service> handleDiscovery(List<String> requestedNames) {
-        return discoverServices(null, null, requestedNames);
-    }
-
-    private List<Service> handleDiscovery(CasualDomainDiscoveryRequestMessage req) {
-        if (req == null) {
-            return Collections.emptyList();
-        }
-        return discoverServices(req.getExecution(), req.getDomainId(), req.getServiceNames());
-    }
-
-    private List<Service> discoverServices(UUID execution, UUID requesterDomainId, List<String> requestedNames) {
-        if (execution != null && !inFlightDiscoveryExecutions.add(execution)) {
-            LOG.debug("[CASUAL-GATEWAY-DISCOVERY] Suppressing cyclic discovery probe (execution={})", execution);
-            return Collections.emptyList();
-        }
-        try {
-            Map<String, Service> aggregated = new LinkedHashMap<>();
-
-            Set<String> upstreamTargets = new LinkedHashSet<>();
-            Set<String> localStubNames = new LinkedHashSet<>();
-            List<StubMapping> nonProxyStubs = new ArrayList<>();
-
-            for (StubMapping stub : storePort.getActiveStubMappings()) {
-                if (isCasualProxyStub(stub)) {
-                    String target = extractCasualTargetUrl(stub);
-                    if (target != null && target.startsWith("casual://")) {
-                        upstreamTargets.add(target);
-                    }
-                } else {
-                    nonProxyStubs.add(stub);
-                    extractLocalStubServiceName(stub).ifPresent(localStubNames::add);
-                }
-            }
-
-            List<String> namesToQuery = requestedNames != null ? requestedNames : Collections.emptyList();
-            for (String targetUrl : upstreamTargets) {
-                try {
-                    URI uri = URI.create(targetUrl);
-                    CasualClient client = getOrCreateUpstreamClient(uri.getHost(), uri.getPort());
-                    UUID remoteDomainId = client.getRemoteDomainId();
-                    if (requesterDomainId != null && requesterDomainId.equals(remoteDomainId)) {
-                        LOG.debug(
-                                "[CASUAL-GATEWAY-DISCOVERY] Skipping split-horizon upstream discovery to [{}] (domainId={})",
-                                sanitizeLog(targetUrl),
-                                remoteDomainId);
-                        continue;
-                    }
-                    CasualDomainDiscoveryReplyMessage upstreamReply = execution != null
-                            ? client.discover(execution, namesToQuery)
-                            : client.discover(namesToQuery);
-                    if (upstreamReply != null && upstreamReply.getServices() != null) {
-                        for (Service s : upstreamReply.getServices()) {
-                            aggregated.put(s.getName(), s);
-                        }
-                    }
-                } catch (Exception e) {
-                    LOG.warn(
-                            "[CASUAL-GATEWAY-DISCOVERY] Failed to query upstream [{}] for domain discovery: {}",
-                            sanitizeLog(targetUrl),
-                            sanitizeLog(e.getMessage()));
-                }
-            }
-
-            for (String stubName : localStubNames) {
-                if (!aggregated.containsKey(stubName)) {
-                    aggregated.put(stubName, Service.of(stubName, "wiremock-stub", TransactionType.AUTOMATIC));
-                }
-            }
-
-            if (!namesToQuery.isEmpty()) {
-                for (String name : namesToQuery) {
-                    if (name == null || aggregated.containsKey(name)) {
-                        continue;
-                    }
-                    String serviceUrl = "/__casual/services/" + name;
-                    boolean matchesLocalStub = nonProxyStubs.stream()
-                            .anyMatch(stub -> stub.getRequest() != null
-                                    && stub.getRequest().getUrlMatcher() != null
-                                    && stub.getRequest()
-                                            .getUrlMatcher()
-                                            .match(serviceUrl)
-                                            .isExactMatch());
-                    if (matchesLocalStub) {
-                        aggregated.put(name, Service.of(name, "wiremock-stub", TransactionType.AUTOMATIC));
-                    }
-                }
-            }
-
-            return new ArrayList<>(aggregated.values());
-        } finally {
-            if (execution != null) {
-                inFlightDiscoveryExecutions.remove(execution);
+            if (cycleKey != null) {
+                inFlightProxyCalls.remove(cycleKey);
             }
         }
     }
 
-    private Optional<String> extractLocalStubServiceName(StubMapping stub) {
-        if (stub == null || stub.getRequest() == null) {
-            return Optional.empty();
+    private void enlistIfTransactional(CasualServiceCallRequestMessage req, CasualClient client) {
+        if (!isNoReply(req) && !isNoTran(req) && transactionCoordinator.isTransactional(req.getXid())) {
+            transactionCoordinator.enlistUpstreamClient(req.getXid(), client);
         }
-        String prefix = "/__casual/services/";
-        String exactUrl = stub.getRequest().getUrl();
-        if (exactUrl == null) {
-            exactUrl = stub.getRequest().getUrlPath();
-        }
-        if (exactUrl != null && exactUrl.startsWith(prefix)) {
-            String candidate = exactUrl.substring(prefix.length());
-            int queryIdx = candidate.indexOf('?');
-            if (queryIdx >= 0) {
-                candidate = candidate.substring(0, queryIdx);
-            }
-            if (!candidate.isBlank()) {
-                return Optional.of(candidate);
-            }
-        }
-        String patternUrl = stub.getRequest().getUrlPattern();
-        if (patternUrl == null) {
-            patternUrl = stub.getRequest().getUrlPathPattern();
-        }
-        if (patternUrl != null && patternUrl.startsWith(prefix)) {
-            String candidate = patternUrl.substring(prefix.length());
-            if (!candidate.isBlank() && !containsRegexMeta(candidate)) {
-                return Optional.of(candidate);
-            }
-        }
-        return Optional.empty();
-    }
-
-    private static boolean containsRegexMeta(String value) {
-        for (int i = 0; i < value.length(); i++) {
-            char c = value.charAt(i);
-            if (c == '*' || c == '.' || c == '(' || c == '[' || c == '+' || c == '?' || c == '^' || c == '$') {
-                return true;
-            }
-        }
-        return false;
     }
 
     private static String sanitizeLog(String value) {
-        return value != null ? value.replaceAll("[\r\n]", "") : "";
-    }
-
-    private boolean isCasualProxyStub(StubMapping stub) {
-        if (stub == null) return false;
-        String target = extractCasualTargetUrl(stub);
-        return target != null && target.startsWith("casual://");
-    }
-
-    private String extractCasualTargetUrl(StubMapping stub) {
-        if (stub == null) return null;
-        if (stub.getMetadata() != null) {
-            Object target = stub.getMetadata().get("targetBaseUrl");
-            if (target != null && !target.toString().isBlank()) {
-                return target.toString().trim();
-            }
-            Object proxyUrl = stub.getMetadata().get("proxyBaseUrl");
-            if (proxyUrl != null && !proxyUrl.toString().isBlank()) {
-                return proxyUrl.toString().trim();
-            }
-        }
-        if (stub.getResponse() != null && stub.getResponse().getProxyBaseUrl() != null) {
-            String p = stub.getResponse().getProxyBaseUrl().trim();
-            if (p.startsWith("casual://")) {
-                return p;
-            }
-        }
-        return null;
-    }
-
-    private synchronized CasualClient getOrCreateUpstreamClient(String host, int port) {
-        String key = host + ":" + port;
-        CasualClient client = upstreamClients.get(key);
-        if (client == null || !client.isConnected()) {
-            client = new CasualClient(host, port, domainId, domainName, upstreamTimeoutSeconds);
-            client.connect();
-            upstreamClients.put(key, client);
-        }
-        return client;
+        return Objects.requireNonNullElse(value, "").replaceAll("[\r\n]", "");
     }
 
     private static boolean isNoReply(CasualServiceCallRequestMessage req) {

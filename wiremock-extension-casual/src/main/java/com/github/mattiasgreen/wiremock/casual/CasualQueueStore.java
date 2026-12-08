@@ -1,5 +1,7 @@
 package com.github.mattiasgreen.wiremock.casual;
 
+import com.github.mattiasgreen.wiremock.casual.core.CasualQueueRules;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -92,11 +94,11 @@ public class CasualQueueStore {
                 String replyQueue,
                 ServiceBuffer payload,
                 Instant availableSince) {
-            this.id = id != null ? id : UUID.randomUUID();
-            this.correlationInformation = correlationInformation != null ? correlationInformation : "";
-            this.replyQueue = replyQueue != null ? replyQueue : "";
+            this.id = Objects.requireNonNullElseGet(id, UUID::randomUUID);
+            this.correlationInformation = Objects.requireNonNullElse(correlationInformation, "");
+            this.replyQueue = Objects.requireNonNullElse(replyQueue, "");
             this.payload = payload;
-            this.availableSince = availableSince != null ? availableSince : Instant.now();
+            this.availableSince = Objects.requireNonNullElseGet(availableSince, Instant::now);
             this.timestamp = Instant.now();
         }
 
@@ -150,32 +152,40 @@ public class CasualQueueStore {
         }
     }
 
-    private static class TxEnqueueEntry {
-        final String queueName;
-        final StoredMessage message;
+    private record TxEnqueueEntry(String queueName, StoredMessage message) {}
 
-        TxEnqueueEntry(String queueName, StoredMessage message) {
-            this.queueName = queueName;
-            this.message = message;
-        }
-    }
+    private record TxDequeueEntry(String queueName, StoredMessage message) {}
 
-    private static class TxDequeueEntry {
-        final String queueName;
-        final StoredMessage message;
-
-        TxDequeueEntry(String queueName, StoredMessage message) {
-            this.queueName = queueName;
-            this.message = message;
-        }
-    }
-
+    private final int maxQueueDepth;
+    private final int maxInFlightTransactions;
     private final Map<String, QueueConfig> queueConfigs = new ConcurrentHashMap<>();
     private final Map<String, Deque<StoredMessage>> queues = new ConcurrentHashMap<>();
     private final Map<Xid, List<TxEnqueueEntry>> uncommittedEnqueues = new ConcurrentHashMap<>();
     private final Map<Xid, List<TxDequeueEntry>> inFlightDequeues = new ConcurrentHashMap<>();
+    private final Map<Xid, Instant> activeTransactionTimestamps = new ConcurrentHashMap<>();
 
-    public CasualQueueStore() {}
+    public CasualQueueStore() {
+        this(CasualQueueRules.DEFAULT_MAX_QUEUE_DEPTH, CasualQueueRules.DEFAULT_MAX_IN_FLIGHT_TRANSACTIONS);
+    }
+
+    public CasualQueueStore(int maxQueueDepth, int maxInFlightTransactions) {
+        this.maxQueueDepth = maxQueueDepth > 0 ? maxQueueDepth : CasualQueueRules.DEFAULT_MAX_QUEUE_DEPTH;
+        this.maxInFlightTransactions = maxInFlightTransactions > 0
+                ? maxInFlightTransactions
+                : CasualQueueRules.DEFAULT_MAX_IN_FLIGHT_TRANSACTIONS;
+    }
+
+    public int getMaxQueueDepth() {
+        return maxQueueDepth;
+    }
+
+    public int getMaxInFlightTransactions() {
+        return maxInFlightTransactions;
+    }
+
+    public synchronized int getActiveTransactionCount() {
+        return activeTransactionTimestamps.size();
+    }
 
     public synchronized void createQueue(String name, long retries, long retryDelayMs) {
         queueConfigs.put(name, new QueueConfig(name, retries, retryDelayMs, true, true));
@@ -190,7 +200,7 @@ public class CasualQueueStore {
         QueueConfig config = queueConfigs.get(name);
         if (config == null) {
             createQueue(name, DEFAULT_RETRIES, DEFAULT_RETRY_DELAY_MS);
-            config = queueConfigs.get(name);
+            return queueConfigs.get(name);
         }
         return config;
     }
@@ -205,24 +215,39 @@ public class CasualQueueStore {
             return buildEnqueueReply(request.getExecution(), UUID.randomUUID(), version, QueueErrorCode.SYSTEM);
         }
 
-        UUID messageId = em.getId() != null ? em.getId() : UUID.randomUUID();
+        UUID messageId = Objects.requireNonNullElseGet(em.getId(), UUID::randomUUID);
         StoredMessage stored = new StoredMessage(
                 messageId, em.getCorrelationInformation(), em.getReplyQueue(), em.getPayload(), em.getAvailableSince());
 
         Xid xid = request.getXid();
+        Instant now = Instant.now();
         if (isTransactional(xid)) {
+            if (!registerActiveTransaction(xid, now)) {
+                LOG.warn(
+                        "[CASUAL-QUEUE-STORE] In-flight transaction limit ({}) reached; rejecting transactional enqueue on queue={}",
+                        maxInFlightTransactions,
+                        sanitizeLog(queueName));
+                return buildEnqueueReply(request.getExecution(), messageId, version, QueueErrorCode.SYSTEM);
+            }
             uncommittedEnqueues
                     .computeIfAbsent(xid, k -> new CopyOnWriteArrayList<>())
                     .add(new TxEnqueueEntry(queueName, stored));
             LOG.debug(
                     "[CASUAL-QUEUE-STORE] Staged uncommitted enqueue id={} on queue={} tx={}",
                     messageId,
-                    queueName,
+                    sanitizeLog(queueName),
                     xid);
         } else {
             Deque<StoredMessage> q = queues.computeIfAbsent(queueName, k -> new ArrayDeque<>());
+            if (CasualQueueRules.isQueueCapacityExceeded(q.size(), maxQueueDepth)) {
+                LOG.warn(
+                        "[CASUAL-QUEUE-STORE] Queue [{}] reached max depth ({}); rejecting enqueue",
+                        sanitizeLog(queueName),
+                        maxQueueDepth);
+                return buildEnqueueReply(request.getExecution(), messageId, version, QueueErrorCode.SYSTEM);
+            }
             q.addLast(stored);
-            LOG.debug("[CASUAL-QUEUE-STORE] Direct enqueue id={} on queue={}", messageId, queueName);
+            LOG.debug("[CASUAL-QUEUE-STORE] Direct enqueue id={} on queue={}", messageId, sanitizeLog(queueName));
         }
 
         return buildEnqueueReply(request.getExecution(), messageId, version, QueueErrorCode.OK);
@@ -237,24 +262,24 @@ public class CasualQueueStore {
             return buildDequeueReply(request.getExecution(), Collections.emptyList(), version, QueueErrorCode.SYSTEM);
         }
 
-        Deque<StoredMessage> q = queues.computeIfAbsent(queueName, k -> new ArrayDeque<>());
+        Xid xid = request.getXid();
         Instant now = Instant.now();
-
-        StoredMessage selected = null;
-        for (StoredMessage candidate : q) {
-            if (!candidate.getAvailableSince().isAfter(now)) {
-                selected = candidate;
-                break;
-            }
+        if (isTransactional(xid) && !registerActiveTransaction(xid, now)) {
+            LOG.warn(
+                    "[CASUAL-QUEUE-STORE] In-flight transaction limit ({}) reached; rejecting transactional dequeue on queue={}",
+                    maxInFlightTransactions,
+                    sanitizeLog(queueName));
+            return buildDequeueReply(request.getExecution(), Collections.emptyList(), version, QueueErrorCode.SYSTEM);
         }
 
+        Deque<StoredMessage> q = queues.computeIfAbsent(queueName, k -> new ArrayDeque<>());
+        StoredMessage selected = findNextAvailable(q, now);
         if (selected == null) {
             return buildDequeueReply(
                     request.getExecution(), Collections.emptyList(), version, QueueErrorCode.NO_MESSAGE);
         }
 
         q.remove(selected);
-        Xid xid = request.getXid();
         if (isTransactional(xid)) {
             inFlightDequeues
                     .computeIfAbsent(xid, k -> new CopyOnWriteArrayList<>())
@@ -262,29 +287,63 @@ public class CasualQueueStore {
             LOG.debug(
                     "[CASUAL-QUEUE-STORE] In-flight transactional dequeue id={} on queue={} tx={}",
                     selected.getId(),
-                    queueName,
+                    sanitizeLog(queueName),
                     xid);
         } else {
-            LOG.debug("[CASUAL-QUEUE-STORE] Direct dequeue id={} on queue={}", selected.getId(), queueName);
+            LOG.debug(
+                    "[CASUAL-QUEUE-STORE] Direct dequeue id={} on queue={}", selected.getId(), sanitizeLog(queueName));
         }
 
         List<DequeueMessage> messages = List.of(selected.toDequeueMessage());
         return buildDequeueReply(request.getExecution(), messages, version, QueueErrorCode.OK);
     }
 
+    private static StoredMessage findNextAvailable(Deque<StoredMessage> queue, Instant now) {
+        for (StoredMessage candidate : queue) {
+            if (!candidate.getAvailableSince().isAfter(now)) {
+                return candidate;
+            }
+        }
+        return null;
+    }
+
+    private boolean registerActiveTransaction(Xid xid, Instant now) {
+        boolean alreadyTracked = activeTransactionTimestamps.containsKey(xid);
+        if (CasualQueueRules.isInFlightTransactionLimitExceeded(
+                activeTransactionTimestamps.size(), alreadyTracked, maxInFlightTransactions)) {
+            reapExpiredTransactions(now, CasualQueueRules.DEFAULT_TRANSACTION_TTL);
+            if (CasualQueueRules.isInFlightTransactionLimitExceeded(
+                    activeTransactionTimestamps.size(), false, maxInFlightTransactions)) {
+                return false;
+            }
+        }
+        activeTransactionTimestamps.putIfAbsent(xid, now);
+        return true;
+    }
+
     public synchronized void commit(Xid xid) {
         if (!isTransactional(xid)) {
             return;
         }
+        activeTransactionTimestamps.remove(xid);
 
         List<TxEnqueueEntry> enqueues = uncommittedEnqueues.remove(xid);
         if (enqueues != null) {
             for (TxEnqueueEntry entry : enqueues) {
-                queues.computeIfAbsent(entry.queueName, k -> new ArrayDeque<>()).addLast(entry.message);
+                Deque<StoredMessage> targetQueue = queues.computeIfAbsent(entry.queueName, k -> new ArrayDeque<>());
+                if (CasualQueueRules.isQueueCapacityExceeded(targetQueue.size(), maxQueueDepth)) {
+                    LOG.warn(
+                            "[CASUAL-QUEUE-STORE] Queue [{}] reached max depth ({}) during commit; dropping id={}",
+                            sanitizeLog(entry.queueName),
+                            maxQueueDepth,
+                            entry.message.getId());
+                    continue;
+                }
+                targetQueue.addLast(entry.message);
                 LOG.debug(
                         "[CASUAL-QUEUE-STORE] Committed enqueue id={} to queue={}",
                         entry.message.getId(),
-                        entry.queueName);
+                        sanitizeLog(entry.queueName));
             }
         }
 
@@ -294,15 +353,36 @@ public class CasualQueueStore {
                 LOG.debug(
                         "[CASUAL-QUEUE-STORE] Committed dequeue (permanently consumed) id={} from queue={}",
                         entry.message.getId(),
-                        entry.queueName);
+                        sanitizeLog(entry.queueName));
             }
         }
     }
 
     public synchronized void rollback(Xid xid) {
+        rollbackAt(xid, Instant.now());
+    }
+
+    public synchronized int reapExpiredTransactions(Instant now, Duration ttl) {
+        Objects.requireNonNull(now, "now must not be null");
+        Objects.requireNonNull(ttl, "ttl must not be null");
+        List<Xid> expired = new ArrayList<>();
+        for (Map.Entry<Xid, Instant> entry : activeTransactionTimestamps.entrySet()) {
+            if (CasualQueueRules.isTransactionExpired(entry.getValue(), now, ttl)) {
+                expired.add(entry.getKey());
+            }
+        }
+        for (Xid xid : expired) {
+            LOG.warn("[CASUAL-QUEUE-STORE] Reaping expired transaction tx={} (ttl={})", xid, ttl);
+            rollbackAt(xid, now);
+        }
+        return expired.size();
+    }
+
+    private void rollbackAt(Xid xid, Instant now) {
         if (!isTransactional(xid)) {
             return;
         }
+        activeTransactionTimestamps.remove(xid);
 
         List<TxEnqueueEntry> enqueues = uncommittedEnqueues.remove(xid);
         if (enqueues != null) {
@@ -314,41 +394,59 @@ public class CasualQueueStore {
 
         List<TxDequeueEntry> dequeues = inFlightDequeues.remove(xid);
         if (dequeues != null) {
-            for (TxDequeueEntry entry : dequeues) {
-                QueueConfig config = getOrCreateConfig(entry.queueName);
-                entry.message.incrementRedelivered();
+            restoreRolledBackDequeues(dequeues, now);
+        }
+    }
 
-                if (entry.message.getRedelivered() >= config.getRetries()) {
-                    String dlq = entry.queueName + ".error";
-                    getOrCreateConfig(dlq);
-                    queues.computeIfAbsent(dlq, k -> new ArrayDeque<>()).addLast(entry.message);
-                    LOG.warn(
-                            "[CASUAL-QUEUE-STORE] Message id={} exceeded max retries ({} >= {}). Routed to DLQ queue [{}]",
-                            entry.message.getId(),
-                            entry.message.getRedelivered(),
-                            config.getRetries(),
-                            dlq);
-                } else {
-                    entry.message.setAvailableSince(Instant.now().plusMillis(config.getRetryDelayMs()));
-                    queues.computeIfAbsent(entry.queueName, k -> new ArrayDeque<>())
-                            .addFirst(entry.message);
-                    LOG.info(
-                            "[CASUAL-QUEUE-STORE] Rolled back dequeue id={}. Retry count {}/{}, delayed until {}",
-                            entry.message.getId(),
-                            entry.message.getRedelivered(),
-                            config.getRetries(),
-                            entry.message.getAvailableSince());
-                }
+    private void restoreRolledBackDequeues(List<TxDequeueEntry> dequeues, Instant now) {
+        List<TxDequeueEntry> toRequeue = new ArrayList<>();
+        for (TxDequeueEntry entry : dequeues) {
+            QueueConfig config = getOrCreateConfig(entry.queueName);
+            entry.message.incrementRedelivered();
+            CasualQueueRules.RollbackDisposition disposition = CasualQueueRules.decideRollbackDisposition(
+                    entry.queueName,
+                    entry.message.getRedelivered(),
+                    config.getRetries(),
+                    config.getRetryDelayMs(),
+                    now);
+            if (disposition instanceof CasualQueueRules.RollbackDisposition.RouteToDlq dlq) {
+                routeMessageToDlq(entry, config, dlq.dlqName());
+            } else if (disposition instanceof CasualQueueRules.RollbackDisposition.RequeueWithDelay requeue) {
+                entry.message.setAvailableSince(requeue.availableSince());
+                toRequeue.add(entry);
             }
         }
+        // Push back onto queue head in reverse order so original FIFO order (M1, M2, M3) is preserved.
+        for (TxDequeueEntry entry : CasualQueueRules.reverseForHeadReinsertion(toRequeue)) {
+            QueueConfig config = getOrCreateConfig(entry.queueName);
+            queues.computeIfAbsent(entry.queueName, k -> new ArrayDeque<>()).addFirst(entry.message);
+            LOG.info(
+                    "[CASUAL-QUEUE-STORE] Rolled back dequeue id={}. Retry count {}/{}, delayed until {}",
+                    entry.message.getId(),
+                    entry.message.getRedelivered(),
+                    config.getRetries(),
+                    entry.message.getAvailableSince());
+        }
+    }
+
+    private void routeMessageToDlq(TxDequeueEntry entry, QueueConfig config, String dlqName) {
+        getOrCreateConfig(dlqName);
+        queues.computeIfAbsent(dlqName, k -> new ArrayDeque<>()).addLast(entry.message);
+        LOG.warn(
+                "[CASUAL-QUEUE-STORE] Message id={} exceeded max retries ({} >= {}). Routed to DLQ queue [{}]",
+                entry.message.getId(),
+                entry.message.getRedelivered(),
+                config.getRetries(),
+                sanitizeLog(dlqName));
     }
 
     public synchronized List<Queue> getDiscoveredQueues(List<String> requestedNames, ProtocolVersion version) {
         List<Queue> result = new ArrayList<>();
-        ProtocolVersion ver = version != null ? version : ProtocolVersion.VERSION_1_0;
+        ProtocolVersion ver = Objects.requireNonNullElse(version, ProtocolVersion.VERSION_1_0);
+        List<String> filter = Objects.requireNonNullElse(requestedNames, Collections.emptyList());
 
         for (QueueConfig config : queueConfigs.values()) {
-            if (requestedNames == null || requestedNames.isEmpty() || requestedNames.contains(config.getName())) {
+            if (filter.isEmpty() || filter.contains(config.getName())) {
                 Queue q = Queue.createBuilder()
                         .withName(config.getName())
                         .withProtocolVersion(ver)
@@ -364,28 +462,20 @@ public class CasualQueueStore {
     }
 
     public synchronized int getQueueSize(String queueName) {
-        Deque<StoredMessage> q = queues.get(queueName);
-        return q != null ? q.size() : 0;
+        return queues.getOrDefault(queueName, new ArrayDeque<>()).size();
     }
 
     public synchronized List<StoredMessage> peekMessages(String queueName) {
-        Deque<StoredMessage> q = queues.get(queueName);
-        return q != null ? new ArrayList<>(q) : Collections.emptyList();
+        return new ArrayList<>(queues.getOrDefault(queueName, new ArrayDeque<>()));
     }
 
     public synchronized boolean deleteMessage(String queueName, UUID messageId) {
         Deque<StoredMessage> q = queues.get(queueName);
-        if (q == null || messageId == null) {
-            return false;
-        }
-        return q.removeIf(m -> messageId.equals(m.getId()));
+        return q != null && messageId != null && q.removeIf(m -> messageId.equals(m.getId()));
     }
 
     public synchronized void purgeQueue(String queueName) {
-        Deque<StoredMessage> q = queues.get(queueName);
-        if (q != null) {
-            q.clear();
-        }
+        queues.getOrDefault(queueName, new ArrayDeque<>()).clear();
     }
 
     public synchronized List<String> listQueues() {
@@ -396,15 +486,23 @@ public class CasualQueueStore {
         queues.clear();
         uncommittedEnqueues.clear();
         inFlightDequeues.clear();
+        activeTransactionTimestamps.clear();
     }
 
     public synchronized UUID enqueueDirect(
             String queueName, UUID messageId, String correlationInformation, String replyQueue, ServiceBuffer payload) {
-        UUID id = messageId != null ? messageId : UUID.randomUUID();
+        UUID id = Objects.requireNonNullElseGet(messageId, UUID::randomUUID);
         getOrCreateConfig(queueName);
         Deque<StoredMessage> q = queues.computeIfAbsent(queueName, k -> new ArrayDeque<>());
+        if (CasualQueueRules.isQueueCapacityExceeded(q.size(), maxQueueDepth)) {
+            throw new IllegalStateException("Queue [" + queueName + "] reached max depth of " + maxQueueDepth);
+        }
         q.addLast(new StoredMessage(id, correlationInformation, replyQueue, payload, Instant.now()));
         return id;
+    }
+
+    private static String sanitizeLog(String value) {
+        return Objects.requireNonNullElse(value, "").replaceAll("[\r\n]", "");
     }
 
     private boolean isTransactional(Xid xid) {
@@ -413,7 +511,7 @@ public class CasualQueueStore {
 
     private CasualEnqueueReplyMessage buildEnqueueReply(
             UUID execution, UUID messageId, ProtocolVersion version, QueueErrorCode code) {
-        ProtocolVersion ver = version != null ? version : ProtocolVersion.VERSION_1_0;
+        ProtocolVersion ver = Objects.requireNonNullElse(version, ProtocolVersion.VERSION_1_0);
         CasualEnqueueReplyMessage.Builder b = CasualEnqueueReplyMessage.createBuilder()
                 .withExecution(execution)
                 .withId(messageId)
@@ -427,7 +525,7 @@ public class CasualQueueStore {
 
     private CasualDequeueReplyMessage buildDequeueReply(
             UUID execution, List<DequeueMessage> messages, ProtocolVersion version, QueueErrorCode code) {
-        ProtocolVersion ver = version != null ? version : ProtocolVersion.VERSION_1_0;
+        ProtocolVersion ver = Objects.requireNonNullElse(version, ProtocolVersion.VERSION_1_0);
         CasualDequeueReplyMessage.Builder b = CasualDequeueReplyMessage.createBuilder()
                 .withExecution(execution)
                 .withMessages(messages)

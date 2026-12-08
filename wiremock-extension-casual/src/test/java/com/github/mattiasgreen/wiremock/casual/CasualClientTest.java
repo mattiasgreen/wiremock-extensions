@@ -282,4 +282,30 @@ class CasualClientTest {
         assertThat(exitCode).isEqualTo(0);
         assertThat(Files.readAllBytes(outFile)).isEqualTo(new byte[] {0x10, 0x20, 0x30, 0x40, 0x50});
     }
+
+    @Test
+    @DisplayName("Should transition ClientConnectionState cleanly across Disconnected -> Connected -> Disconnected")
+    void shouldTransitionClientConnectionStateCleanly() {
+        CasualClient client = CasualClient.create("127.0.0.1", gatewayPort);
+        assertThat(client.getConnectionState()).isInstanceOf(CasualClient.ClientConnectionState.Disconnected.class);
+        assertThat(client.isConnected()).isFalse();
+        assertThat(client.getRemoteDomainId()).isNull();
+
+        try {
+            client.connect();
+            assertThat(client.getConnectionState()).isInstanceOf(CasualClient.ClientConnectionState.Connected.class);
+            CasualClient.ClientConnectionState.Connected connected =
+                    (CasualClient.ClientConnectionState.Connected) client.getConnectionState();
+            assertThat(connected.isActive()).isTrue();
+            assertThat(connected.protocolVersion()).isNotNull();
+            assertThat(connected.remoteDomainId()).isNotNull();
+            assertThat(client.getRemoteDomainId()).isEqualTo(connected.remoteDomainId());
+        } finally {
+            client.close();
+        }
+
+        assertThat(client.getConnectionState()).isInstanceOf(CasualClient.ClientConnectionState.Disconnected.class);
+        assertThat(client.isConnected()).isFalse();
+        assertThat(client.getRemoteDomainId()).isNull();
+    }
 }
