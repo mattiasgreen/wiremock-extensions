@@ -855,7 +855,7 @@ export function mountCodeEditor(containerEl, options = {}) {
     compactCode: () => {
       if (destroyed || !adapter) return currentValue;
       const latest = adapter.getValue();
-      const fmt = currentFormat || detectFormat(latest);
+      const fmt = (currentFormat && currentFormat !== 'text') ? currentFormat : detectFormat(latest);
       let compacted = latest;
       if (fmt === 'json') {
         try {

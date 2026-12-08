@@ -480,6 +480,33 @@ function resolveSectionEditorSeed(currentRootText, currentRootFormat, nodeChain)
 }
 
 /**
+ * Returns true when either the declared section format or the live-detected draft format is formattable.
+ *
+ * @param {string} draftText
+ * @returns {boolean}
+ */
+function isEffectiveFormatFormattable(draftText) {
+  const effectiveFmt = isFormattableFormat(wsState.sectionFormat)
+    ? wsState.sectionFormat
+    : detectFormat(draftText);
+  return isFormattableFormat(effectiveFmt);
+}
+
+/**
+ * Enables Prettify/Compact whenever the section's declared or live-detected format is formattable.
+ *
+ * @param {string} draftText
+ * @returns {void}
+ */
+function syncFormatButtons(draftText) {
+  const formatBtn = elButton('btn-workspace-format');
+  const minifyBtn = elButton('btn-workspace-minify');
+  const canFormat = isEffectiveFormatFormattable(draftText);
+  if (formatBtn) formatBtn.disabled = !canFormat;
+  if (minifyBtn) minifyBtn.disabled = !canFormat;
+}
+
+/**
  * Projects `SECTION_EDITOR` phase into the DOM and mounts `CodeEditor`.
  *
  * @returns {void}
@@ -501,8 +528,6 @@ function renderSectionEditor() {
   const editRootBtn = el('btn-workspace-edit-root');
   const tplGroup = el('workspace-template-group');
   const wireStyleSelect = elSelect('workspace-wire-style-select');
-  const formatBtn = elButton('btn-workspace-format');
-  const minifyBtn = elButton('btn-workspace-minify');
 
   const cancelBtn = el('btn-workspace-cancel');
   const saveBtn = el('btn-workspace-save');
@@ -516,9 +541,7 @@ function renderSectionEditor() {
   if (editRootBtn) editRootBtn.classList.add('hidden');
   if (tplGroup) tplGroup.classList.add('hidden');
 
-  const canFormat = isFormattableFormat(wsState.sectionFormat);
-  if (formatBtn) formatBtn.disabled = !canFormat;
-  if (minifyBtn) minifyBtn.disabled = !canFormat;
+  syncFormatButtons(wsState.sectionInitialText);
 
   if (wireStyleSelect) {
     wireStyleSelect.value = 'auto';
@@ -542,6 +565,7 @@ function renderSectionEditor() {
       engine: getEditorEngine(),
       onChange: (nextVal) => {
         transitionWorkspace({ type: 'UPDATE_SECTION_DRAFT', draft: nextVal });
+        syncFormatButtons(nextVal);
         updateValidationUi(nextVal);
         syncDirtyBadge();
         scheduleDescriptorUpdate();
@@ -860,9 +884,10 @@ export function initDocumentWorkspace() {
 
   if (formatBtn) {
     formatBtn.addEventListener('click', () => {
-      if (!editorController || !isFormattableFormat(wsState.sectionFormat)) return;
+      if (!editorController || !isEffectiveFormatFormattable(editorController.getValue())) return;
       const nextVal = editorController.formatCode();
       transitionWorkspace({ type: 'UPDATE_SECTION_DRAFT', draft: nextVal });
+      syncFormatButtons(nextVal);
       updateValidationUi(nextVal);
       syncDirtyBadge();
       updateDescriptorPill();
@@ -871,9 +896,10 @@ export function initDocumentWorkspace() {
 
   if (minifyBtn) {
     minifyBtn.addEventListener('click', () => {
-      if (!editorController || !isFormattableFormat(wsState.sectionFormat)) return;
+      if (!editorController || !isEffectiveFormatFormattable(editorController.getValue())) return;
       const nextVal = editorController.compactCode();
       transitionWorkspace({ type: 'UPDATE_SECTION_DRAFT', draft: nextVal });
+      syncFormatButtons(nextVal);
       updateValidationUi(nextVal);
       syncDirtyBadge();
       updateDescriptorPill();
