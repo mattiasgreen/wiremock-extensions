@@ -5,6 +5,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [1.16.0](https://github.com/mattiasgreen/wiremock-extensions/compare/v1.15.0...v1.16.0) (2026-12-08)
+
+
+### Features
+
+* **ui:** display build-time git commit and ISO timestamp versions ([#129](https://github.com/mattiasgreen/wiremock-extensions/issues/129)) ([f8eb6ba](https://github.com/mattiasgreen/wiremock-extensions/commit/f8eb6babe885a44c164ebb186d8442f38dd5f289))
+
 ## [1.15.0](https://github.com/mattiasgreen/wiremock-extensions/compare/v1.14.0...v1.15.0) (2026-11-29)
 
 
