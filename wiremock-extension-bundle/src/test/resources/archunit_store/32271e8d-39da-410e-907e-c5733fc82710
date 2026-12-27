@@ -1,0 +1,8 @@
+Field <com.github.mattiasgreen.wiremock.casual.core.PseudoJsonParser.depth> does not have modifier FINAL in (PseudoJsonParser.java:0)
+Field <com.github.mattiasgreen.wiremock.casual.core.PseudoJsonParser.pos> does not have modifier FINAL in (PseudoJsonParser.java:0)
+Field <com.github.mattiasgreen.wiremock.netem.matcher.ByteStreamMatcher$StreamScanner.state> does not have modifier FINAL in (ByteStreamMatcher.java:0)
+Field <com.github.mattiasgreen.wiremock.netem.model.NetEmToxicConfig$Builder.clientIp> does not have modifier FINAL in (NetEmToxicConfig.java:0)
+Field <com.github.mattiasgreen.wiremock.netem.model.NetEmToxicConfig$Builder.pattern> does not have modifier FINAL in (NetEmToxicConfig.java:0)
+Field <com.github.mattiasgreen.wiremock.netem.model.NetEmToxicConfig$Builder.patternType> does not have modifier FINAL in (NetEmToxicConfig.java:0)
+Field <com.github.mattiasgreen.wiremock.netem.model.NetEmToxicConfig$Builder.stream> does not have modifier FINAL in (NetEmToxicConfig.java:0)
+Field <com.github.mattiasgreen.wiremock.netem.model.NetEmToxicConfig$Builder.toxicity> does not have modifier FINAL in (NetEmToxicConfig.java:0)

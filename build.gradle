@@ -90,6 +90,11 @@ subprojects {
         withJavadocJar()
     }
 
+    tasks.withType(AbstractArchiveTask).configureEach {
+        preserveFileTimestamps = false
+        reproducibleFileOrder = true
+    }
+
     def generatedBuildInfoDir = layout.buildDirectory.dir('generated/resources/buildInfo')
     def generateBuildInfo = tasks.register('generateBuildInfo') {
         def moduleName = project.name
@@ -147,13 +152,16 @@ subprojects {
             check('NullAway', net.ltgt.gradle.errorprone.CheckSeverity.ERROR)
             option('NullAway:AnnotatedPackages',
                 'com.github.mattiasgreen.wiremock.common.query,' +
+                'com.github.mattiasgreen.wiremock.common.security,' +
                 'com.github.mattiasgreen.wiremock.common.traffic,' +
                 'com.github.mattiasgreen.wiremock.ui.core,' +
                 'com.github.mattiasgreen.wiremock.openapi.core,' +
                 'com.github.mattiasgreen.wiremock.logging.core,' +
                 'com.github.mattiasgreen.wiremock.otel.core,' +
+                'com.github.mattiasgreen.wiremock.journal.core,' +
                 'com.github.mattiasgreen.wiremock.netem.core,' +
                 'com.github.mattiasgreen.wiremock.netem.matcher,' +
+                'com.github.mattiasgreen.wiremock.netem.model,' +
                 'com.github.mattiasgreen.wiremock.casual.core')
         }
     }

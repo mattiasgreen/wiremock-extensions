@@ -11,6 +11,7 @@ import java.util.HexFormat;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import org.jspecify.annotations.Nullable;
 
 @JsonInclude(JsonInclude.Include.NON_NULL)
 public final class NetEmToxicConfig {
@@ -74,7 +75,7 @@ public final class NetEmToxicConfig {
             }
         }
 
-        public static ToxicityRate of(Double value) {
+        public static ToxicityRate of(@Nullable Double value) {
             return value == null ? ALWAYS : new ToxicityRate(value);
         }
     }
@@ -84,22 +85,22 @@ public final class NetEmToxicConfig {
     private final NetEmStreamDirection stream;
     private final ToxicityRate toxicityRate;
     private final StreamPattern streamPattern;
-    private final String pattern;
+    private final @Nullable String pattern;
     private final String patternType;
-    private final String clientIp;
+    private final @Nullable String clientIp;
     private final Map<String, Object> attributes;
 
     @JsonCreator
     public NetEmToxicConfig(
             @JsonProperty("name") String name,
-            @JsonProperty("type") Object type,
-            @JsonProperty("stream") NetEmStreamDirection stream,
-            @JsonProperty("toxicity") Double toxicity,
-            @JsonProperty("pattern") String pattern,
-            @JsonProperty("patternType") String patternType,
-            @JsonProperty("clientIp") String clientIp,
-            @JsonProperty("correlationId") String legacyCorrelationId,
-            @JsonProperty("attributes") Map<String, Object> attributes) {
+            @JsonProperty("type") @Nullable Object type,
+            @JsonProperty("stream") @Nullable NetEmStreamDirection stream,
+            @JsonProperty("toxicity") @Nullable Double toxicity,
+            @JsonProperty("pattern") @Nullable String pattern,
+            @JsonProperty("patternType") @Nullable String patternType,
+            @JsonProperty("clientIp") @Nullable String clientIp,
+            @JsonProperty("correlationId") @Nullable String legacyCorrelationId,
+            @JsonProperty("attributes") @Nullable Map<String, Object> attributes) {
         this.name = Objects.requireNonNull(name, "name must not be null");
         this.type = resolveType(type);
         this.stream = stream != null ? stream : NetEmStreamDirection.DOWNSTREAM;
@@ -113,17 +114,17 @@ public final class NetEmToxicConfig {
 
     public NetEmToxicConfig(
             String name,
-            Object type,
-            NetEmStreamDirection stream,
-            Double toxicity,
-            String pattern,
-            String patternType,
-            String clientIp,
-            Map<String, Object> attributes) {
+            @Nullable Object type,
+            @Nullable NetEmStreamDirection stream,
+            @Nullable Double toxicity,
+            @Nullable String pattern,
+            @Nullable String patternType,
+            @Nullable String clientIp,
+            @Nullable Map<String, Object> attributes) {
         this(name, type, stream, toxicity, pattern, patternType, clientIp, null, attributes);
     }
 
-    private static NetEmToxicType resolveType(Object type) {
+    private static NetEmToxicType resolveType(@Nullable Object type) {
         if (type instanceof NetEmToxicType toxicType) {
             return toxicType;
         }
@@ -133,21 +134,22 @@ public final class NetEmToxicConfig {
         return NetEmToxicType.LATENCY;
     }
 
-    private static String resolvePatternText(String pattern, String legacyCorrelationId) {
+    private static @Nullable String resolvePatternText(@Nullable String pattern, @Nullable String legacyCorrelationId) {
         if (isNonBlank(pattern)) {
             return pattern;
         }
         return isNonBlank(legacyCorrelationId) ? legacyCorrelationId : null;
     }
 
-    private static String resolvePatternType(String pattern, String legacyCorrelationId, String patternType) {
+    private static String resolvePatternType(
+            @Nullable String pattern, @Nullable String legacyCorrelationId, @Nullable String patternType) {
         if (!isNonBlank(pattern) && isNonBlank(legacyCorrelationId)) {
             return "ASCII";
         }
-        return isNonBlank(patternType) ? patternType.toUpperCase(Locale.ROOT) : "ASCII";
+        return patternType != null && !patternType.isBlank() ? patternType.toUpperCase(Locale.ROOT) : "ASCII";
     }
 
-    private static StreamPattern resolveStreamPattern(String patternText, String normalizedType) {
+    private static StreamPattern resolveStreamPattern(@Nullable String patternText, String normalizedType) {
         if (patternText == null) {
             return new StreamPattern.Any();
         }
@@ -168,12 +170,12 @@ public final class NetEmToxicConfig {
         return new StreamPattern.Hex(HexFormat.of().parseHex(sanitized));
     }
 
-    private static boolean isNonBlank(String value) {
+    private static boolean isNonBlank(@Nullable String value) {
         return value != null && !value.isBlank();
     }
 
-    private static String normalizeOptional(String value) {
-        return isNonBlank(value) ? value.trim() : null;
+    private static @Nullable String normalizeOptional(@Nullable String value) {
+        return value != null && !value.isBlank() ? value.trim() : null;
     }
 
     public String getName() {
@@ -202,7 +204,7 @@ public final class NetEmToxicConfig {
         return streamPattern;
     }
 
-    public String getPattern() {
+    public @Nullable String getPattern() {
         return pattern;
     }
 
@@ -210,7 +212,7 @@ public final class NetEmToxicConfig {
         return patternType;
     }
 
-    public String getClientIp() {
+    public @Nullable String getClientIp() {
         return clientIp;
     }
 
@@ -218,7 +220,7 @@ public final class NetEmToxicConfig {
      * @deprecated Use {@link #getPattern()} instead.
      */
     @Deprecated
-    public String getCorrelationId() {
+    public @Nullable String getCorrelationId() {
         return pattern;
     }
 
@@ -273,9 +275,9 @@ public final class NetEmToxicConfig {
         private final NetEmToxicType type;
         private NetEmStreamDirection stream = NetEmStreamDirection.DOWNSTREAM;
         private double toxicity = 1.0;
-        private String pattern;
+        private @Nullable String pattern;
         private String patternType = "ASCII";
-        private String clientIp;
+        private @Nullable String clientIp;
         private final Map<String, Object> attributes = new HashMap<>();
 
         public Builder(String name, NetEmToxicType type) {
@@ -293,7 +295,7 @@ public final class NetEmToxicConfig {
             return this;
         }
 
-        public Builder pattern(String pattern) {
+        public Builder pattern(@Nullable String pattern) {
             this.pattern = pattern;
             return this;
         }
@@ -303,7 +305,7 @@ public final class NetEmToxicConfig {
             return this;
         }
 
-        public Builder clientIp(String clientIp) {
+        public Builder clientIp(@Nullable String clientIp) {
             this.clientIp = clientIp;
             return this;
         }
@@ -312,7 +314,7 @@ public final class NetEmToxicConfig {
          * @deprecated Use {@link #pattern(String)} instead.
          */
         @Deprecated
-        public Builder correlationId(String correlationId) {
+        public Builder correlationId(@Nullable String correlationId) {
             this.pattern = correlationId;
             this.patternType = "ASCII";
             return this;
@@ -323,7 +325,7 @@ public final class NetEmToxicConfig {
             return this;
         }
 
-        public Builder attributes(Map<String, Object> attributes) {
+        public Builder attributes(@Nullable Map<String, Object> attributes) {
             if (attributes != null) {
                 this.attributes.putAll(attributes);
             }

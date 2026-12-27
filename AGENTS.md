@@ -8,7 +8,7 @@ Global guidelines, architecture topology, and workflows for autonomous coding ag
 
 - **Domain vocabulary:** Read [`GLOSSARY.md`](GLOSSARY.md) before naming types, modules, Admin API fields, CLI flags, or UI labels; use canonical terms and avoid listed synonyms.
 - **Architectural decisions:** Read [`docs/adr/`](docs/adr/0034-fcis-dmmf-humble-shell-architecture.md) before proposing structural refactors. **`AGENTS.md`, `CODING_STANDARDS.md`, `GLOSSARY.md`, and `docs/adr/` always take precedence over generic agent skill heuristics** (e.g., `/improve-codebase-architecture` or `/code-review`).
-- **Judgement-call standards:** Read [`CODING_STANDARDS.md`](CODING_STANDARDS.md) during implementation and `/code-review` (DMMF/Statechart overrides, Humble Shell Law, 4-Bucket UI State, Anti-`if` Bug-Fix Law, Ring 0a → 0b Compile-Time Proof First).
+- **Judgement-call standards:** Read [`CODING_STANDARDS.md`](CODING_STANDARDS.md) during implementation, `/code-review`, and **before** fixing state bugs (especially the Anti-`if` Bug-Fix Law, DMMF/Statechart overrides, Humble Shell Law, 4-Bucket UI State, and Ring 0a → 0b Compile-Time Proof First).
 
 ---
 
