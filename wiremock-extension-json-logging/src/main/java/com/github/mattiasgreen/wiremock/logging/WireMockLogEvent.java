@@ -3,6 +3,7 @@ package com.github.mattiasgreen.wiremock.logging;
 import com.fasterxml.jackson.annotation.JsonAnyGetter;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
+import com.github.mattiasgreen.wiremock.logging.core.HeaderRedactor;
 import java.time.Instant;
 import java.util.HashMap;
 import java.util.Map;
@@ -174,11 +175,13 @@ public class WireMockLogEvent {
     }
 
     public void setMdcTags(Map<String, String> mdcTags) {
-        this.mdcTags = mdcTags != null ? new HashMap<>(mdcTags) : new HashMap<>();
+        this.mdcTags = mdcTags != null ? new HashMap<>(HeaderRedactor.filterMdcTags(mdcTags)) : new HashMap<>();
     }
 
     public void addMdcTag(String key, String value) {
-        this.mdcTags.put(key, value);
+        if (!HeaderRedactor.isReservedJsonKey(key)) {
+            this.mdcTags.put(key, HeaderRedactor.sanitizeMdcValue(value));
+        }
     }
 
     @JsonInclude(JsonInclude.Include.NON_NULL)

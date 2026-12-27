@@ -3,15 +3,14 @@ package com.github.mattiasgreen.wiremock.logging;
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.LoggerContext;
-import java.util.ArrayList;
+import com.github.mattiasgreen.wiremock.logging.core.LogLevelDirective;
+import com.github.mattiasgreen.wiremock.logging.core.LogbackDirectiveParser;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 import java.util.TreeMap;
 import java.util.function.Function;
 import org.slf4j.ILoggerFactory;
@@ -27,15 +26,6 @@ public final class LogbackLevelManager {
     public static final String ENV_LOG_LEVEL = "LOG_LEVEL";
 
     private static final org.slf4j.Logger LOG = LoggerFactory.getLogger(LogbackLevelManager.class);
-
-    private static final Set<String> UNSET_TOKENS = Set.of("INHERITED", "NULL", "DEFAULT");
-    private static final Map<String, Level> VALID_LEVELS = Map.of(
-            "TRACE", Level.TRACE,
-            "DEBUG", Level.DEBUG,
-            "INFO", Level.INFO,
-            "WARN", Level.WARN,
-            "ERROR", Level.ERROR,
-            "OFF", Level.OFF);
 
     private static final Map<String, Level> BASELINE_LEVELS = captureCurrentLevels();
 
@@ -71,34 +61,14 @@ public final class LogbackLevelManager {
      * @throws IllegalArgumentException if the specification is blank or contains any invalid entry
      */
     public synchronized String applyLevels(String spec) {
-        String normalized = stripQuotes(spec);
-        if (normalized == null || normalized.isBlank()) {
-            throw new IllegalArgumentException("Log level specification must not be empty");
-        }
-
-        String[] tokens = normalized.split(",");
-        List<ParsedDirective> directives = new ArrayList<>(tokens.length);
-        for (String rawToken : tokens) {
-            String token = rawToken.trim();
-            if (token.isEmpty()) {
-                throw new IllegalArgumentException("Log level specification contains an empty entry");
-            }
-            directives.add(parseDirective(token));
-        }
-
-        if (directives.isEmpty()) {
-            throw new IllegalArgumentException("Log level specification must contain at least one logger=LEVEL entry");
-        }
-
+        List<LogLevelDirective> directives = LogbackDirectiveParser.parseSpec(spec);
         LoggerContext context = getLoggerContext();
         if (context != null) {
-            for (ParsedDirective directive : directives) {
-                Logger logger = context.getLogger(directive.loggerName());
-                logger.setLevel(directive.level());
+            for (LogLevelDirective directive : directives) {
+                applyDirective(context, directive);
             }
-            LOG.info("Updated Logback log levels: {}", sanitize(normalized));
+            LOG.info("Updated Logback log levels: {}", sanitize(LogbackDirectiveParser.stripQuotes(spec)));
         }
-
         return formatConfiguredLevels();
     }
 
@@ -107,29 +77,13 @@ public final class LogbackLevelManager {
      * without aborting startup or skipping valid entries.
      */
     void applyStartupLevels(String spec) {
-        String normalized = stripQuotes(spec);
-        if (normalized == null || normalized.isBlank()) {
-            return;
-        }
-
+        String normalized = LogbackDirectiveParser.stripQuotes(spec);
         LoggerContext context = getLoggerContext();
-        if (context == null) {
+        if (context == null || normalized == null || normalized.isBlank()) {
             return;
         }
-
-        String[] tokens = normalized.split(",");
-        for (String rawToken : tokens) {
-            String token = rawToken.trim();
-            if (token.isEmpty()) {
-                continue;
-            }
-            try {
-                ParsedDirective directive = parseDirective(token);
-                context.getLogger(directive.loggerName()).setLevel(directive.level());
-            } catch (IllegalArgumentException e) {
-                LOG.warn(
-                        "Ignoring invalid startup LOG_LEVEL entry '{}': {}", sanitize(token), sanitize(e.getMessage()));
-            }
+        for (String rawToken : normalized.split(",")) {
+            applyStartupToken(context, rawToken.trim());
         }
     }
 
@@ -167,67 +121,56 @@ public final class LogbackLevelManager {
         Level rootLevel = root.getLevel() != null ? root.getLevel() : root.getEffectiveLevel();
         sb.append(org.slf4j.Logger.ROOT_LOGGER_NAME).append('=').append(rootLevel);
 
+        Map<String, Level> configured = collectExplicitLevels(context);
+        for (Map.Entry<String, Level> entry : configured.entrySet()) {
+            sb.append(',').append(entry.getKey()).append('=').append(entry.getValue());
+        }
+        return sb.toString();
+    }
+
+    static String sanitize(String input) {
+        return LogbackDirectiveParser.sanitize(input);
+    }
+
+    private void applyStartupToken(LoggerContext context, String token) {
+        if (token.isEmpty()) {
+            return;
+        }
+        try {
+            applyDirective(context, LogbackDirectiveParser.parseDirective(token));
+        } catch (IllegalArgumentException e) {
+            LOG.warn("Ignoring invalid startup LOG_LEVEL entry '{}': {}", sanitize(token), sanitize(e.getMessage()));
+        }
+    }
+
+    private static void applyDirective(LoggerContext context, LogLevelDirective directive) {
+        Logger logger = context.getLogger(directive.loggerName());
+        switch (directive) {
+            case LogLevelDirective.SetLevel set -> logger.setLevel(Level.toLevel(set.levelName()));
+            case LogLevelDirective.UnsetLevel unset -> logger.setLevel(null);
+        }
+    }
+
+    private String resolveStartupSpec() {
+        String prop = firstNonBlank(System.getProperty(PROP_LOG_LEVEL), System.getProperty(PROP_WIREMOCK_LOG_LEVEL));
+        return prop != null ? prop : firstNonBlank(envProvider.apply(ENV_LOG_LEVEL), null);
+    }
+
+    private static String firstNonBlank(String first, String second) {
+        if (first != null && !first.isBlank()) {
+            return first.trim();
+        }
+        return (second != null && !second.isBlank()) ? second.trim() : null;
+    }
+
+    private static Map<String, Level> collectExplicitLevels(LoggerContext context) {
         Map<String, Level> configured = new TreeMap<>(Comparator.naturalOrder());
         for (Logger logger : context.getLoggerList()) {
             if (!org.slf4j.Logger.ROOT_LOGGER_NAME.equals(logger.getName()) && logger.getLevel() != null) {
                 configured.put(logger.getName(), logger.getLevel());
             }
         }
-
-        for (Map.Entry<String, Level> entry : configured.entrySet()) {
-            sb.append(',').append(entry.getKey()).append('=').append(entry.getValue());
-        }
-
-        return sb.toString();
-    }
-
-    private String resolveStartupSpec() {
-        String prop = System.getProperty(PROP_LOG_LEVEL);
-        if (prop != null && !prop.isBlank()) {
-            return prop.trim();
-        }
-        String wmProp = System.getProperty(PROP_WIREMOCK_LOG_LEVEL);
-        if (wmProp != null && !wmProp.isBlank()) {
-            return wmProp.trim();
-        }
-        String env = envProvider.apply(ENV_LOG_LEVEL);
-        if (env != null && !env.isBlank()) {
-            return env.trim();
-        }
-        return null;
-    }
-
-    private static ParsedDirective parseDirective(String token) {
-        int eqIdx = token.indexOf('=');
-        if (eqIdx <= 0 || eqIdx == token.length() - 1 || token.indexOf('=', eqIdx + 1) != -1) {
-            throw new IllegalArgumentException("Invalid entry '" + token + "' (expected format: logger.name=LEVEL)");
-        }
-
-        String rawLogger = token.substring(0, eqIdx).trim();
-        String rawLevel = token.substring(eqIdx + 1).trim();
-        if (rawLogger.isEmpty() || rawLevel.isEmpty() || containsWhitespace(rawLogger)) {
-            throw new IllegalArgumentException("Invalid entry '" + token + "' (expected format: logger.name=LEVEL)");
-        }
-
-        String loggerName = org.slf4j.Logger.ROOT_LOGGER_NAME.equalsIgnoreCase(rawLogger)
-                ? org.slf4j.Logger.ROOT_LOGGER_NAME
-                : rawLogger;
-        String upperLevel = rawLevel.toUpperCase(Locale.ROOT);
-
-        if (UNSET_TOKENS.contains(upperLevel)) {
-            if (org.slf4j.Logger.ROOT_LOGGER_NAME.equals(loggerName)) {
-                throw new IllegalArgumentException("ROOT logger level cannot be set to " + upperLevel);
-            }
-            return new ParsedDirective(loggerName, null);
-        }
-
-        Level level = VALID_LEVELS.get(upperLevel);
-        if (level == null) {
-            throw new IllegalArgumentException("Unsupported log level '" + rawLevel + "' for logger '" + loggerName
-                    + "' (allowed: TRACE, DEBUG, INFO, WARN, ERROR, OFF, INHERITED, NULL)");
-        }
-
-        return new ParsedDirective(loggerName, level);
+        return configured;
     }
 
     private static void restoreSnapshot(Map<String, Level> snapshot) {
@@ -266,40 +209,6 @@ public final class LogbackLevelManager {
 
     private static LoggerContext getLoggerContext() {
         ILoggerFactory factory = LoggerFactory.getILoggerFactory();
-        if (factory instanceof LoggerContext loggerContext) {
-            return loggerContext;
-        }
-        return null;
+        return factory instanceof LoggerContext loggerContext ? loggerContext : null;
     }
-
-    private static String stripQuotes(String input) {
-        if (input == null) {
-            return null;
-        }
-        String trimmed = input.trim();
-        if (trimmed.length() >= 2
-                && ((trimmed.startsWith("\"") && trimmed.endsWith("\""))
-                        || (trimmed.startsWith("'") && trimmed.endsWith("'")))) {
-            return trimmed.substring(1, trimmed.length() - 1).trim();
-        }
-        return trimmed;
-    }
-
-    private static boolean containsWhitespace(String s) {
-        for (int i = 0; i < s.length(); i++) {
-            if (Character.isWhitespace(s.charAt(i))) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    static String sanitize(String input) {
-        if (input == null) {
-            return "";
-        }
-        return input.replace('\r', ' ').replace('\n', ' ');
-    }
-
-    private record ParsedDirective(String loggerName, Level level) {}
 }

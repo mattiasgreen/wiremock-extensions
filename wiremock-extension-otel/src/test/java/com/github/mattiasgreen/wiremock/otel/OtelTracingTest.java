@@ -4,7 +4,6 @@ import static com.github.tomakehurst.wiremock.client.WireMock.*;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.github.mattiasgreen.wiremock.otel.tracing.OtelTracingListener;
-import com.github.mattiasgreen.wiremock.otel.tracing.OtelTracingRegistry;
 import com.github.tomakehurst.wiremock.WireMockServer;
 import com.github.tomakehurst.wiremock.core.WireMockConfiguration;
 import io.opentelemetry.api.common.AttributeKey;
@@ -24,17 +23,17 @@ import org.junit.jupiter.api.Test;
 public class OtelTracingTest {
 
     private InMemorySpanExporter spanExporter;
-    private OtelTracingRegistry tracingRegistry;
+    private WireMockTelemetryEngine telemetryEngine;
     private WireMockServer server;
     private HttpClient httpClient;
 
     @BeforeEach
     void setUp() {
         spanExporter = InMemorySpanExporter.create();
-        tracingRegistry = OtelTracingRegistry.create(true, null, spanExporter);
+        telemetryEngine = WireMockTelemetryEngine.create(true, null, spanExporter, null);
 
         server = new WireMockServer(
-                WireMockConfiguration.options().dynamicPort().extensions(new OtelTracingListener(tracingRegistry)));
+                WireMockConfiguration.options().dynamicPort().extensions(new OtelTracingListener(telemetryEngine)));
         server.start();
 
         httpClient = HttpClient.newHttpClient();
@@ -45,8 +44,8 @@ public class OtelTracingTest {
         if (server != null && server.isRunning()) {
             server.stop();
         }
-        if (tracingRegistry != null) {
-            tracingRegistry.close();
+        if (telemetryEngine != null) {
+            telemetryEngine.close();
         }
         if (spanExporter != null) {
             spanExporter.close();
