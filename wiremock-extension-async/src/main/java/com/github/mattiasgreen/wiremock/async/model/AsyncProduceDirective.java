@@ -37,10 +37,12 @@ public record AsyncProduceDirective(
             return new AsyncProduceDirective("", "kafka", "", "", 0L, Map.of());
         }
 
-        String destination = (String) map.getOrDefault("destination", map.get("channel"));
-        String protocol = (String) map.getOrDefault("protocol", "kafka");
-        String key = (String) map.getOrDefault("key", "");
-        String payload = (String) map.getOrDefault("payload", map.get("body"));
+        Object rawDestination = map.containsKey("destination") ? map.get("destination") : map.get("channel");
+        String destination = AsyncMetadata.asString(rawDestination, "");
+        String protocol = AsyncMetadata.asString(map.get("protocol"), "kafka");
+        String key = AsyncMetadata.asString(map.get("key"), "");
+        Object rawPayload = map.containsKey("payload") ? map.get("payload") : map.get("body");
+        String payload = AsyncMetadata.asString(rawPayload, null);
         if (payload == null && map.containsKey("jsonBody")) {
             payload = serializeJsonBody(map.get("jsonBody"));
         }

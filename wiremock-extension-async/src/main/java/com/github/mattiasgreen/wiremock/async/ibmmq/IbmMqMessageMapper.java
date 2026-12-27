@@ -23,6 +23,7 @@ import javax.jms.TextMessage;
 final class IbmMqMessageMapper {
 
     private static final String QUEUE_URI_SCHEME = "queue://";
+    static final int MAX_BYTES_PAYLOAD = 16 * 1024 * 1024;
 
     private IbmMqMessageMapper() {}
 
@@ -100,8 +101,9 @@ final class IbmMqMessageMapper {
         if (length <= 0) {
             return "";
         }
-        if (length > Integer.MAX_VALUE) {
-            throw new JMSException("BytesMessage exceeds max supported buffer size: " + length);
+        if (length > MAX_BYTES_PAYLOAD) {
+            throw new JMSException(
+                    "BytesMessage exceeds max supported buffer size (" + MAX_BYTES_PAYLOAD + " bytes): " + length);
         }
         byte[] data = new byte[(int) length];
         int read = bytesMessage.readBytes(data);

@@ -3,6 +3,9 @@ package com.github.mattiasgreen.wiremock.logging;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import com.github.mattiasgreen.wiremock.logging.core.HeaderRedactor;
+import com.github.mattiasgreen.wiremock.logging.core.MatchOutcome;
+import com.github.mattiasgreen.wiremock.logging.mdc.MdcRequestFilter;
 import com.github.mattiasgreen.wiremock.support.ServeEventTrafficSupport;
 import com.github.tomakehurst.wiremock.extension.Parameters;
 import com.github.tomakehurst.wiremock.extension.ServeEventListener;
@@ -12,8 +15,7 @@ import com.github.tomakehurst.wiremock.http.LoggedResponse;
 import com.github.tomakehurst.wiremock.http.Request;
 import com.github.tomakehurst.wiremock.stubbing.ServeEvent;
 import com.github.tomakehurst.wiremock.stubbing.StubMapping;
-import java.util.Base64;
-import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -21,7 +23,7 @@ import org.slf4j.MDC;
 
 /**
  * Formats every served request/response into a clean, single-line structured JSON log event,
- * with verbose payload formatting and MDC integration.
+ * with verbose payload formatting, sensitive header redaction, and MDC integration.
  */
 public class JsonLoggingListener implements ServeEventListener {
 
@@ -66,21 +68,22 @@ public class JsonLoggingListener implements ServeEventListener {
     public void afterComplete(ServeEvent serveEvent, Parameters parameters) {
         try {
             WireMockLogEvent event = buildLogEvent(serveEvent);
-
             Map<String, String> mdcContext = MDC.getCopyOfContextMap();
             if (mdcContext != null) {
-                event.setMdcTags(new HashMap<>(mdcContext));
+                event.setMdcTags(mdcContext);
             }
-
-            try {
-                String jsonOutput = OBJECT_MAPPER.writeValueAsString(event);
-                String sanitizedJson = jsonOutput.replace('\r', ' ').replace('\n', ' ');
-                LOG.info("{}", sanitizedJson);
-            } catch (JsonProcessingException e) {
-                LOG.error("Failed to serialize WireMockLogEvent to JSON", e);
-            }
+            emitJson(event);
         } finally {
-            MDC.clear();
+            MdcRequestFilter.clearTrackedKeys();
+        }
+    }
+
+    private void emitJson(WireMockLogEvent event) {
+        try {
+            String jsonOutput = OBJECT_MAPPER.writeValueAsString(event);
+            LOG.info("{}", HeaderRedactor.sanitizeJsonLine(jsonOutput));
+        } catch (JsonProcessingException e) {
+            LOG.error("Failed to serialize WireMockLogEvent to JSON", e);
         }
     }
 
@@ -91,85 +94,88 @@ public class JsonLoggingListener implements ServeEventListener {
             event.setDurationMs(serveEvent.getTiming().getTotalTime());
         }
 
-        boolean matched = serveEvent.getWasMatched();
-        event.setMatched(matched);
-
-        StubMapping stubMapping = serveEvent.getStubMapping();
-        if (stubMapping != null) {
-            if (stubMapping.getId() != null) {
-                event.setStubId(stubMapping.getId().toString());
-            }
-            event.setStubName(stubMapping.getName());
-        }
-
-        LoggedResponse response = serveEvent.getResponse();
+        applyMatchOutcome(event, serveEvent);
         event.setTrafficType(ServeEventTrafficSupport.classifyTrafficType(serveEvent));
         event.setTargetUpstream(ServeEventTrafficSupport.extractTargetUpstream(serveEvent));
-
-        String mdcTraceId = MDC.get("trace_id");
-        if (mdcTraceId != null && !mdcTraceId.isBlank()) {
-            event.setTraceId(mdcTraceId);
-        }
-        String mdcSpanId = MDC.get("span_id");
-        if (mdcSpanId != null && !mdcSpanId.isBlank()) {
-            event.setSpanId(mdcSpanId);
-        }
+        applyTraceContext(event);
 
         Request request = serveEvent.getRequest();
         event.setProtocol(ServeEventTrafficSupport.detectProtocol(request));
         if (request != null) {
-            WireMockLogEvent.RequestDetails reqDetails = new WireMockLogEvent.RequestDetails();
-            reqDetails.setMethod(request.getMethod().getName());
-            reqDetails.setUrl(request.getUrl());
-            reqDetails.setClientIp(ServeEventTrafficSupport.extractClientIpOrRaw(request));
-
-            if (verbose) {
-                reqDetails.setHeaders(extractHeadersMap(request.getHeaders()));
-                reqDetails.setBody(extractSafeBody(request.getBody(), request.getBodyAsString()));
-            }
-            event.setRequest(reqDetails);
+            event.setRequest(buildRequestDetails(request));
         }
 
+        LoggedResponse response = serveEvent.getResponse();
         if (response != null) {
-            WireMockLogEvent.ResponseDetails respDetails = new WireMockLogEvent.ResponseDetails();
-            respDetails.setStatus(response.getStatus());
-
-            if (verbose) {
-                respDetails.setHeaders(extractHeadersMap(response.getHeaders()));
-                respDetails.setBody(extractSafeBody(response.getBody(), response.getBodyAsString()));
-            }
-            event.setResponse(respDetails);
-        }
-
-        if (!matched) {
-            event.setUnmatchedReason("No stub mapping matched the incoming request");
+            event.setResponse(buildResponseDetails(response));
         }
 
         return event;
     }
 
-    private Map<String, String> extractHeadersMap(HttpHeaders httpHeaders) {
+    private static void applyMatchOutcome(WireMockLogEvent event, ServeEvent serveEvent) {
+        StubMapping stubMapping = serveEvent.getStubMapping();
+        String stubId = (stubMapping != null && stubMapping.getId() != null)
+                ? stubMapping.getId().toString()
+                : null;
+        String stubName = stubMapping != null ? stubMapping.getName() : null;
+
+        MatchOutcome outcome = MatchOutcome.of(serveEvent.getWasMatched(), stubId, stubName);
+        switch (outcome) {
+            case MatchOutcome.Matched matched -> {
+                event.setMatched(true);
+                event.setStubId(matched.stubId());
+                event.setStubName(matched.stubName());
+            }
+            case MatchOutcome.Unmatched unmatched -> {
+                event.setMatched(false);
+                event.setUnmatchedReason(unmatched.reason());
+            }
+        }
+    }
+
+    private static void applyTraceContext(WireMockLogEvent event) {
+        String mdcTraceId = MDC.get("trace_id");
+        if (mdcTraceId != null && !mdcTraceId.isBlank()) {
+            event.setTraceId(HeaderRedactor.sanitizeMdcValue(mdcTraceId));
+        }
+        String mdcSpanId = MDC.get("span_id");
+        if (mdcSpanId != null && !mdcSpanId.isBlank()) {
+            event.setSpanId(HeaderRedactor.sanitizeMdcValue(mdcSpanId));
+        }
+    }
+
+    private WireMockLogEvent.RequestDetails buildRequestDetails(Request request) {
+        WireMockLogEvent.RequestDetails details = new WireMockLogEvent.RequestDetails();
+        details.setMethod(request.getMethod().getName());
+        details.setUrl(request.getUrl());
+        details.setClientIp(ServeEventTrafficSupport.extractClientIpOrRaw(request));
+        if (verbose) {
+            details.setHeaders(extractRedactedHeaders(request.getHeaders()));
+            details.setBody(HeaderRedactor.encodeSafeBody(request.getBody(), request.getBodyAsString()));
+        }
+        return details;
+    }
+
+    private WireMockLogEvent.ResponseDetails buildResponseDetails(LoggedResponse response) {
+        WireMockLogEvent.ResponseDetails details = new WireMockLogEvent.ResponseDetails();
+        details.setStatus(response.getStatus());
+        if (verbose) {
+            details.setHeaders(extractRedactedHeaders(response.getHeaders()));
+            details.setBody(HeaderRedactor.encodeSafeBody(response.getBody(), response.getBodyAsString()));
+        }
+        return details;
+    }
+
+    private static Map<String, String> extractRedactedHeaders(HttpHeaders httpHeaders) {
         if (httpHeaders == null) {
             return Map.of();
         }
-        Map<String, String> map = new HashMap<>();
+        Map<String, String> raw = new LinkedHashMap<>();
         for (HttpHeader header : httpHeaders.all()) {
-            map.put(header.key(), header.firstValue());
+            raw.put(header.key(), header.firstValue());
         }
-        return map;
-    }
-
-    private static String extractSafeBody(byte[] bytes, String bodyAsString) {
-        if (bytes == null || bytes.length == 0) {
-            return bodyAsString;
-        }
-        for (int i = 0; i < Math.min(bytes.length, 512); i++) {
-            byte b = bytes[i];
-            if (b == 0 || (b < 32 && b != '\t' && b != '\r' && b != '\n')) {
-                return Base64.getEncoder().encodeToString(bytes);
-            }
-        }
-        return bodyAsString;
+        return HeaderRedactor.redactHeaders(raw);
     }
 
     public boolean isVerbose() {

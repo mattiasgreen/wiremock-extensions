@@ -1,5 +1,8 @@
 package com.github.mattiasgreen.wiremock.support;
 
+import com.github.mattiasgreen.wiremock.common.traffic.TrafficProtocol;
+import com.github.mattiasgreen.wiremock.common.traffic.TrafficRules;
+import com.github.mattiasgreen.wiremock.common.traffic.TrafficType;
 import com.github.tomakehurst.wiremock.http.HttpHeader;
 import com.github.tomakehurst.wiremock.http.HttpHeaders;
 import com.github.tomakehurst.wiremock.http.LoggedResponse;
@@ -7,16 +10,12 @@ import com.github.tomakehurst.wiremock.http.Request;
 import com.github.tomakehurst.wiremock.http.ResponseDefinition;
 import com.github.tomakehurst.wiremock.stubbing.ServeEvent;
 import com.github.tomakehurst.wiremock.stubbing.StubMapping;
-import java.util.Locale;
-import java.util.regex.Pattern;
 
 /**
  * Shared stateless utility for classifying WireMock {@link ServeEvent}s and normalizing caller
  * source IP tokens across extensions ({@code otel}, {@code json-logging}, and {@code ui}).
  */
 public final class ServeEventTrafficSupport {
-
-    private static final Pattern SAFE_SOURCE_PATTERN = Pattern.compile("^[a-zA-Z0-9.:_-]{1,253}$");
 
     private ServeEventTrafficSupport() {}
 
@@ -31,25 +30,10 @@ public final class ServeEventTrafficSupport {
         if (request == null) {
             return "";
         }
-
-        HttpHeader xff = findHeader(request, "X-Forwarded-For");
-        if (xff != null && xff.isPresent() && xff.firstValue() != null) {
-            String rawFirstHop = xff.firstValue().split(",", 2)[0];
-            String normalized = normalizeSourceToken(rawFirstHop);
-            if (!normalized.isEmpty()) {
-                return normalized;
-            }
-        }
-
-        HttpHeader xRealIp = findHeader(request, "X-Real-IP");
-        if (xRealIp != null && xRealIp.isPresent() && xRealIp.firstValue() != null) {
-            String normalized = normalizeSourceToken(xRealIp.firstValue());
-            if (!normalized.isEmpty()) {
-                return normalized;
-            }
-        }
-
-        return normalizeSourceToken(request.getClientIp());
+        return TrafficRules.selectClientIp(
+                headerValue(request, "X-Forwarded-For"),
+                headerValue(request, "X-Real-IP"),
+                nonNull(request.getClientIp()));
     }
 
     /**
@@ -64,10 +48,7 @@ public final class ServeEventTrafficSupport {
             return null;
         }
         String normalized = extractClientIp(request);
-        if (!normalized.isEmpty()) {
-            return normalized;
-        }
-        return request.getClientIp();
+        return normalized.isEmpty() ? request.getClientIp() : normalized;
     }
 
     /**
@@ -78,41 +59,7 @@ public final class ServeEventTrafficSupport {
      * @return normalized token, or {@code ""} if blank/unknown/invalid
      */
     public static String normalizeSourceToken(String raw) {
-        if (raw == null) {
-            return "";
-        }
-        String trimmed = raw.trim();
-        if (trimmed.isEmpty() || "unknown".equalsIgnoreCase(trimmed)) {
-            return "";
-        }
-
-        if (trimmed.startsWith("[")) {
-            int closeIdx = trimmed.indexOf(']');
-            if (closeIdx > 1) {
-                trimmed = trimmed.substring(1, closeIdx);
-            } else {
-                return "";
-            }
-        } else if (trimmed.indexOf('.') >= 0) {
-            int firstColon = trimmed.indexOf(':');
-            if (firstColon > 0 && trimmed.indexOf(':', firstColon + 1) < 0) {
-                trimmed = trimmed.substring(0, firstColon);
-            }
-        }
-
-        int zoneIdx = trimmed.indexOf('%');
-        if (zoneIdx > 0) {
-            trimmed = trimmed.substring(0, zoneIdx);
-        }
-
-        if ("0:0:0:0:0:0:0:1".equals(trimmed)) {
-            trimmed = "::1";
-        }
-
-        if (!SAFE_SOURCE_PATTERN.matcher(trimmed).matches()) {
-            return "";
-        }
-        return trimmed;
+        return raw == null ? "" : TrafficRules.normalizeSourceToken(raw);
     }
 
     /**
@@ -124,62 +71,9 @@ public final class ServeEventTrafficSupport {
      */
     public static String detectProtocol(Request request) {
         if (request == null) {
-            return "http";
+            return TrafficProtocol.HTTP.wireLabel();
         }
-        HttpHeader explicitProtocol = findHeader(request, "X-WireMock-Protocol");
-        if (explicitProtocol != null && explicitProtocol.isPresent() && explicitProtocol.firstValue() != null) {
-            String value = explicitProtocol.firstValue().trim().toLowerCase(Locale.ROOT);
-            if (!value.isEmpty()) {
-                return value;
-            }
-        }
-
-        String url = request.getUrl();
-        if (hasHeader(request, "X-Casual-Service")
-                || hasHeader(request, "X-Casual-Queue")
-                || (url != null && url.startsWith("/__casual/"))) {
-            return "casual";
-        }
-
-        if (hasHeader(request, "X-Async-Channel")
-                || hasHeader(request, "X-Async-Protocol")
-                || hasHeader(request, "X-Async-Destination")
-                || hasHeader(request, "X-WireMock-Async-Protocol")
-                || (url != null && url.startsWith("/__async/"))) {
-            HttpHeader asyncProto = findHeader(request, "X-Async-Protocol");
-            if (asyncProto != null && asyncProto.isPresent() && asyncProto.firstValue() != null) {
-                String value = asyncProto.firstValue().trim().toLowerCase(Locale.ROOT);
-                if (!value.isEmpty()) {
-                    return value;
-                }
-            }
-            HttpHeader legacyAsyncProto = findHeader(request, "X-WireMock-Async-Protocol");
-            if (legacyAsyncProto != null && legacyAsyncProto.isPresent() && legacyAsyncProto.firstValue() != null) {
-                String value = legacyAsyncProto.firstValue().trim().toLowerCase(Locale.ROOT);
-                if (!value.isEmpty()) {
-                    return value;
-                }
-            }
-            if (url != null && url.startsWith("/__async/")) {
-                String sub = url.substring("/__async/".length());
-                int slashIdx = sub.indexOf('/');
-                if (slashIdx > 0) {
-                    return sub.substring(0, slashIdx).toLowerCase(Locale.ROOT);
-                }
-            }
-            return "async";
-        }
-
-        HttpHeader contentType = findHeader(request, "Content-Type");
-        if ((contentType != null
-                        && contentType.isPresent()
-                        && contentType.firstValue() != null
-                        && contentType.firstValue().toLowerCase(Locale.ROOT).contains("application/grpc"))
-                || hasHeader(request, "X-Grpc-Service")) {
-            return "grpc";
-        }
-
-        return "http";
+        return TrafficRules.detectProtocolLabel(extractProtocolSignals(request));
     }
 
     /**
@@ -207,15 +101,8 @@ public final class ServeEventTrafficSupport {
         if (event == null) {
             return false;
         }
-        ResponseDefinition respDef = event.getResponseDefinition();
-        StubMapping stubMapping = event.getStubMapping();
-        return (respDef != null && respDef.isProxyResponse())
-                || (respDef != null
-                        && respDef.getProxyBaseUrl() != null
-                        && !respDef.getProxyBaseUrl().isBlank())
-                || (stubMapping != null
-                        && stubMapping.getResponse() != null
-                        && stubMapping.getResponse().isProxyResponse());
+        return isProxyResponseDefinition(event.getResponseDefinition())
+                || isProxyResponseDefinition(stubResponseDefinition(event));
     }
 
     /**
@@ -228,20 +115,11 @@ public final class ServeEventTrafficSupport {
         if (event == null) {
             return null;
         }
-        ResponseDefinition respDef = event.getResponseDefinition();
-        if (respDef != null
-                && respDef.getProxyBaseUrl() != null
-                && !respDef.getProxyBaseUrl().isBlank()) {
-            return respDef.getProxyBaseUrl();
+        String direct = proxyBaseUrlOf(event.getResponseDefinition());
+        if (direct != null) {
+            return direct;
         }
-        StubMapping stubMapping = event.getStubMapping();
-        if (stubMapping != null
-                && stubMapping.getResponse() != null
-                && stubMapping.getResponse().getProxyBaseUrl() != null
-                && !stubMapping.getResponse().getProxyBaseUrl().isBlank()) {
-            return stubMapping.getResponse().getProxyBaseUrl();
-        }
-        return null;
+        return proxyBaseUrlOf(stubResponseDefinition(event));
     }
 
     /**
@@ -253,18 +131,10 @@ public final class ServeEventTrafficSupport {
      */
     public static String classifyTrafficType(ServeEvent event) {
         if (event == null) {
-            return "unmatched";
+            return TrafficType.UNMATCHED.wireLabel();
         }
-        if (isFault(event)) {
-            return "fault";
-        }
-        if (isProxied(event)) {
-            return "proxied";
-        }
-        if (event.getWasMatched()) {
-            return "stubbed";
-        }
-        return "unmatched";
+        return TrafficRules.classifyTrafficType(isFault(event), isProxied(event), event.getWasMatched())
+                .wireLabel();
     }
 
     /**
@@ -275,25 +145,75 @@ public final class ServeEventTrafficSupport {
      * @return journal verdict key
      */
     public static String classifyJournalVerdict(ServeEvent event) {
-        if (event == null || !event.getWasMatched()) {
-            return "unmatched";
+        if (event == null) {
+            return TrafficType.UNMATCHED.wireLabel();
         }
-        if (isProxied(event)) {
-            return "proxied";
+        return TrafficRules.classifyJournalVerdict(isProxied(event), event.getWasMatched());
+    }
+
+    private static TrafficRules.ProtocolSignals extractProtocolSignals(Request request) {
+        return new TrafficRules.ProtocolSignals(
+                headerValue(request, "X-WireMock-Protocol"),
+                nonNull(request.getUrl()),
+                hasAnyHeader(request, "X-Casual-Service", "X-Casual-Queue"),
+                hasAnyHeader(
+                        request,
+                        "X-Async-Channel",
+                        "X-Async-Protocol",
+                        "X-Async-Destination",
+                        "X-WireMock-Async-Protocol"),
+                headerValue(request, "X-Async-Protocol"),
+                headerValue(request, "X-WireMock-Async-Protocol"),
+                headerValue(request, "Content-Type"),
+                hasHeader(request, "X-Grpc-Service"));
+    }
+
+    private static ResponseDefinition stubResponseDefinition(ServeEvent event) {
+        StubMapping stubMapping = event.getStubMapping();
+        return stubMapping != null ? stubMapping.getResponse() : null;
+    }
+
+    private static boolean isProxyResponseDefinition(ResponseDefinition responseDefinition) {
+        return responseDefinition != null
+                && (responseDefinition.isProxyResponse() || proxyBaseUrlOf(responseDefinition) != null);
+    }
+
+    private static String proxyBaseUrlOf(ResponseDefinition responseDefinition) {
+        if (responseDefinition == null) {
+            return null;
         }
-        return "stub";
+        String proxyBaseUrl = responseDefinition.getProxyBaseUrl();
+        return proxyBaseUrl != null && !proxyBaseUrl.isBlank() ? proxyBaseUrl : null;
     }
 
     private static HttpHeader findHeader(Request request, String name) {
         HttpHeaders headers = request.getHeaders();
-        if (headers != null) {
-            return headers.getHeader(name);
+        return headers != null ? headers.getHeader(name) : request.header(name);
+    }
+
+    private static String headerValue(Request request, String name) {
+        HttpHeader header = findHeader(request, name);
+        if (header == null || !header.isPresent()) {
+            return "";
         }
-        return request.header(name);
+        return nonNull(header.firstValue());
     }
 
     private static boolean hasHeader(Request request, String name) {
         HttpHeader header = findHeader(request, name);
         return header != null && header.isPresent();
+    }
+
+    private static boolean hasAnyHeader(Request request, String... names) {
+        for (String name : names) {
+            if (hasHeader(request, name)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String nonNull(String value) {
+        return value != null ? value : "";
     }
 }

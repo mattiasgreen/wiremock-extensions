@@ -1,14 +1,19 @@
 package com.github.mattiasgreen.wiremock.bundle;
 
 import static com.tngtech.archunit.lang.syntax.ArchRuleDefinition.classes;
+import static com.tngtech.archunit.lang.syntax.ArchRuleDefinition.fields;
 import static com.tngtech.archunit.lang.syntax.ArchRuleDefinition.methods;
 import static com.tngtech.archunit.lang.syntax.ArchRuleDefinition.noClasses;
+import static com.tngtech.archunit.library.dependencies.SlicesRuleDefinition.slices;
 import static com.tngtech.archunit.library.freeze.FreezingArchRule.freeze;
 
 import com.tngtech.archunit.base.DescribedPredicate;
 import com.tngtech.archunit.core.domain.JavaCall;
 import com.tngtech.archunit.core.domain.JavaClass;
+import com.tngtech.archunit.core.domain.JavaField;
 import com.tngtech.archunit.core.domain.JavaMethod;
+import com.tngtech.archunit.core.domain.JavaModifier;
+import com.tngtech.archunit.core.domain.ThrowsDeclaration;
 import com.tngtech.archunit.core.importer.ImportOption;
 import com.tngtech.archunit.junit.AnalyzeClasses;
 import com.tngtech.archunit.junit.ArchTest;
@@ -33,6 +38,7 @@ import java.util.Optional;
 import java.util.Random;
 import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.regex.Pattern;
 
 /**
  * Architecture fitness functions enforced across all wiremock-extensions modules.
@@ -45,6 +51,9 @@ class ArchitectureRulesTest {
     private static final String[] PURE_CORE_PACKAGES = {
         "..core..", "..common.traffic..", "..common.query..", "..netem.matcher..", "..netem.model.."
     };
+
+    private static final Pattern SENSITIVE_CORE_FIELD_PATTERN =
+            Pattern.compile("secret|password|passwd|apikey|api_key|ssn|email");
 
     private static final String[] FORBIDDEN_CORE_DEPS = {
         "java.io..",
@@ -125,6 +134,45 @@ class ArchitectureRulesTest {
             .allowEmptyShould(true)
             .because("Type names must follow GLOSSARY.md canonical domain vocabulary"));
 
+    @ArchTest
+    static final ArchRule coreFieldsAreImmutable = freeze(fields().that()
+            .areDeclaredInClassesThat()
+            .resideInAnyPackage(PURE_CORE_PACKAGES)
+            .and()
+            .doNotHaveModifier(JavaModifier.SYNTHETIC)
+            .should()
+            .beFinal()
+            .allowEmptyShould(true)
+            .because("Pure core types must be immutable with final fields (ADR-0034)"));
+
+    @ArchTest
+    static final ArchRule coreMethodsDoNotDeclareCheckedExceptions = methods()
+            .that()
+            .areDeclaredInClassesThat()
+            .resideInAnyPackage(PURE_CORE_PACKAGES)
+            .should(notDeclareCheckedExceptions())
+            .allowEmptyShould(true)
+            .because("Pure core methods must model failures as sealed ADTs rather than checked exceptions (ADR-0034)");
+
+    @ArchTest
+    static final ArchRule coreSubdomainsAreFreeOfCycles = slices().matching("..core.(*)..")
+            .should()
+            .beFreeOfCycles()
+            .allowEmptyShould(true)
+            .because("Pure core subdomains must remain acyclic");
+
+    @ArchTest
+    static final ArchRule sensitiveCoreFieldsMustUseSecretOrPii = fields().that()
+            .areDeclaredInClassesThat()
+            .resideInAnyPackage(PURE_CORE_PACKAGES)
+            .and()
+            .areNotStatic()
+            .and()
+            .doNotHaveModifier(JavaModifier.SYNTHETIC)
+            .should(wrapSensitiveFieldsInSecretOrPii())
+            .allowEmptyShould(true)
+            .because("Sensitive credential or PII fields in pure core must be wrapped in Secret<T> or Pii<T>");
+
     private static DescribedPredicate<JavaCall<?>> ambientNonDeterminismCall() {
         return new DescribedPredicate<>("call ambient clock, environment, or randomness APIs") {
             @Override
@@ -168,6 +216,44 @@ class ArchitectureRulesTest {
                 if (hasOptionalParam) {
                     events.add(SimpleConditionEvent.violated(
                             method, method.getFullName() + " accepts java.util.Optional as a parameter"));
+                }
+            }
+        };
+    }
+
+    private static ArchCondition<JavaMethod> notDeclareCheckedExceptions() {
+        return new ArchCondition<>("not declare checked exceptions") {
+            @Override
+            public void check(JavaMethod method, ConditionEvents events) {
+                for (ThrowsDeclaration<JavaMethod> throwsDecl : method.getThrowsClause()) {
+                    JavaClass rawType = throwsDecl.getRawType();
+                    boolean isUnchecked =
+                            rawType.isAssignableTo(RuntimeException.class) || rawType.isAssignableTo(Error.class);
+                    if (!isUnchecked) {
+                        events.add(SimpleConditionEvent.violated(
+                                method, method.getFullName() + " declares checked exception " + rawType.getName()));
+                    }
+                }
+            }
+        };
+    }
+
+    private static ArchCondition<JavaField> wrapSensitiveFieldsInSecretOrPii() {
+        return new ArchCondition<>("wrap sensitive fields in Secret or Pii") {
+            @Override
+            public void check(JavaField field, ConditionEvents events) {
+                String lowerName = field.getName().toLowerCase(Locale.ROOT);
+                if (!SENSITIVE_CORE_FIELD_PATTERN.matcher(lowerName).find()) {
+                    return;
+                }
+                String simpleType = field.getRawType().getSimpleName();
+                if (!"Secret".equals(simpleType) && !"Pii".equals(simpleType)) {
+                    events.add(SimpleConditionEvent.violated(
+                            field,
+                            field.getFullName()
+                                    + " has sensitive name but type "
+                                    + simpleType
+                                    + " (expected Secret or Pii)"));
                 }
             }
         };

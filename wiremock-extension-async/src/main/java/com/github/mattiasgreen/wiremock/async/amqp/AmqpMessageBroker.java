@@ -1,11 +1,10 @@
 package com.github.mattiasgreen.wiremock.async.amqp;
 
 import com.github.mattiasgreen.wiremock.async.bridge.MessageBroker;
+import com.github.mattiasgreen.wiremock.async.core.BrokerConfigRules;
 import com.github.mattiasgreen.wiremock.async.destination.AsyncDestination;
 import com.github.mattiasgreen.wiremock.async.model.AsyncMessage;
 import java.net.URI;
-import java.nio.charset.StandardCharsets;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Deque;
@@ -15,7 +14,9 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.apache.qpid.protonj2.client.Client;
 import org.apache.qpid.protonj2.client.Connection;
 import org.apache.qpid.protonj2.client.ConnectionOptions;
@@ -40,6 +41,8 @@ public class AmqpMessageBroker implements MessageBroker, AutoCloseable {
     private final String brokerUri;
     private final List<String> configuredQueues;
     private final Map<String, Deque<AsyncMessage>> localQueues = new ConcurrentHashMap<>();
+    private final AtomicBoolean closed = new AtomicBoolean(false);
+    private final Object connectionLock = new Object();
 
     private volatile Client protonClient;
     private volatile Connection outboundConnection;
@@ -55,19 +58,7 @@ public class AmqpMessageBroker implements MessageBroker, AutoCloseable {
     public AmqpMessageBroker(String name, String brokerUri, Map<String, String> properties) {
         this.name = Objects.requireNonNullElse(name, "amqp-broker");
         this.brokerUri = brokerUri;
-        List<String> parsed = new ArrayList<>();
-        if (properties != null) {
-            String raw = properties.getOrDefault("queues", "");
-            if (!raw.isBlank()) {
-                for (String token : raw.split(",")) {
-                    String q = token.trim();
-                    if (!q.isEmpty()) {
-                        parsed.add(q);
-                    }
-                }
-            }
-        }
-        this.configuredQueues = Collections.unmodifiableList(parsed);
+        this.configuredQueues = AmqpMessageMapper.parseConfiguredQueues(properties);
     }
 
     public String getName() {
@@ -78,162 +69,126 @@ public class AmqpMessageBroker implements MessageBroker, AutoCloseable {
         return brokerUri;
     }
 
-    private synchronized Connection getOrCreateConnection() throws ClientException {
-        if (brokerUri == null || brokerUri.isBlank()) {
+    private boolean hasRemoteBroker() {
+        return brokerUri != null && !brokerUri.isBlank();
+    }
+
+    private Connection getOrCreateConnection() throws ClientException {
+        if (closed.get() || !hasRemoteBroker()) {
             return null;
         }
-        if (outboundConnection == null) {
-            try {
-                URI uri = URI.create(brokerUri);
-                String host = uri.getHost() != null ? uri.getHost() : "127.0.0.1";
-                int port = uri.getPort() > 0 ? uri.getPort() : 5672;
-
-                if (protonClient == null) {
-                    protonClient = Client.create();
-                }
-                ConnectionOptions options = new ConnectionOptions();
-                if (uri.getUserInfo() != null) {
-                    String[] parts = uri.getUserInfo().split(":", 2);
-                    options.user(parts[0]);
-                    if (parts.length > 1) {
-                        options.password(parts[1]);
-                    }
-                }
-                outboundConnection = protonClient.connect(host, port, options);
-                LOG.info("[AMQP-BROKER] Connected outbound AMQP client to {}:{}", host, port);
-            } catch (Exception e) {
-                String safeUri = sanitizeBrokerUri(brokerUri);
-                String sanitized = sanitizeForLog(e.getMessage());
-                LOG.error("[AMQP-BROKER] Failed to connect outbound AMQP client to {}: {}", safeUri, sanitized);
-                throw new ClientException("Cannot connect to AMQP broker: " + safeUri, e);
+        synchronized (connectionLock) {
+            if (closed.get()) {
+                return null;
             }
+            if (outboundConnection == null) {
+                outboundConnection = openOutboundConnection();
+            }
+            return outboundConnection;
         }
-        return outboundConnection;
+    }
+
+    private Connection openOutboundConnection() throws ClientException {
+        try {
+            URI uri = URI.create(brokerUri);
+            String host = uri.getHost() != null ? uri.getHost() : "127.0.0.1";
+            int port = uri.getPort() > 0 ? uri.getPort() : 5672;
+            if (protonClient == null) {
+                protonClient = Client.create();
+            }
+            ConnectionOptions options = AmqpMessageMapper.buildConnectionOptions(uri);
+            Connection conn = protonClient.connect(host, port, options);
+            LOG.info("[AMQP-BROKER] Connected outbound AMQP client to {}:{}", sanitizeForLog(host), port);
+            return conn;
+        } catch (Exception e) {
+            String safeUri = sanitizeBrokerUri(brokerUri);
+            String sanitized = sanitizeForLog(e.getMessage());
+            LOG.error("[AMQP-BROKER] Failed to connect outbound AMQP client to {}: {}", safeUri, sanitized);
+            throw new ClientException("Cannot connect to AMQP broker: " + safeUri, e);
+        }
     }
 
     @Override
     public void send(String channel, AsyncMessage message) {
-        if (channel == null || message == null) {
+        if (channel == null || message == null || closed.get()) {
             return;
         }
-
-        if (brokerUri != null && !brokerUri.isBlank()) {
-            try {
-                Connection conn = getOrCreateConnection();
-                if (conn != null) {
-                    Sender sender = conn.openSender(channel);
-                    Message<byte[]> protonMsg = Message.create(
-                            message.payload() != null
-                                    ? message.payload().getBytes(StandardCharsets.UTF_8)
-                                    : new byte[0]);
-
-                    if (message.id() != null && !message.id().isBlank()) {
-                        protonMsg.messageId(message.id());
-                    }
-                    if (message.correlationId() != null
-                            && !message.correlationId().isBlank()) {
-                        protonMsg.correlationId(message.correlationId());
-                    }
-                    if (message.replyTo() != null && !message.replyTo().isBlank()) {
-                        protonMsg.replyTo(message.replyTo());
-                    }
-                    protonMsg.to(channel);
-
-                    if (message.headers() != null) {
-                        for (Map.Entry<String, String> entry : message.headers().entrySet()) {
-                            try {
-                                protonMsg.property(entry.getKey(), entry.getValue());
-                            } catch (ClientException ignored) {
-                            }
-                        }
-                    }
-
-                    sender.send(protonMsg);
-                    sender.close();
-                    return;
-                }
-            } catch (ClientException | RuntimeException e) {
-                resetOutboundConnectionQuietly();
-                String safeUri = sanitizeBrokerUri(brokerUri);
-                String safeChannel = sanitizeForLog(channel);
-                String sanitized = sanitizeForLog(e.getMessage());
-                LOG.error("[AMQP-BROKER] Live send failed to {} for channel {}: {}", safeUri, safeChannel, sanitized);
-                throw new IllegalStateException(
-                        "AMQP delivery failed to " + safeUri + " [" + safeChannel + "]: " + sanitized, e);
-            }
+        if (hasRemoteBroker()) {
+            sendRemote(channel, message);
+            return;
         }
+        localQueues.computeIfAbsent(channel, k -> new ConcurrentLinkedDeque<>()).add(message);
+    }
 
-        // Local in-process queuing when no remote brokerUri is configured
-        localQueues.computeIfAbsent(channel, k -> new ArrayDeque<>()).add(message);
+    private void sendRemote(String channel, AsyncMessage message) {
+        try {
+            Connection conn = getOrCreateConnection();
+            if (conn == null) {
+                return;
+            }
+            Message<byte[]> protonMsg = AmqpMessageMapper.buildProtonMessage(channel, message);
+            try (Sender sender = conn.openSender(channel)) {
+                sender.send(protonMsg);
+            }
+        } catch (ClientException | RuntimeException e) {
+            resetOutboundConnectionQuietly();
+            String safeUri = sanitizeBrokerUri(brokerUri);
+            String safeChannel = sanitizeForLog(channel);
+            String sanitized = sanitizeForLog(e.getMessage());
+            LOG.error("[AMQP-BROKER] Live send failed to {} for channel {}: {}", safeUri, safeChannel, sanitized);
+            throw new IllegalStateException(
+                    "AMQP delivery failed to " + safeUri + " [" + safeChannel + "]: " + sanitized, e);
+        }
     }
 
     private void resetOutboundConnectionQuietly() {
         Connection toClose;
-        synchronized (this) {
+        synchronized (connectionLock) {
             toClose = outboundConnection;
             outboundConnection = null;
         }
-        if (toClose != null) {
-            try {
-                toClose.close();
-            } catch (Exception e) {
-                LOG.debug("[AMQP-BROKER] Error resetting outbound connection: {}", sanitizeForLog(e.getMessage()));
-            }
-        }
+        closeQuietly(toClose, "outbound connection");
     }
 
     @Override
     public AsyncMessage poll(String channel) {
-        if (channel == null) {
+        if (channel == null || closed.get()) {
             return null;
         }
-
-        if (brokerUri != null && !brokerUri.isBlank()) {
-            try {
-                Connection conn = getOrCreateConnection();
-                if (conn != null) {
-                    ReceiverOptions rOpts = new ReceiverOptions();
-                    rOpts.creditWindow(1);
-                    Receiver receiver = conn.openReceiver(channel, rOpts);
-                    Delivery delivery = receiver.receive(200, TimeUnit.MILLISECONDS);
-                    if (delivery != null) {
-                        Message<?> msg = delivery.message();
-                        delivery.accept();
-                        receiver.close();
-
-                        String payloadStr = "";
-                        Object body = msg.body();
-                        if (body instanceof byte[] b) {
-                            payloadStr = new String(b, StandardCharsets.UTF_8);
-                        } else if (body != null) {
-                            payloadStr = String.valueOf(body);
-                        }
-
-                        Map<String, String> headers = new ConcurrentHashMap<>();
-                        msg.forEachProperty((k, v) -> headers.put(k, String.valueOf(v)));
-
-                        return AsyncMessage.builder()
-                                .id(msg.messageId() != null ? String.valueOf(msg.messageId()) : null)
-                                .correlationId(msg.correlationId() != null ? String.valueOf(msg.correlationId()) : null)
-                                .replyTo(msg.replyTo())
-                                .destination(channel)
-                                .protocol("amqp")
-                                .payload(payloadStr)
-                                .headers(headers)
-                                .build();
-                    }
-                    receiver.close();
-                }
-            } catch (Exception e) {
-                LOG.debug(
-                        "[AMQP-BROKER] Live poll timeout or error on channel {}: {}",
-                        sanitizeForLog(channel),
-                        sanitizeForLog(e.getMessage()));
+        if (hasRemoteBroker()) {
+            AsyncMessage remote = pollRemote(channel);
+            if (remote != null) {
+                return remote;
             }
         }
-
         Deque<AsyncMessage> queue = localQueues.get(channel);
-        return (queue != null && !queue.isEmpty()) ? queue.poll() : null;
+        return queue != null ? queue.poll() : null;
+    }
+
+    private AsyncMessage pollRemote(String channel) {
+        try {
+            Connection conn = getOrCreateConnection();
+            if (conn == null) {
+                return null;
+            }
+            ReceiverOptions rOpts = new ReceiverOptions();
+            rOpts.creditWindow(1);
+            try (Receiver receiver = conn.openReceiver(channel, rOpts)) {
+                Delivery delivery = receiver.receive(200, TimeUnit.MILLISECONDS);
+                if (delivery == null) {
+                    return null;
+                }
+                Message<?> msg = delivery.message();
+                delivery.accept();
+                return AmqpMessageMapper.toAsyncMessage(channel, msg);
+            }
+        } catch (Exception e) {
+            LOG.debug(
+                    "[AMQP-BROKER] Live poll timeout or error on channel {}: {}",
+                    sanitizeForLog(channel),
+                    sanitizeForLog(e.getMessage()));
+            return null;
+        }
     }
 
     @Override
@@ -300,47 +255,40 @@ public class AmqpMessageBroker implements MessageBroker, AutoCloseable {
     }
 
     @Override
-    public synchronized void close() {
+    public void close() {
+        closed.set(true);
         localQueues.clear();
-        if (outboundConnection != null) {
-            try {
-                outboundConnection.close();
-            } catch (Exception e) {
-                LOG.debug("[AMQP-BROKER] Error closing outbound connection: {}", sanitizeForLog(e.getMessage()));
-            }
+        Connection connToClose;
+        Client clientToClose;
+        synchronized (connectionLock) {
+            connToClose = outboundConnection;
             outboundConnection = null;
-        }
-        if (protonClient != null) {
-            try {
-                protonClient.close();
-            } catch (Exception e) {
-                LOG.debug("[AMQP-BROKER] Error closing client: {}", sanitizeForLog(e.getMessage()));
-            }
+            clientToClose = protonClient;
             protonClient = null;
+        }
+        closeQuietly(connToClose, "outbound connection");
+        closeQuietly(clientToClose, "client");
+    }
+
+    private static void closeQuietly(AutoCloseable closeable, String label) {
+        if (closeable == null) {
+            return;
+        }
+        try {
+            closeable.close();
+        } catch (Exception e) {
+            LOG.debug("[AMQP-BROKER] Error closing {}: {}", sanitizeForLog(label), sanitizeForLog(e.getMessage()));
         }
     }
 
     private static String sanitizeForLog(String value) {
-        return Objects.toString(value, "").replaceAll("[\r\n]", "");
+        return value == null ? "" : value.replace('\r', '_').replace('\n', '_');
     }
 
     private static String sanitizeBrokerUri(String rawUri) {
         if (rawUri == null || rawUri.isBlank()) {
             return "";
         }
-        String noCrlf = sanitizeForLog(rawUri);
-        try {
-            URI parsed = URI.create(noCrlf);
-            if (parsed.getRawUserInfo() == null) {
-                return noCrlf;
-            }
-            String scheme = parsed.getScheme() != null ? parsed.getScheme() + "://" : "";
-            String host = parsed.getHost() != null ? parsed.getHost() : "";
-            String port = parsed.getPort() > 0 ? ":" + parsed.getPort() : "";
-            String path = parsed.getRawPath() != null ? parsed.getRawPath() : "";
-            return scheme + "***@" + host + port + path;
-        } catch (IllegalArgumentException e) {
-            return noCrlf.replaceAll("(?<=://)[^/@]+@", "***@");
-        }
+        return sanitizeForLog(BrokerConfigRules.maskEndpointUri(rawUri));
     }
 }

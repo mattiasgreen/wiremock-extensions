@@ -4,22 +4,15 @@ import com.github.mattiasgreen.wiremock.async.bridge.MessageBroker;
 import com.github.mattiasgreen.wiremock.async.connection.BrokerConnection;
 import com.github.mattiasgreen.wiremock.async.destination.AsyncDestination;
 import com.github.mattiasgreen.wiremock.async.model.AsyncMessage;
-import com.ibm.mq.MQException;
 import com.ibm.mq.MQQueueManager;
 import com.ibm.mq.constants.CMQC;
-import com.ibm.mq.constants.CMQCFC;
-import com.ibm.mq.headers.MQDataException;
 import com.ibm.mq.headers.pcf.PCFException;
-import com.ibm.mq.headers.pcf.PCFMessage;
 import com.ibm.mq.headers.pcf.PCFMessageAgent;
 import com.ibm.mq.jms.MQConnectionFactory;
-import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Enumeration;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import javax.jms.JMSConsumer;
 import javax.jms.JMSContext;
@@ -60,7 +53,7 @@ public class IbmMqMessageBroker implements MessageBroker, AutoCloseable {
 
     @Override
     public void send(String channel, AsyncMessage message) {
-        if (channel == null || channel.isBlank() || message == null) {
+        if (isBlank(channel) || message == null) {
             return;
         }
         String normalizedQueue = IbmMqMessageMapper.normalizeQueueName(channel);
@@ -69,99 +62,47 @@ public class IbmMqMessageBroker implements MessageBroker, AutoCloseable {
             TextMessage jmsMsg = IbmMqMessageMapper.toJmsTextMessage(context, message);
             context.createProducer().send(destination, jmsMsg);
         } catch (JMSException | JMSRuntimeException e) {
-            String safeDest = normalizedQueue.replaceAll("[\r\n]", "");
-            String safeErr = Objects.toString(e.getMessage(), "").replaceAll("[\r\n]", "");
-            LOG.error("[IBMMQ-BROKER] Failed to send message to queue [{}]: {}", safeDest, safeErr);
+            String safeDest = sanitizeForLog(normalizedQueue);
+            LOG.error(
+                    "[IBMMQ-BROKER] Failed to send message to queue [{}]: {}",
+                    safeDest,
+                    sanitizeForLog(e.getMessage()));
             throw new IllegalStateException("Failed to send message to IBM MQ queue: " + safeDest, e);
         }
     }
 
     @Override
     public AsyncMessage poll(String channel) {
-        if (channel == null || channel.isBlank()) {
+        if (isBlank(channel)) {
             return null;
         }
         String normalizedQueue = IbmMqMessageMapper.normalizeQueueName(channel);
-        try (JMSContext context = openContext()) {
-            Queue destination = context.createQueue(normalizedQueue);
-            try (JMSConsumer consumer = context.createConsumer(destination)) {
-                Message received = consumer.receiveNoWait();
-                if (received == null) {
-                    return null;
-                }
-                return IbmMqMessageMapper.toAsyncMessage(normalizedQueue, received);
-            }
+        try (JMSContext context = openContext();
+                JMSConsumer consumer = context.createConsumer(context.createQueue(normalizedQueue))) {
+            Message received = consumer.receiveNoWait();
+            return received != null ? IbmMqMessageMapper.toAsyncMessage(normalizedQueue, received) : null;
         } catch (JMSException | JMSRuntimeException e) {
-            String safeDest = normalizedQueue.replaceAll("[\r\n]", "");
-            String safeErr = Objects.toString(e.getMessage(), "").replaceAll("[\r\n]", "");
-            LOG.warn("[IBMMQ-BROKER] Poll error on queue [{}]: {}", safeDest, safeErr);
+            LOG.warn(
+                    "[IBMMQ-BROKER] Poll error on queue [{}]: {}",
+                    sanitizeForLog(normalizedQueue),
+                    sanitizeForLog(e.getMessage()));
             return null;
         }
     }
 
     @Override
     public int size(String channel) {
-        if (channel == null || channel.isBlank()) {
+        if (isBlank(channel)) {
             return 0;
         }
         String normalizedQueue = IbmMqMessageMapper.normalizeQueueName(channel);
-        MQQueueManager qmgr = null;
-        PCFMessageAgent agent = null;
-        try {
-            qmgr = IbmMqClientFactory.openQueueManager(config);
-            agent = IbmMqClientFactory.openPcfAgent(qmgr);
-            PCFMessage request = new PCFMessage(CMQCFC.MQCMD_INQUIRE_Q);
-            request.addParameter(CMQC.MQCA_Q_NAME, normalizedQueue);
-            request.addParameter(CMQC.MQIA_Q_TYPE, CMQC.MQQT_LOCAL);
-            request.addParameter(CMQCFC.MQIACF_Q_ATTRS, new int[] {CMQC.MQIA_CURRENT_Q_DEPTH});
-
-            PCFMessage[] responses = agent.send(request);
-            if (responses != null && responses.length > 0) {
-                return responses[0].getIntParameterValue(CMQC.MQIA_CURRENT_Q_DEPTH);
-            }
-        } catch (MQException | MQDataException | IOException e) {
-            String safeDest = normalizedQueue.replaceAll("[\r\n]", "");
-            String safeErr = Objects.toString(e.getMessage(), "").replaceAll("[\r\n]", "");
-            LOG.debug("[IBMMQ-BROKER] PCF size fallback to QueueBrowser for [{}]: {}", safeDest, safeErr);
-        } finally {
-            closeQuietly(agent, qmgr);
-        }
-        return peek(normalizedQueue).size();
+        int pcfDepth = IbmMqPcfOperations.queryQueueDepth(config, normalizedQueue);
+        return pcfDepth >= 0 ? pcfDepth : peek(normalizedQueue).size();
     }
 
     @Override
     public List<String> listChannels() {
-        List<String> discovered = new ArrayList<>();
-        MQQueueManager qmgr = null;
-        PCFMessageAgent agent = null;
-        try {
-            qmgr = IbmMqClientFactory.openQueueManager(config);
-            agent = IbmMqClientFactory.openPcfAgent(qmgr);
-            PCFMessage request = new PCFMessage(CMQCFC.MQCMD_INQUIRE_Q_NAMES);
-            request.addParameter(CMQC.MQCA_Q_NAME, "*");
-            request.addParameter(CMQC.MQIA_Q_TYPE, CMQC.MQQT_LOCAL);
-
-            PCFMessage[] responses = agent.send(request);
-            if (responses != null && responses.length > 0) {
-                String[] names = responses[0].getStringListParameterValue(CMQCFC.MQCACF_Q_NAMES);
-                if (names != null) {
-                    for (String q : names) {
-                        String trimmed = q != null ? q.trim() : "";
-                        if (!trimmed.isEmpty()
-                                && (config.includeSystemQueues() || !IbmMqConnectionConfig.isSystemQueue(trimmed))) {
-                            discovered.add(trimmed);
-                        }
-                    }
-                }
-            }
-            return Collections.unmodifiableList(discovered);
-        } catch (MQException | MQDataException | IOException e) {
-            String safeErr = Objects.toString(e.getMessage(), "").replaceAll("[\r\n]", "");
-            LOG.debug("[IBMMQ-BROKER] PCF queue inquiry unavailable, using configured fallback: {}", safeErr);
-            return config.configuredQueues();
-        } finally {
-            closeQuietly(agent, qmgr);
-        }
+        return IbmMqPcfOperations.listQueueNames(config);
     }
 
     @Override
@@ -171,122 +112,96 @@ public class IbmMqMessageBroker implements MessageBroker, AutoCloseable {
 
     @Override
     public List<AsyncMessage> peek(String channel, int limit) {
-        if (channel == null || channel.isBlank()) {
+        if (isBlank(channel)) {
             return Collections.emptyList();
         }
         String normalizedQueue = IbmMqMessageMapper.normalizeQueueName(channel);
         List<AsyncMessage> result = new ArrayList<>();
-        try (JMSContext context = openContext()) {
-            Queue queue = context.createQueue(normalizedQueue);
-            try (QueueBrowser browser = context.createBrowser(queue)) {
-                Enumeration<?> enumeration = browser.getEnumeration();
-                int count = 0;
-                while (enumeration != null && enumeration.hasMoreElements()) {
-                    if (limit > 0 && count >= limit) {
-                        break;
-                    }
-                    Object next = enumeration.nextElement();
-                    if (next instanceof Message msg) {
-                        result.add(IbmMqMessageMapper.toAsyncMessage(normalizedQueue, msg));
-                        count++;
-                    }
-                }
-            }
+        try (JMSContext context = openContext();
+                QueueBrowser browser = context.createBrowser(context.createQueue(normalizedQueue))) {
+            collectBrowsedMessages(normalizedQueue, browser.getEnumeration(), limit, result);
         } catch (JMSException | JMSRuntimeException e) {
-            String safeDest = normalizedQueue.replaceAll("[\r\n]", "");
-            String safeErr = Objects.toString(e.getMessage(), "").replaceAll("[\r\n]", "");
-            LOG.warn("[IBMMQ-BROKER] Failed to browse queue [{}]: {}", safeDest, safeErr);
+            LOG.warn(
+                    "[IBMMQ-BROKER] Failed to browse queue [{}]: {}",
+                    sanitizeForLog(normalizedQueue),
+                    sanitizeForLog(e.getMessage()));
         }
         return Collections.unmodifiableList(result);
     }
 
+    private static void collectBrowsedMessages(
+            String normalizedQueue, Enumeration<?> enumeration, int limit, List<AsyncMessage> result)
+            throws JMSException {
+        if (enumeration == null) {
+            return;
+        }
+        int count = 0;
+        while (enumeration.hasMoreElements() && (limit <= 0 || count < limit)) {
+            Object next = enumeration.nextElement();
+            if (next instanceof Message msg) {
+                result.add(IbmMqMessageMapper.toAsyncMessage(normalizedQueue, msg));
+                count++;
+            }
+        }
+    }
+
     @Override
     public boolean delete(String channel, String messageId) {
-        if (channel == null || channel.isBlank() || messageId == null || messageId.isBlank()) {
+        if (isBlank(channel) || isBlank(messageId)) {
             return false;
         }
         String normalizedQueue = IbmMqMessageMapper.normalizeQueueName(channel);
         String selector = "JMSMessageID = '" + IbmMqMessageMapper.escapeSelectorLiteral(messageId) + "'";
-        try (JMSContext context = openContext()) {
-            Queue queue = context.createQueue(normalizedQueue);
-            try (JMSConsumer consumer = context.createConsumer(queue, selector)) {
-                return consumer.receiveNoWait() != null;
-            }
+        try (JMSContext context = openContext();
+                JMSConsumer consumer = context.createConsumer(context.createQueue(normalizedQueue), selector)) {
+            return consumer.receiveNoWait() != null;
         } catch (JMSException | JMSRuntimeException e) {
-            String safeDest = normalizedQueue.replaceAll("[\r\n]", "");
-            String safeErr = Objects.toString(e.getMessage(), "").replaceAll("[\r\n]", "");
-            LOG.warn("[IBMMQ-BROKER] Failed to delete message on queue [{}]: {}", safeDest, safeErr);
+            LOG.warn(
+                    "[IBMMQ-BROKER] Failed to delete message on queue [{}]: {}",
+                    sanitizeForLog(normalizedQueue),
+                    sanitizeForLog(e.getMessage()));
             return false;
         }
     }
 
     @Override
     public void purge(String channel) {
-        if (channel == null || channel.isBlank()) {
+        if (isBlank(channel)) {
             return;
         }
         String normalizedQueue = IbmMqMessageMapper.normalizeQueueName(channel);
-        if (tryClearViaPcf(normalizedQueue)) {
+        if (IbmMqPcfOperations.tryClearQueue(config, normalizedQueue)) {
             return;
         }
-        try (JMSContext context = openContext()) {
-            Queue queue = context.createQueue(normalizedQueue);
-            try (JMSConsumer consumer = context.createConsumer(queue)) {
-                int drained = 0;
-                while (drained < MAX_DRAIN_SAFETY && consumer.receiveNoWait() != null) {
-                    drained++;
-                }
+        drainViaJms(normalizedQueue);
+    }
+
+    private void drainViaJms(String normalizedQueue) {
+        try (JMSContext context = openContext();
+                JMSConsumer consumer = context.createConsumer(context.createQueue(normalizedQueue))) {
+            int drained = 0;
+            while (drained < MAX_DRAIN_SAFETY && consumer.receiveNoWait() != null) {
+                drained++;
             }
         } catch (JMSException | JMSRuntimeException e) {
-            String safeDest = normalizedQueue.replaceAll("[\r\n]", "");
-            String safeErr = Objects.toString(e.getMessage(), "").replaceAll("[\r\n]", "");
-            LOG.warn("[IBMMQ-BROKER] Failed to purge queue [{}]: {}", safeDest, safeErr);
+            LOG.warn(
+                    "[IBMMQ-BROKER] Failed to purge queue [{}]: {}",
+                    sanitizeForLog(normalizedQueue),
+                    sanitizeForLog(e.getMessage()));
         }
     }
 
     @Override
     public boolean ownsDestination(String destination) {
-        if (destination == null || destination.isBlank()) {
+        if (isBlank(destination)) {
             return false;
         }
-        String normalizedQueue = IbmMqMessageMapper.normalizeQueueName(destination);
-        return config.configuredQueues().contains(normalizedQueue);
+        return config.configuredQueues().contains(IbmMqMessageMapper.normalizeQueueName(destination));
     }
 
     @Override
     public List<AsyncDestination> discoverDestinations() {
-        List<AsyncDestination> result = new ArrayList<>();
-        MQQueueManager qmgr = null;
-        PCFMessageAgent agent = null;
-        try {
-            qmgr = IbmMqClientFactory.openQueueManager(config);
-            agent = IbmMqClientFactory.openPcfAgent(qmgr);
-            PCFMessage request = new PCFMessage(CMQCFC.MQCMD_INQUIRE_Q);
-            request.addParameter(CMQC.MQCA_Q_NAME, "*");
-            request.addParameter(CMQC.MQIA_Q_TYPE, CMQC.MQQT_LOCAL);
-            request.addParameter(CMQCFC.MQIACF_Q_ATTRS, new int[] {CMQC.MQCA_Q_NAME, CMQC.MQIA_CURRENT_Q_DEPTH});
-
-            PCFMessage[] responses = agent.send(request);
-            if (responses != null) {
-                for (PCFMessage resp : responses) {
-                    String qName =
-                            resp.getStringParameterValue(CMQC.MQCA_Q_NAME).trim();
-                    if (!config.includeSystemQueues() && IbmMqConnectionConfig.isSystemQueue(qName)) {
-                        continue;
-                    }
-                    int depth = resp.getIntParameterValue(CMQC.MQIA_CURRENT_Q_DEPTH);
-                    result.add(toDestination(qName, depth, "PCF"));
-                }
-            }
-            return Collections.unmodifiableList(result);
-        } catch (MQException | MQDataException | IOException e) {
-            String safeConn = config.connectionId().replaceAll("[\r\n]", "");
-            String safeErr = Objects.toString(e.getMessage(), "").replaceAll("[\r\n]", "");
-            LOG.debug("[IBMMQ-BROKER] PCF inquiry unavailable for [{}], using fallback queues: {}", safeConn, safeErr);
-            return fallbackConfiguredDestinations();
-        } finally {
-            closeQuietly(agent, qmgr);
-        }
+        return IbmMqPcfOperations.discoverDestinations(config).orElseGet(this::fallbackConfiguredDestinations);
     }
 
     private List<AsyncDestination> fallbackConfiguredDestinations() {
@@ -296,12 +211,12 @@ public class IbmMqMessageBroker implements MessageBroker, AutoCloseable {
         List<AsyncDestination> result = new ArrayList<>();
         try (JMSContext context = openContext()) {
             for (String qName : config.configuredQueues()) {
-                int count = countViaBrowser(context, qName);
-                result.add(toDestination(qName, count, "CONFIGURED"));
+                result.add(
+                        IbmMqPcfOperations.toDestination(config, qName, countViaBrowser(context, qName), "CONFIGURED"));
             }
         } catch (JMSException | JMSRuntimeException e) {
             for (String qName : config.configuredQueues()) {
-                result.add(toDestination(qName, 0, "OFFLINE"));
+                result.add(IbmMqPcfOperations.toDestination(config, qName, 0, "OFFLINE"));
             }
         }
         return Collections.unmodifiableList(result);
@@ -319,41 +234,6 @@ public class IbmMqMessageBroker implements MessageBroker, AutoCloseable {
         } catch (JMSException | JMSRuntimeException e) {
             return 0;
         }
-    }
-
-    private boolean tryClearViaPcf(String queueName) {
-        MQQueueManager qmgr = null;
-        PCFMessageAgent agent = null;
-        try {
-            qmgr = IbmMqClientFactory.openQueueManager(config);
-            agent = IbmMqClientFactory.openPcfAgent(qmgr);
-            PCFMessage request = new PCFMessage(CMQCFC.MQCMD_CLEAR_Q);
-            request.addParameter(CMQC.MQCA_Q_NAME, queueName);
-            agent.send(request);
-            return true;
-        } catch (MQException | MQDataException | IOException e) {
-            String safeDest = queueName.replaceAll("[\r\n]", "");
-            String safeErr = Objects.toString(e.getMessage(), "").replaceAll("[\r\n]", "");
-            LOG.debug("[IBMMQ-BROKER] PCF CLEAR_Q fallback to JMS drain for [{}]: {}", safeDest, safeErr);
-            return false;
-        } finally {
-            closeQuietly(agent, qmgr);
-        }
-    }
-
-    private AsyncDestination toDestination(String qName, int depth, String source) {
-        Map<String, Object> metadata = new LinkedHashMap<>();
-        metadata.put("type", "QUEUE");
-        metadata.put("queueManager", config.queueManager());
-        metadata.put("channel", config.channel());
-        metadata.put("discovery", source);
-        return new AsyncDestination(
-                "ibmmq:" + config.connectionId() + ":" + qName,
-                "ibmmq",
-                qName,
-                config.connectionId(),
-                depth,
-                Collections.unmodifiableMap(metadata));
     }
 
     @Override
@@ -374,23 +254,18 @@ public class IbmMqMessageBroker implements MessageBroker, AutoCloseable {
     }
 
     static void closeQuietly(PCFMessageAgent agent, MQQueueManager qmgr) {
-        if (agent != null) {
-            try {
-                agent.disconnect();
-            } catch (MQDataException ignored) {
-                // ignore disconnect cleanup failure
-            }
-        }
-        if (qmgr != null) {
-            try {
-                qmgr.disconnect();
-            } catch (MQException ignored) {
-                // ignore disconnect cleanup failure
-            }
-        }
+        IbmMqPcfOperations.closeQuietly(agent, qmgr);
     }
 
     static boolean isNotAuthorized(Throwable err) {
         return err instanceof PCFException pcf && pcf.reasonCode == CMQC.MQRC_NOT_AUTHORIZED;
+    }
+
+    private static boolean isBlank(String value) {
+        return value == null || value.isBlank();
+    }
+
+    private static String sanitizeForLog(String value) {
+        return value == null ? "" : value.replace('\r', '_').replace('\n', '_');
     }
 }

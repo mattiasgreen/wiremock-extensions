@@ -252,12 +252,8 @@ public class AsyncAdminEndpoint implements AdminApiExtension {
         }
     }
 
-    private static ResponseDefinition errorResponse(int status, String message) {
-        return ResponseDefinitionBuilder.responseDefinition()
-                .withStatus(status)
-                .withHeader("Content-Type", "application/json")
-                .withBody("{\"error\":\"" + message + "\"}")
-                .build();
+    static ResponseDefinition errorResponse(int status, String message) {
+        return jsonResponse(status, Map.of("error", Objects.requireNonNullElse(message, "")));
     }
 
     private static ResponseDefinition noContentResponse() {

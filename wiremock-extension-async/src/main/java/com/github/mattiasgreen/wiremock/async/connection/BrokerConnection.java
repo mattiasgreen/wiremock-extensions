@@ -1,5 +1,6 @@
 package com.github.mattiasgreen.wiremock.async.connection;
 
+import com.github.mattiasgreen.wiremock.async.core.BrokerConfigRules;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Locale;
@@ -63,5 +64,20 @@ public record BrokerConnection(
             resolvedProps.put(entry.getKey(), expandEnvVars(entry.getValue()));
         }
         return new BrokerConnection(id, protocol, name, resolvedEndpoint, resolvedProps);
+    }
+
+    @Override
+    public String toString() {
+        return "BrokerConnection[id="
+                + id
+                + ", protocol="
+                + protocol
+                + ", name="
+                + name
+                + ", endpoint="
+                + BrokerConfigRules.maskEndpointUri(endpoint)
+                + ", properties="
+                + BrokerConfigRules.maskSensitiveProperties(properties)
+                + "]";
     }
 }

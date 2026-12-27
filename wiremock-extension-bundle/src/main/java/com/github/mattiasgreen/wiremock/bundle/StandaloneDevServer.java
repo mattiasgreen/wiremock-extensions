@@ -21,29 +21,192 @@ public class StandaloneDevServer {
     public static final String PROP_NETEM_PORT = "wiremock.netem.port";
     public static final int DEFAULT_NETEM_PORT = 8081;
 
+    record LaunchArgs(boolean help, String rootDir, Integer port, List<String> normalizedArgs) {
+
+        static LaunchArgs parse(String[] args) {
+            if (args == null || args.length == 0) {
+                return new LaunchArgs(false, null, null, List.of());
+            }
+            boolean hasPortFlag = containsPortFlag(args);
+            boolean help = containsHelpFlag(args);
+            String rootDir = findOptionValue(args, "root-dir");
+            Integer port = findPort(args);
+            List<String> normalized = normalizeAll(args, hasPortFlag);
+            return new LaunchArgs(help, rootDir, port, List.copyOf(normalized));
+        }
+
+        private static boolean containsHelpFlag(String[] args) {
+            for (String arg : args) {
+                if (isHelpArg(arg)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static String findOptionValue(String[] args, String optionName) {
+            for (int i = 0; i < args.length; i++) {
+                String arg = args[i];
+                if (arg == null) {
+                    continue;
+                }
+                String next = i + 1 < args.length ? args[i + 1] : null;
+                String value = extractOptionValue(arg, next, optionName);
+                if (value != null) {
+                    return value;
+                }
+            }
+            return null;
+        }
+
+        private static Integer findPort(String[] args) {
+            Integer explicit = parseOptionalInt(findOptionValue(args, "port"));
+            if (explicit != null) {
+                return explicit;
+            }
+            for (String arg : args) {
+                if (arg != null && !arg.startsWith("-")) {
+                    Integer bare = parseOptionalInt(arg);
+                    if (bare != null) {
+                        return bare;
+                    }
+                }
+            }
+            return null;
+        }
+
+        private static List<String> normalizeAll(String[] args, boolean hasPortFlag) {
+            List<String> normalized = new ArrayList<>(args.length + 1);
+            for (int i = 0; i < args.length; i++) {
+                String arg = args[i];
+                if (arg != null) {
+                    appendNormalizedArg(normalized, arg, i, hasPortFlag);
+                }
+            }
+            return normalized;
+        }
+
+        private static boolean containsPortFlag(String[] args) {
+            for (String arg : args) {
+                if (isPortFlag(arg)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static boolean isPortFlag(String arg) {
+            return "--port".equals(arg)
+                    || "-port".equals(arg)
+                    || (arg != null && (arg.startsWith("--port=") || arg.startsWith("-port=")));
+        }
+
+        private static boolean isHelpArg(String arg) {
+            return "--help".equalsIgnoreCase(arg) || "-help".equalsIgnoreCase(arg) || "-h".equalsIgnoreCase(arg);
+        }
+
+        private static String extractOptionValue(String arg, String next, String optionName) {
+            String doubleFlag = "--" + optionName;
+            String singleFlag = "-" + optionName;
+            if (doubleFlag.equals(arg) || singleFlag.equals(arg)) {
+                return next;
+            }
+            if (arg.startsWith(doubleFlag + "=")) {
+                return arg.substring(doubleFlag.length() + 1);
+            }
+            if (arg.startsWith(singleFlag + "=")) {
+                return arg.substring(singleFlag.length() + 1);
+            }
+            return null;
+        }
+
+        private static void appendNormalizedArg(List<String> normalized, String arg, int index, boolean hasPortFlag) {
+            String canonical = canonicalizeFlag(arg);
+            if (canonical != null) {
+                normalized.add(canonical);
+            } else if (!hasPortFlag && index == 0 && parseOptionalInt(arg) != null) {
+                normalized.add("--port");
+                normalized.add(arg);
+            } else {
+                normalized.add(arg);
+            }
+        }
+
+        private static String canonicalizeFlag(String arg) {
+            if ("-port".equals(arg)) {
+                return "--port";
+            }
+            if (arg.startsWith("-port=")) {
+                return "--port=" + arg.substring("-port=".length());
+            }
+            if ("-root-dir".equals(arg)) {
+                return "--root-dir";
+            }
+            if (arg.startsWith("-root-dir=")) {
+                return "--root-dir=" + arg.substring("-root-dir=".length());
+            }
+            if ("-version".equalsIgnoreCase(arg)) {
+                return "--version";
+            }
+            if (isHelpArg(arg)) {
+                return "--help";
+            }
+            return null;
+        }
+    }
+
     public static void main(String[] args) {
-        if (hasHelpFlag(args)) {
+        LaunchArgs launch = LaunchArgs.parse(args);
+        if (launch.help()) {
             printHelp();
             return;
         }
-        CommandLineOptions cli = new CommandLineOptions(normalizeArgs(args));
+        CommandLineOptions cli = new CommandLineOptions(launch.normalizedArgs().toArray(String[]::new));
         if (cli.version()) {
             System.out.println(Version.getCurrentVersion());
             return;
         }
         String rootDir = resolveRootDir(cli);
         WireMockServer server = startServer(cli);
+        registerShutdownHook(server);
+        printBanner(server.port(), rootDir);
+    }
 
-        int netemPort = resolveNetEmPort(server.port());
+    private static void registerShutdownHook(WireMockServer server) {
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> stopAll(server), "wiremock-standalone-shutdown"));
+    }
+
+    private static void stopAll(WireMockServer server) {
+        try {
+            CasualRegistry.getInstance().getGateway().ifPresent(CasualWireMockGateway::close);
+        } catch (Exception e) {
+            System.err.println("Error stopping Casual TCP gateway: " + e.getMessage());
+        }
+        try {
+            NetEmEngine.getDefault().closeAll();
+        } catch (Exception e) {
+            System.err.println("Error stopping TCP NetEm proxies: " + e.getMessage());
+        }
+        try {
+            if (server.isRunning()) {
+                server.stop();
+            }
+        } catch (Exception e) {
+            System.err.println("Error stopping WireMockServer: " + e.getMessage());
+        }
+    }
+
+    private static void printBanner(int serverPort, String rootDir) {
+        int netemPort = resolveNetEmPort(serverPort);
         CasualRegistry casualRegistry = CasualRegistry.getInstance();
         CasualConfiguration casualConfig = casualRegistry.getConfig();
 
         System.out.println("=================================================================");
-        System.out.println("🚀 WireMock Suite Server running at http://localhost:" + server.port());
-        System.out.println("👉 WireMock Console UI: http://localhost:" + server.port() + "/__admin/ui");
+        System.out.println("🚀 WireMock Suite Server running at http://localhost:" + serverPort);
+        System.out.println("👉 WireMock Console UI: http://localhost:" + serverPort + "/__admin/ui");
         System.out.println("👉 Root Directory:      " + rootDir);
         System.out.println(
-                "👉 TCP NetEm Ingress:   http://localhost:" + netemPort + " (dual-ingress -> :" + server.port() + ")");
+                "👉 TCP NetEm Ingress:   http://localhost:" + netemPort + " (dual-ingress -> :" + serverPort + ")");
         if (casualConfig.isEnabled()) {
             int casualPort = casualRegistry
                     .getGateway()
@@ -51,31 +214,23 @@ public class StandaloneDevServer {
                     .orElse(casualConfig.getPort());
             System.out.println(
                     "👉 Casual TCP Gateway:  casual://127.0.0.1:" + casualPort + " (stub-driven proxy & 2PC enabled)");
-            System.out.println("👉 Casual Config API:   http://localhost:" + server.port() + "/__admin/casual/config");
+            System.out.println("👉 Casual Config API:   http://localhost:" + serverPort + "/__admin/casual/config");
         } else {
             System.out.println("👉 Casual TCP Gateway:  DISABLED");
         }
-        System.out.println("👉 NetEm Journal:       http://localhost:" + server.port() + "/__admin/tcp-netem/journal");
-        System.out.println("👉 Prometheus Metrics:  http://localhost:" + server.port() + "/__admin/metrics/prometheus");
-        System.out.println("👉 Log Levels API:      http://localhost:" + server.port() + "/__admin/logging/levels");
+        System.out.println("👉 NetEm Journal:       http://localhost:" + serverPort + "/__admin/tcp-netem/journal");
+        System.out.println("👉 Prometheus Metrics:  http://localhost:" + serverPort + "/__admin/metrics/prometheus");
+        System.out.println("👉 Log Levels API:      http://localhost:" + serverPort + "/__admin/logging/levels");
         System.out.println("👉 Tracing & Logging:   W3C Context Propagation & MDC Active");
-        System.out.println("👉 Zstd Journal:        http://localhost:" + server.port() + "/__admin/journal/stats");
-        System.out.println("👉 Async Engine:        http://localhost:" + server.port() + "/__admin/async/status");
-        System.out.println("👉 Admin API:           http://localhost:" + server.port() + "/__admin/mappings");
+        System.out.println("👉 Zstd Journal:        http://localhost:" + serverPort + "/__admin/journal/stats");
+        System.out.println("👉 Async Engine:        http://localhost:" + serverPort + "/__admin/async/status");
+        System.out.println("👉 Admin API:           http://localhost:" + serverPort + "/__admin/mappings");
         System.out.println("=================================================================");
         System.out.println("Press Ctrl+C to terminate the server.");
     }
 
     public static boolean hasHelpFlag(String[] args) {
-        if (args == null) {
-            return false;
-        }
-        for (String arg : args) {
-            if ("--help".equalsIgnoreCase(arg) || "-help".equalsIgnoreCase(arg) || "-h".equalsIgnoreCase(arg)) {
-                return true;
-            }
-        }
-        return false;
+        return LaunchArgs.parse(args).help();
     }
 
     public static void printHelp() {
@@ -99,74 +254,23 @@ public class StandaloneDevServer {
     }
 
     public static String parseRootDir(String[] args, String defaultDir) {
-        if (args == null || args.length == 0) {
-            return defaultDir;
-        }
-        for (int i = 0; i < args.length; i++) {
-            String arg = args[i];
-            if ("--root-dir".equals(arg) || "-root-dir".equals(arg)) {
-                if (i + 1 < args.length) {
-                    return args[i + 1];
-                }
-            } else if (arg.startsWith("--root-dir=")) {
-                return arg.substring("--root-dir=".length());
-            } else if (arg.startsWith("-root-dir=")) {
-                return arg.substring("-root-dir=".length());
-            }
-        }
-        return defaultDir;
+        String parsed = LaunchArgs.parse(args).rootDir();
+        return parsed != null ? parsed : defaultDir;
     }
 
     public static int parseMainPort(String[] args, int defaultPort) {
-        if (args == null || args.length == 0) {
-            return defaultPort;
-        }
-        for (int i = 0; i < args.length; i++) {
-            String arg = args[i];
-            if ("--port".equals(arg) || "-port".equals(arg)) {
-                if (i + 1 < args.length) {
-                    try {
-                        return Integer.parseInt(args[i + 1]);
-                    } catch (NumberFormatException ignored) {
-                    }
-                }
-            } else if (arg.startsWith("--port=")) {
-                try {
-                    return Integer.parseInt(arg.substring("--port=".length()));
-                } catch (NumberFormatException ignored) {
-                }
-            } else if (arg.startsWith("-port=")) {
-                try {
-                    return Integer.parseInt(arg.substring("-port=".length()));
-                } catch (NumberFormatException ignored) {
-                }
-            }
-        }
-        for (String arg : args) {
-            if (arg != null && !arg.startsWith("-")) {
-                try {
-                    return Integer.parseInt(arg);
-                } catch (NumberFormatException ignored) {
-                }
-            }
-        }
-        return defaultPort;
+        Integer parsed = LaunchArgs.parse(args).port();
+        return parsed != null ? parsed : defaultPort;
     }
 
     public static int resolveNetEmPort(int wireMockPort) {
-        String env = System.getenv(ENV_NETEM_PORT);
-        if (env != null && !env.isBlank()) {
-            try {
-                return Integer.parseInt(env.trim());
-            } catch (NumberFormatException ignored) {
-            }
+        Integer envPort = parseOptionalInt(System.getenv(ENV_NETEM_PORT));
+        if (envPort != null) {
+            return envPort;
         }
-        String prop = System.getProperty(PROP_NETEM_PORT);
-        if (prop != null && !prop.isBlank()) {
-            try {
-                return Integer.parseInt(prop.trim());
-            } catch (NumberFormatException ignored) {
-            }
+        Integer propPort = parseOptionalInt(System.getProperty(PROP_NETEM_PORT));
+        if (propPort != null) {
+            return propPort;
         }
         return wireMockPort > 0 ? (wireMockPort == 8080 ? DEFAULT_NETEM_PORT : wireMockPort + 1) : 0;
     }
@@ -195,6 +299,16 @@ public class StandaloneDevServer {
     private static WireMockServer startServer(CommandLineOptions cli) {
         System.setProperty("wiremock.verbose.json", "true");
 
+        WireMockConfiguration options = buildWireMockConfiguration(cli);
+        WireMockServer server = new WireMockServer(options);
+        server.start();
+
+        startDefaultNetEmProxy(server.port());
+        startCasualGatewayIfEnabled(server);
+        return server;
+    }
+
+    private static WireMockConfiguration buildWireMockConfiguration(CommandLineOptions cli) {
         String effectiveRootDir = resolveRootDir(cli);
         WireMockConfiguration options = WireMockConfiguration.options()
                 .port(cli.portNumber())
@@ -215,80 +329,43 @@ public class StandaloneDevServer {
             options.disableRequestJournal();
         }
         cli.maxRequestJournalEntries().ifPresent(options::maxRequestJournalEntries);
+        return options;
+    }
 
-        WireMockServer server = new WireMockServer(options);
-        server.start();
-
-        int netemPort = resolveNetEmPort(server.port());
+    private static void startDefaultNetEmProxy(int wireMockPort) {
+        int netemPort = resolveNetEmPort(wireMockPort);
         try {
             NetEmEngine.getDefault()
-                    .register(new NetEmProxyConfig("wiremock-netem", netemPort, "127.0.0.1", server.port(), true));
+                    .register(new NetEmProxyConfig("wiremock-netem", netemPort, "127.0.0.1", wireMockPort, true));
         } catch (Exception e) {
             System.err.println("Could not bind default TCP NetEm proxy on port " + netemPort + ": " + e.getMessage());
         }
+    }
 
+    private static void startCasualGatewayIfEnabled(WireMockServer server) {
         CasualConfiguration casualConfig = CasualConfiguration.fromEnvironment();
         CasualRegistry casualRegistry = CasualRegistry.getInstance();
         casualRegistry.setConfig(casualConfig);
-
-        if (casualConfig.isEnabled()) {
-            try {
-                CasualWireMockGateway casualGateway = CasualWireMockGateway.builder()
-                        .port(casualConfig.getPort())
-                        .wireMockServer(server)
-                        .build();
-                casualGateway.start();
-                casualRegistry.setGateway(casualGateway);
-            } catch (Exception e) {
-                System.err.println("Could not bind default Casual TCP gateway on port " + casualConfig.getPort() + ": "
-                        + e.getMessage());
-            }
+        if (!casualConfig.isEnabled()) {
+            return;
         }
-
-        return server;
+        try {
+            CasualWireMockGateway casualGateway = CasualWireMockGateway.builder()
+                    .port(casualConfig.getPort())
+                    .wireMockServer(server)
+                    .build();
+            casualGateway.start();
+            casualRegistry.setGateway(casualGateway);
+        } catch (Exception e) {
+            System.err.println("Could not bind default Casual TCP gateway on port "
+                    + casualConfig.getPort()
+                    + ": "
+                    + e.getMessage());
+        }
     }
 
     static String[] normalizeArgs(String... args) {
-        if (args == null || args.length == 0) {
-            return new String[0];
-        }
-        boolean hasPortFlag = false;
-        for (String arg : args) {
-            if (arg != null
-                    && ("--port".equals(arg)
-                            || "-port".equals(arg)
-                            || arg.startsWith("--port=")
-                            || arg.startsWith("-port="))) {
-                hasPortFlag = true;
-                break;
-            }
-        }
-        List<String> normalized = new ArrayList<>(args.length + 1);
-        for (int i = 0; i < args.length; i++) {
-            String arg = args[i];
-            if (arg == null) {
-                continue;
-            }
-            if ("-port".equals(arg)) {
-                normalized.add("--port");
-            } else if (arg.startsWith("-port=")) {
-                normalized.add("--port=" + arg.substring("-port=".length()));
-            } else if ("-root-dir".equals(arg)) {
-                normalized.add("--root-dir");
-            } else if (arg.startsWith("-root-dir=")) {
-                normalized.add("--root-dir=" + arg.substring("-root-dir=".length()));
-            } else if ("-version".equalsIgnoreCase(arg)) {
-                normalized.add("--version");
-            } else if ("-help".equalsIgnoreCase(arg) || "-h".equalsIgnoreCase(arg)) {
-                normalized.add("--help");
-            } else if (!hasPortFlag && i == 0 && isInteger(arg)) {
-                normalized.add("--port");
-                normalized.add(arg);
-            } else {
-                normalized.add(arg);
-            }
-        }
-        return normalized.toArray(String[]::new);
+        return LaunchArgs.parse(args).normalizedArgs().toArray(String[]::new);
     }
 
     private static String resolveRootDir(CommandLineOptions cli) {
@@ -301,15 +378,14 @@ public class StandaloneDevServer {
         return filesRoot.getPath();
     }
 
-    private static boolean isInteger(String value) {
+    private static Integer parseOptionalInt(String value) {
         if (value == null || value.isBlank()) {
-            return false;
+            return null;
         }
         try {
-            Integer.parseInt(value);
-            return true;
+            return Integer.parseInt(value.trim());
         } catch (NumberFormatException ignored) {
-            return false;
+            return null;
         }
     }
 }

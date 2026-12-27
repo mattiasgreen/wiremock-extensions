@@ -94,12 +94,12 @@ public final class InboundRoutingRules {
 
     public static String formatPublishedBody(String destination) {
         Objects.requireNonNull(destination, "destination must not be null");
-        return "{\"status\":\"PUBLISHED\",\"destination\":\"" + destination + "\"}";
+        return "{\"status\":\"PUBLISHED\",\"destination\":\"" + escapeJsonString(destination) + "\"}";
     }
 
     public static String formatBridgedBody(String targetChannel) {
         Objects.requireNonNull(targetChannel, "targetChannel must not be null");
-        return "{\"status\":\"BRIDGED\",\"destination\":\"" + targetChannel + "\"}";
+        return "{\"status\":\"BRIDGED\",\"destination\":\"" + escapeJsonString(targetChannel) + "\"}";
     }
 
     public static String formatAckBody(String ackStatus, String protocol, String channel) {
@@ -107,21 +107,62 @@ public final class InboundRoutingRules {
         Objects.requireNonNull(protocol, "protocol must not be null");
         Objects.requireNonNull(channel, "channel must not be null");
         String safeProtocol = SyntheticRequestSpec.normalizeProtocol(protocol);
-        return "{\"status\":\"" + ackStatus + "\",\"protocol\":\"" + safeProtocol + "\",\"destination\":\"" + channel
+        return "{\"status\":\""
+                + escapeJsonString(ackStatus)
+                + "\",\"protocol\":\""
+                + escapeJsonString(safeProtocol)
+                + "\",\"destination\":\""
+                + escapeJsonString(channel)
                 + "\"}";
     }
 
     public static String formatReplyForwardedBody(String replyChannel) {
         Objects.requireNonNull(replyChannel, "replyChannel must not be null");
-        return "{\"status\":\"REPLY_FORWARDED\",\"destination\":\"" + replyChannel + "\"}";
+        return "{\"status\":\"REPLY_FORWARDED\",\"destination\":\"" + escapeJsonString(replyChannel) + "\"}";
     }
 
     public static String formatProxyErrorBody(String targetChannel, String brokerLabel, String errorDetail) {
         Objects.requireNonNull(targetChannel, "targetChannel must not be null");
         Objects.requireNonNull(brokerLabel, "brokerLabel must not be null");
         Objects.requireNonNull(errorDetail, "errorDetail must not be null");
-        return "{\"error\":\"ASYNC_PROXY_ERROR\",\"status\":502,\"targetChannel\":\"" + targetChannel
-                + "\",\"targetBroker\":\"" + brokerLabel + "\",\"detail\":\"" + errorDetail + "\"}";
+        return "{\"error\":\"ASYNC_PROXY_ERROR\",\"status\":502,\"targetChannel\":\""
+                + escapeJsonString(targetChannel)
+                + "\",\"targetBroker\":\""
+                + escapeJsonString(brokerLabel)
+                + "\",\"detail\":\""
+                + escapeJsonString(errorDetail)
+                + "\"}";
+    }
+
+    /**
+     * Escapes a string value according to RFC 8259 for safe embedding inside a JSON string literal.
+     */
+    public static String escapeJsonString(String value) {
+        Objects.requireNonNull(value, "value must not be null");
+        StringBuilder sb = new StringBuilder(value.length());
+        for (int i = 0; i < value.length(); i++) {
+            appendEscapedJsonChar(sb, value.charAt(i));
+        }
+        return sb.toString();
+    }
+
+    private static void appendEscapedJsonChar(StringBuilder sb, char c) {
+        switch (c) {
+            case '"' -> sb.append("\\\"");
+            case '\\' -> sb.append("\\\\");
+            case '\b' -> sb.append("\\b");
+            case '\f' -> sb.append("\\f");
+            case '\n' -> sb.append("\\n");
+            case '\r' -> sb.append("\\r");
+            case '\t' -> sb.append("\\t");
+            default -> {
+                if (c < 0x20) {
+                    sb.append(String.format(Locale.ROOT, "\\u%04x", (int) c));
+                } else {
+                    sb.append(c);
+                }
+            }
+        }
     }
 
     private static String resolveEffectivePattern(String channelPattern, String exactChannel) {

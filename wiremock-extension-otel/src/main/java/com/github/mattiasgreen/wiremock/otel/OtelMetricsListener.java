@@ -23,11 +23,6 @@ public class OtelMetricsListener implements ServeEventListener {
         this.telemetryEngine = Objects.requireNonNull(telemetryEngine, "telemetryEngine must not be null");
     }
 
-    public OtelMetricsListener(OtelMetricsRegistry metricsRegistry) {
-        this(Objects.requireNonNull(metricsRegistry, "metricsRegistry must not be null")
-                .getTelemetryEngine());
-    }
-
     @Override
     public String getName() {
         return LISTENER_NAME;

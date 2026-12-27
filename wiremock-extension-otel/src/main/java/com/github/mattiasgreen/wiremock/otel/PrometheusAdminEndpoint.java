@@ -24,11 +24,6 @@ public class PrometheusAdminEndpoint implements AdminApiExtension {
         this.telemetryEngine = Objects.requireNonNull(telemetryEngine, "telemetryEngine must not be null");
     }
 
-    public PrometheusAdminEndpoint(OtelMetricsRegistry metricsRegistry) {
-        this(Objects.requireNonNull(metricsRegistry, "metricsRegistry must not be null")
-                .getTelemetryEngine());
-    }
-
     @Override
     public String getName() {
         return EXTENSION_NAME;

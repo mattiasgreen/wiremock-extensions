@@ -25,11 +25,6 @@ public class OtelTracingListener implements ServeEventListener {
         this.telemetryEngine = Objects.requireNonNull(telemetryEngine, "telemetryEngine must not be null");
     }
 
-    public OtelTracingListener(OtelTracingRegistry tracingRegistry) {
-        this(Objects.requireNonNull(tracingRegistry, "tracingRegistry must not be null")
-                .getTelemetryEngine());
-    }
-
     @Override
     public String getName() {
         return LISTENER_NAME;
@@ -42,7 +37,7 @@ public class OtelTracingListener implements ServeEventListener {
 
     @Override
     public void afterComplete(ServeEvent serveEvent, Parameters parameters) {
-        if (serveEvent == null) {
+        if (serveEvent == null || !telemetryEngine.isTracingEnabled()) {
             return;
         }
         TrafficClassification tc = TrafficClassification.from(serveEvent);

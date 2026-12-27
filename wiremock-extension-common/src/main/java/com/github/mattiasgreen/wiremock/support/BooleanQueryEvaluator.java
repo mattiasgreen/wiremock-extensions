@@ -1,9 +1,9 @@
 package com.github.mattiasgreen.wiremock.support;
 
+import com.github.mattiasgreen.wiremock.common.query.BooleanQueryParser;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.function.Predicate;
-import java.util.regex.Pattern;
 
 /**
  * Shared boolean search-query evaluator supporting {@code OR}, {@code AND}, and whitespace-delimited
@@ -12,10 +12,6 @@ import java.util.regex.Pattern;
  * <p>Tokens passed to the supplied predicate are normalized to lowercase using {@link Locale#ROOT}.
  */
 public final class BooleanQueryEvaluator {
-
-    private static final Pattern OR_SPLIT = Pattern.compile("\\bOR\\b", Pattern.CASE_INSENSITIVE);
-    private static final Pattern AND_SPLIT = Pattern.compile("\\bAND\\b", Pattern.CASE_INSENSITIVE);
-    private static final Pattern WHITESPACE_SPLIT = Pattern.compile("\\s+");
 
     private BooleanQueryEvaluator() {}
 
@@ -34,41 +30,6 @@ public final class BooleanQueryEvaluator {
             return true;
         }
         Objects.requireNonNull(tokenPredicate, "tokenPredicate must not be null");
-
-        String[] orClauses = OR_SPLIT.split(query);
-        for (String orClause : orClauses) {
-            String trimmedOr = orClause.trim();
-            if (trimmedOr.isEmpty()) {
-                continue;
-            }
-
-            String[] andClauses = AND_SPLIT.split(trimmedOr);
-            boolean allAndMatch = true;
-            for (String andPart : andClauses) {
-                String trimmedAnd = andPart.trim();
-                if (trimmedAnd.isEmpty()) {
-                    continue;
-                }
-
-                String[] tokens = WHITESPACE_SPLIT.split(trimmedAnd);
-                for (String token : tokens) {
-                    if (!token.isBlank()) {
-                        if (!tokenPredicate.test(token.toLowerCase(Locale.ROOT))) {
-                            allAndMatch = false;
-                            break;
-                        }
-                    }
-                }
-                if (!allAndMatch) {
-                    break;
-                }
-            }
-
-            if (allAndMatch) {
-                return true;
-            }
-        }
-
-        return false;
+        return BooleanQueryParser.parse(query).evaluate(tokenPredicate);
     }
 }

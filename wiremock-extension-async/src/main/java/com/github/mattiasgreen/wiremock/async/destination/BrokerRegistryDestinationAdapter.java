@@ -129,8 +129,9 @@ public final class BrokerRegistryDestinationAdapter implements DestinationProvid
                 broker.send(destination, outbound);
                 published = true;
             } catch (RuntimeException e) {
-                String safeDest = destination.replaceAll("[\r\n]", "");
-                LOG.warn("[ASYNC-ENGINE] Failed publishing to {} destination [{}]", protocol, safeDest);
+                String safeProto = protocol.replace('\r', '_').replace('\n', '_');
+                String safeDest = destination.replace('\r', '_').replace('\n', '_');
+                LOG.warn("[ASYNC-ENGINE] Failed publishing to {} destination [{}]", safeProto, safeDest);
             }
         }
         return published;

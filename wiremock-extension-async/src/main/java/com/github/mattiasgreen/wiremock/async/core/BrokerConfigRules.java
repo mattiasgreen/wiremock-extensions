@@ -94,6 +94,37 @@ public final class BrokerConfigRules {
         return value.startsWith("${") && value.endsWith("}");
     }
 
+    /**
+     * Masks embedded userinfo credentials in URI-style endpoints
+     * (e.g. {@code amqps://user:pass@host:5671} -> {@code amqps://******@host:5671}).
+     */
+    public static String maskEndpointUri(String endpoint) {
+        Objects.requireNonNull(endpoint, "endpoint must not be null");
+        int schemeIdx = endpoint.indexOf("://");
+        if (schemeIdx < 0) {
+            return endpoint;
+        }
+        int authorityStart = schemeIdx + 3;
+        int authorityEnd = findAuthorityEnd(endpoint, authorityStart);
+        int atIdx = endpoint.lastIndexOf('@', authorityEnd - 1);
+        if (atIdx < authorityStart) {
+            return endpoint;
+        }
+        return endpoint.substring(0, authorityStart) + MASKED_SECRET + endpoint.substring(atIdx);
+    }
+
+    private static int findAuthorityEnd(String endpoint, int start) {
+        int end = endpoint.length();
+        for (int i = start; i < endpoint.length(); i++) {
+            char c = endpoint.charAt(i);
+            if (c == '/' || c == '?' || c == '#') {
+                end = i;
+                break;
+            }
+        }
+        return end;
+    }
+
     private static String maskValue(String key, String value) {
         if (isSensitiveKey(key) && !isEnvToken(value)) {
             return MASKED_SECRET;

@@ -177,6 +177,13 @@ class KafkaWireE2ETest {
                 assertThat(forwarded.get(0).value()).contains("\"paymentId\":\"PAY-100\"");
             }
 
+            long bridgedDeadline = System.currentTimeMillis() + 5_000;
+            while (System.currentTimeMillis() < bridgedDeadline
+                    && wireMockServer.getAllServeEvents().stream()
+                            .noneMatch(se -> se.getResponseDefinition().isProxyResponse())) {
+                Thread.sleep(25);
+            }
+
             assertThat(wireMockServer.getAllServeEvents()).anySatisfy(se -> {
                 assertThat(se.getResponseDefinition().isProxyResponse()).isTrue();
                 assertThat(se.getRequest().header("X-Async-Protocol").firstValue())

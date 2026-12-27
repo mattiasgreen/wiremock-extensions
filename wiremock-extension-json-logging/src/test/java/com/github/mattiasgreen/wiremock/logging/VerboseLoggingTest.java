@@ -133,6 +133,45 @@ public class VerboseLoggingTest {
                 .isEqualTo(java.util.Base64.getEncoder().encodeToString(binaryWithNulls));
     }
 
+    @Test
+    void testVerboseModeRedactsSensitiveRequestAndResponseHeaders() throws Exception {
+        server = new WireMockServer(
+                WireMockConfiguration.options().dynamicPort().extensions(new JsonLoggingListener(true)));
+        server.start();
+
+        server.stubFor(get(urlEqualTo("/api/v1/secret"))
+                .willReturn(aResponse()
+                        .withStatus(200)
+                        .withHeader("Set-Cookie", "SESSION=top-secret")
+                        .withHeader("X-Public", "visible-value")
+                        .withBody("{\"ok\":true}")));
+
+        HttpRequest request = HttpRequest.newBuilder()
+                .uri(URI.create(server.baseUrl() + "/api/v1/secret"))
+                .header("Authorization", "Bearer super-secret-jwt")
+                .header("Cookie", "sid=12345")
+                .header("X-Api-Key", "sk-secret-key")
+                .header("X-Custom-Client", "JUnitTest")
+                .GET()
+                .build();
+
+        HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+        assertThat(response.statusCode()).isEqualTo(200);
+
+        JsonNode logJson = awaitTrafficLogJson();
+        assertThat(logJson).isNotNull();
+
+        JsonNode reqHeaders = logJson.get("request").get("headers");
+        assertThat(reqHeaders.get("Authorization").asText()).isEqualTo("[REDACTED]");
+        assertThat(reqHeaders.get("Cookie").asText()).isEqualTo("[REDACTED]");
+        assertThat(reqHeaders.get("X-Api-Key").asText()).isEqualTo("[REDACTED]");
+        assertThat(reqHeaders.get("X-Custom-Client").asText()).isEqualTo("JUnitTest");
+
+        JsonNode respHeaders = logJson.get("response").get("headers");
+        assertThat(respHeaders.get("Set-Cookie").asText()).isEqualTo("[REDACTED]");
+        assertThat(respHeaders.get("X-Public").asText()).isEqualTo("visible-value");
+    }
+
     private JsonNode awaitTrafficLogJson() throws InterruptedException {
         long deadline = System.currentTimeMillis() + 2000;
         while (System.currentTimeMillis() < deadline) {

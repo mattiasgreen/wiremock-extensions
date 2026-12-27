@@ -236,7 +236,7 @@ public class CasualQueueStore {
                     "[CASUAL-QUEUE-STORE] Staged uncommitted enqueue id={} on queue={} tx={}",
                     messageId,
                     sanitizeLog(queueName),
-                    xid);
+                    sanitizeLog(String.valueOf(xid)));
         } else {
             Deque<StoredMessage> q = queues.computeIfAbsent(queueName, k -> new ArrayDeque<>());
             if (CasualQueueRules.isQueueCapacityExceeded(q.size(), maxQueueDepth)) {
@@ -288,7 +288,7 @@ public class CasualQueueStore {
                     "[CASUAL-QUEUE-STORE] In-flight transactional dequeue id={} on queue={} tx={}",
                     selected.getId(),
                     sanitizeLog(queueName),
-                    xid);
+                    sanitizeLog(String.valueOf(xid)));
         } else {
             LOG.debug(
                     "[CASUAL-QUEUE-STORE] Direct dequeue id={} on queue={}", selected.getId(), sanitizeLog(queueName));
@@ -372,7 +372,10 @@ public class CasualQueueStore {
             }
         }
         for (Xid xid : expired) {
-            LOG.warn("[CASUAL-QUEUE-STORE] Reaping expired transaction tx={} (ttl={})", xid, ttl);
+            LOG.warn(
+                    "[CASUAL-QUEUE-STORE] Reaping expired transaction tx={} (ttl={})",
+                    sanitizeLog(String.valueOf(xid)),
+                    ttl);
             rollbackAt(xid, now);
         }
         return expired.size();
@@ -389,7 +392,7 @@ public class CasualQueueStore {
             LOG.debug(
                     "[CASUAL-QUEUE-STORE] Rolled back and discarded {} uncommitted enqueue(s) for tx={}",
                     enqueues.size(),
-                    xid);
+                    sanitizeLog(String.valueOf(xid)));
         }
 
         List<TxDequeueEntry> dequeues = inFlightDequeues.remove(xid);

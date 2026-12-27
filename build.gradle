@@ -90,6 +90,11 @@ subprojects {
         withJavadocJar()
     }
 
+    tasks.withType(AbstractArchiveTask).configureEach {
+        preserveFileTimestamps = false
+        reproducibleFileOrder = true
+    }
+
     def generatedBuildInfoDir = layout.buildDirectory.dir('generated/resources/buildInfo')
     def generateBuildInfo = tasks.register('generateBuildInfo') {
         def moduleName = project.name
@@ -147,14 +152,18 @@ subprojects {
             check('NullAway', net.ltgt.gradle.errorprone.CheckSeverity.ERROR)
             option('NullAway:AnnotatedPackages',
                 'com.github.mattiasgreen.wiremock.common.query,' +
+                'com.github.mattiasgreen.wiremock.common.security,' +
                 'com.github.mattiasgreen.wiremock.common.traffic,' +
                 'com.github.mattiasgreen.wiremock.ui.core,' +
                 'com.github.mattiasgreen.wiremock.openapi.core,' +
                 'com.github.mattiasgreen.wiremock.logging.core,' +
                 'com.github.mattiasgreen.wiremock.otel.core,' +
+                'com.github.mattiasgreen.wiremock.journal.core,' +
                 'com.github.mattiasgreen.wiremock.netem.core,' +
                 'com.github.mattiasgreen.wiremock.netem.matcher,' +
-                'com.github.mattiasgreen.wiremock.casual.core')
+                'com.github.mattiasgreen.wiremock.netem.model,' +
+                'com.github.mattiasgreen.wiremock.casual.core,' +
+                'com.github.mattiasgreen.wiremock.async.core')
         }
     }
 
@@ -392,10 +401,97 @@ tasks.register('fastCheck') {
             subprojects.collect { it.tasks.named('fastCheck') }
 }
 
+def pitestCoreModules = [
+    'wiremock-extension-common': [
+        classes: [
+            'com.github.mattiasgreen.wiremock.common.query.*',
+            'com.github.mattiasgreen.wiremock.common.security.*',
+            'com.github.mattiasgreen.wiremock.common.traffic.*',
+            'com.github.mattiasgreen.wiremock.support.*'
+        ],
+        tests: [
+            'com.github.mattiasgreen.wiremock.common.*',
+            'com.github.mattiasgreen.wiremock.support.*'
+        ],
+        threshold: 85
+    ],
+    'wiremock-extension-json-logging': [
+        classes: ['com.github.mattiasgreen.wiremock.logging.core.*'],
+        tests: ['com.github.mattiasgreen.wiremock.logging.core.*'],
+        threshold: 70
+    ],
+    'wiremock-extension-otel': [
+        classes: ['com.github.mattiasgreen.wiremock.otel.core.*'],
+        tests: [
+            'com.github.mattiasgreen.wiremock.otel.core.*',
+            'com.github.mattiasgreen.wiremock.otel.OtelMetricsTest',
+            'com.github.mattiasgreen.wiremock.otel.OtelTracingTest'
+        ],
+        threshold: 65
+    ],
+    'wiremock-extension-openapi': [
+        classes: ['com.github.mattiasgreen.wiremock.openapi.core.*'],
+        tests: ['com.github.mattiasgreen.wiremock.openapi.core.*'],
+        threshold: 95
+    ],
+    'wiremock-extension-tcp-netem': [
+        classes: [
+            'com.github.mattiasgreen.wiremock.netem.core.*',
+            'com.github.mattiasgreen.wiremock.netem.matcher.*'
+        ],
+        tests: [
+            'com.github.mattiasgreen.wiremock.netem.core.*',
+            'com.github.mattiasgreen.wiremock.netem.matcher.*'
+        ],
+        threshold: 70
+    ],
+    'wiremock-extension-casual': [
+        classes: ['com.github.mattiasgreen.wiremock.casual.core.*'],
+        tests: [
+            'com.github.mattiasgreen.wiremock.casual.core.*',
+            'com.github.mattiasgreen.wiremock.casual.CasualBufferUtilsTest',
+            'com.github.mattiasgreen.wiremock.casual.CasualQueueStoreTest',
+            'com.github.mattiasgreen.wiremock.casual.CasualTransactionCoordinatorTest'
+        ],
+        threshold: 60
+    ],
+    'wiremock-extension-async': [
+        classes: ['com.github.mattiasgreen.wiremock.async.core.*'],
+        tests: ['com.github.mattiasgreen.wiremock.async.core.*'],
+        threshold: 70
+    ],
+    'wiremock-extension-journal': [
+        classes: ['com.github.mattiasgreen.wiremock.journal.core.*'],
+        tests: ['com.github.mattiasgreen.wiremock.journal.core.*'],
+        threshold: 60
+    ],
+    'wiremock-extension-ui': [
+        classes: ['com.github.mattiasgreen.wiremock.ui.core.*'],
+        tests: ['com.github.mattiasgreen.wiremock.ui.core.*'],
+        threshold: 80
+    ]
+]
+
+pitestCoreModules.each { moduleName, cfg ->
+    project(":${moduleName}") {
+        apply plugin: 'info.solidsoft.pitest'
+        pitest {
+            pitestVersion = '1.19.5'
+            junit5PluginVersion = '1.2.3'
+            targetClasses = cfg.classes
+            targetTests = cfg.tests
+            mutationThreshold = cfg.threshold
+            threads = 4
+            timestampedReports = false
+            outputFormats = ['HTML', 'XML']
+        }
+    }
+}
+
 tasks.register('pitestCore') {
     group = 'verification'
-    description = 'Ring 3 core-scoped PITest mutation testing on pure domain modules'
-    dependsOn ':wiremock-extension-common:pitest'
+    description = 'Ring 3 core-scoped PITest mutation testing across all 9 pure domain modules'
+    dependsOn pitestCoreModules.keySet().collect { ":${it}:pitest" }
 }
 
 tasks.register('outerLoop') {

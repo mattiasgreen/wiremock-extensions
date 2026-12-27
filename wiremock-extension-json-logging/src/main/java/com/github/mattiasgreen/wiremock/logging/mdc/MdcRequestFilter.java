@@ -1,20 +1,26 @@
 package com.github.mattiasgreen.wiremock.logging.mdc;
 
+import com.github.mattiasgreen.wiremock.logging.core.HeaderRedactor;
+import com.github.mattiasgreen.wiremock.logging.core.HeaderRedactor.TraceParent;
 import com.github.tomakehurst.wiremock.extension.requestfilter.RequestFilterAction;
 import com.github.tomakehurst.wiremock.extension.requestfilter.RequestFilterV2;
 import com.github.tomakehurst.wiremock.http.HttpHeader;
 import com.github.tomakehurst.wiremock.http.Request;
 import com.github.tomakehurst.wiremock.stubbing.ServeEvent;
+import java.util.HashSet;
 import java.util.Objects;
+import java.util.Set;
 import org.slf4j.MDC;
 
 /**
  * Intercepts incoming requests, extracts corporate headers,
- * normalizes keys into snake_case, and stores them in SLF4J MDC.
+ * normalizes keys into snake_case, sanitizes values, and stores them in SLF4J MDC.
  */
 public class MdcRequestFilter implements RequestFilterV2 {
 
     public static final String FILTER_NAME = "mdc-request-filter";
+
+    private static final ThreadLocal<Set<String>> TRACKED_KEYS = new ThreadLocal<>();
 
     private final HeaderNormalizer headerNormalizer;
 
@@ -41,34 +47,66 @@ public class MdcRequestFilter implements RequestFilterV2 {
         return true;
     }
 
-    private static final java.util.regex.Pattern TRACEPARENT_PATTERN =
-            java.util.regex.Pattern.compile("^00-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{2}$");
-
     @Override
     public RequestFilterAction filter(Request request, ServeEvent serveEvent) {
-        if (request != null && request.getHeaders() != null) {
-            for (HttpHeader header : request.getHeaders().all()) {
-                if (headerNormalizer.shouldExtract(header.key())) {
-                    String normalizedKey = headerNormalizer.normalize(header.key());
-                    String value = header.firstValue();
-                    if (value != null) {
-                        MDC.put(normalizedKey, value);
-                    }
-                }
-            }
+        if (request == null || request.getHeaders() == null) {
+            return RequestFilterAction.continueWith(request);
+        }
+        extractConfiguredHeaders(request);
+        extractTraceParent(request);
+        return RequestFilterAction.continueWith(request);
+    }
 
-            HttpHeader traceparentHeader = request.header("traceparent");
-            if (traceparentHeader != null && traceparentHeader.isPresent()) {
-                String tp = traceparentHeader.firstValue();
-                if (tp != null) {
-                    java.util.regex.Matcher m = TRACEPARENT_PATTERN.matcher(tp.trim());
-                    if (m.matches()) {
-                        MDC.put("trace_id", m.group(1));
-                        MDC.put("span_id", m.group(2));
-                    }
-                }
+    /**
+     * Removes only the MDC keys added by {@link MdcRequestFilter} on the current thread,
+     * preserving any unrelated caller-managed MDC entries.
+     */
+    public static void clearTrackedKeys() {
+        Set<String> keys = TRACKED_KEYS.get();
+        if (keys == null) {
+            return;
+        }
+        try {
+            for (String key : keys) {
+                MDC.remove(key);
+            }
+        } finally {
+            TRACKED_KEYS.remove();
+        }
+    }
+
+    private void extractConfiguredHeaders(Request request) {
+        for (HttpHeader header : request.getHeaders().all()) {
+            if (!headerNormalizer.shouldExtract(header.key())) {
+                continue;
+            }
+            String normalizedKey = headerNormalizer.normalize(header.key());
+            String value = header.firstValue();
+            if (value != null && !HeaderRedactor.isReservedJsonKey(normalizedKey)) {
+                putTracked(normalizedKey, HeaderRedactor.sanitizeMdcValue(value));
             }
         }
-        return RequestFilterAction.continueWith(request);
+    }
+
+    private static void extractTraceParent(Request request) {
+        HttpHeader traceparentHeader = request.header("traceparent");
+        if (traceparentHeader == null || !traceparentHeader.isPresent()) {
+            return;
+        }
+        TraceParent parsed = HeaderRedactor.parseTraceParent(traceparentHeader.firstValue());
+        if (parsed != null) {
+            putTracked("trace_id", parsed.traceId());
+            putTracked("span_id", parsed.spanId());
+        }
+    }
+
+    private static void putTracked(String key, String value) {
+        Set<String> keys = TRACKED_KEYS.get();
+        if (keys == null) {
+            keys = new HashSet<>();
+            TRACKED_KEYS.set(keys);
+        }
+        keys.add(key);
+        MDC.put(key, value);
     }
 }

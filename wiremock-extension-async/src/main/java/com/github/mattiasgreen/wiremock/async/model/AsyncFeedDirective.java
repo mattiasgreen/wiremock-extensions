@@ -26,9 +26,10 @@ public record AsyncFeedDirective(
             return new AsyncFeedDirective("", "kafka", "on-subscribe", 0L, Collections.emptyList());
         }
 
-        String destination = (String) map.getOrDefault("destination", map.get("channel"));
-        String protocol = (String) map.getOrDefault("protocol", "kafka");
-        String trigger = (String) map.getOrDefault("trigger", "on-subscribe");
+        Object rawDestination = map.containsKey("destination") ? map.get("destination") : map.get("channel");
+        String destination = AsyncMetadata.asString(rawDestination, "");
+        String protocol = AsyncMetadata.asString(map.get("protocol"), "kafka");
+        String trigger = AsyncMetadata.asString(map.get("trigger"), "on-subscribe");
 
         long delayMs = 0L;
         Object delayVal = map.getOrDefault("delayMs", map.get("delayMilliseconds"));

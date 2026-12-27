@@ -1,6 +1,8 @@
 package com.github.mattiasgreen.wiremock.otel;
 
+import com.github.mattiasgreen.wiremock.otel.core.TelemetryRules;
 import com.github.mattiasgreen.wiremock.support.ServeEventTrafficSupport;
+import com.github.tomakehurst.wiremock.http.HttpHeader;
 import com.github.tomakehurst.wiremock.http.LoggedResponse;
 import com.github.tomakehurst.wiremock.stubbing.ServeEvent;
 import com.github.tomakehurst.wiremock.stubbing.StubMapping;
@@ -37,199 +39,153 @@ public record TrafficClassification(
 
     public static TrafficClassification from(ServeEvent serveEvent) {
         if (serveEvent == null) {
-            Instant now = Instant.now();
-            return new TrafficClassification(
-                    "http",
-                    "unmatched",
-                    "UNKNOWN",
-                    0,
-                    false,
-                    null,
-                    "none",
-                    null,
-                    null,
-                    null,
-                    null,
-                    null,
-                    null,
-                    "/",
-                    null,
-                    "/",
-                    null,
-                    0.0,
-                    0.0,
-                    now,
-                    now);
+            return emptyDefault();
         }
 
         LoggedRequest request = serveEvent.getRequest();
         LoggedResponse response = serveEvent.getResponse();
-        StubMapping stubMapping = serveEvent.getStubMapping();
-        boolean matched = serveEvent.getWasMatched();
-
-        String method = "UNKNOWN";
-        String urlFull = "/";
-        String urlPath = "/";
-        String urlQuery = null;
-        String clientIp = null;
-
-        if (request != null) {
-            if (request.getMethod() != null) {
-                method = request.getMethod().getName();
-            }
-            if (request.getAbsoluteUrl() != null) {
-                urlFull = request.getAbsoluteUrl();
-            }
-            if (request.getUrl() != null) {
-                urlPath = sanitizeSpanPath(request.getUrl());
-                urlQuery = extractQuery(request.getUrl());
-            }
-        }
-        clientIp = ServeEventTrafficSupport.extractClientIpOrRaw(request);
-
-        int statusCode = 0;
-        if (response != null) {
-            statusCode = response.getStatus();
-        }
-
-        String stubId = null;
-        String stubName = "none";
-        String scenarioName = null;
-        String scenarioState = null;
-
-        if (stubMapping != null) {
-            if (stubMapping.getId() != null) {
-                stubId = stubMapping.getId().toString();
-            }
-            if (stubMapping.getName() != null) {
-                stubName = stubMapping.getName();
-            }
-            scenarioName = stubMapping.getScenarioName();
-            scenarioState = stubMapping.getRequiredScenarioState();
-        }
+        RequestInfo reqInfo = extractRequestInfo(request);
+        StubInfo stubInfo = extractStubInfo(serveEvent.getStubMapping());
+        int statusCode = response != null ? response.getStatus() : 0;
 
         String protocol = ServeEventTrafficSupport.detectProtocol(request);
-        String rpcSystem = null;
-        String rpcService = null;
-        String rpcStatus = null;
-
-        if (request != null) {
-            if ("casual".equals(protocol)) {
-                rpcSystem = "casual";
-                if (request.header("X-Casual-Service").isPresent()) {
-                    rpcService = request.header("X-Casual-Service").firstValue();
-                } else if (request.getUrl() != null && request.getUrl().startsWith("/__casual/services/")) {
-                    rpcService = request.getUrl().substring("/__casual/services/".length());
-                    int slashIdx = rpcService.indexOf('/');
-                    int queryIdx = rpcService.indexOf('?');
-                    int end = rpcService.length();
-                    if (slashIdx >= 0) {
-                        end = Math.min(end, slashIdx);
-                    }
-                    if (queryIdx >= 0) {
-                        end = Math.min(end, queryIdx);
-                    }
-                    rpcService = rpcService.substring(0, end);
-                }
-
-                if (response != null
-                        && response.getHeaders() != null
-                        && response.getHeaders()
-                                .getHeader("X-Casual-Error-State")
-                                .isPresent()) {
-                    rpcStatus = response.getHeaders()
-                            .getHeader("X-Casual-Error-State")
-                            .firstValue();
-                } else {
-                    rpcStatus = "OK";
-                }
-            } else if ("kafka".equals(protocol)
-                    || "amqp".equals(protocol)
-                    || "ibmmq".equals(protocol)
-                    || "in-memory".equals(protocol)
-                    || "async".equals(protocol)) {
-                rpcSystem = protocol;
-                if (request.header("X-Async-Channel").isPresent()) {
-                    rpcService = request.header("X-Async-Channel").firstValue();
-                } else if (request.header("X-Async-Destination").isPresent()) {
-                    rpcService = request.header("X-Async-Destination").firstValue();
-                } else if (request.getUrl() != null && request.getUrl().startsWith("/__async/")) {
-                    String sub = request.getUrl().substring("/__async/".length());
-                    int slashIdx = sub.indexOf('/');
-                    if (slashIdx >= 0 && slashIdx < sub.length() - 1) {
-                        String dest = sub.substring(slashIdx + 1);
-                        int queryIdx = dest.indexOf('?');
-                        rpcService = queryIdx >= 0 ? dest.substring(0, queryIdx) : dest;
-                    } else {
-                        rpcService = sub;
-                    }
-                }
-                boolean hasAsyncError = response != null
-                        && response.getHeaders() != null
-                        && response.getHeaders().getHeader("X-Async-Error").isPresent();
-                rpcStatus = (hasAsyncError || statusCode >= 500) ? "ERROR" : "OK";
-            }
-        }
+        RpcInfo rpcInfo = extractRpcInfo(protocol, request, response, statusCode);
 
         boolean isProxied = ServeEventTrafficSupport.isProxied(serveEvent);
         String targetUpstream = ServeEventTrafficSupport.extractTargetUpstream(serveEvent);
         String trafficType = ServeEventTrafficSupport.classifyTrafficType(serveEvent);
+        TimingInfo timing = extractTimingInfo(serveEvent, request, isProxied);
 
+        return new TrafficClassification(
+                protocol,
+                trafficType,
+                reqInfo.method(),
+                statusCode,
+                serveEvent.getWasMatched(),
+                stubInfo.stubId(),
+                stubInfo.stubName(),
+                stubInfo.scenarioName(),
+                stubInfo.scenarioState(),
+                targetUpstream,
+                rpcInfo.rpcSystem(),
+                rpcInfo.rpcService(),
+                rpcInfo.rpcStatus(),
+                reqInfo.urlPath(),
+                reqInfo.urlQuery(),
+                reqInfo.urlFull(),
+                ServeEventTrafficSupport.extractClientIpOrRaw(request),
+                timing.durationMs(),
+                timing.upstreamDurationMs(),
+                timing.start(),
+                timing.end());
+    }
+
+    private static TrafficClassification emptyDefault() {
+        Instant now = Instant.now();
+        return new TrafficClassification(
+                "http",
+                "unmatched",
+                "UNKNOWN",
+                0,
+                false,
+                null,
+                "none",
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                "/",
+                null,
+                "/",
+                null,
+                0.0,
+                0.0,
+                now,
+                now);
+    }
+
+    private static RequestInfo extractRequestInfo(LoggedRequest request) {
+        if (request == null) {
+            return new RequestInfo("UNKNOWN", "/", "/", null);
+        }
+        String method = request.getMethod() != null ? request.getMethod().getName() : "UNKNOWN";
+        String urlFull = request.getAbsoluteUrl() != null ? request.getAbsoluteUrl() : "/";
+        String rawUrl = request.getUrl();
+        return new RequestInfo(
+                method, urlFull, TelemetryRules.sanitizeSpanPath(rawUrl), TelemetryRules.extractQuery(rawUrl));
+    }
+
+    private static StubInfo extractStubInfo(StubMapping stubMapping) {
+        if (stubMapping == null) {
+            return new StubInfo(null, "none", null, null);
+        }
+        String stubId = stubMapping.getId() != null ? stubMapping.getId().toString() : null;
+        String stubName = stubMapping.getName() != null ? stubMapping.getName() : "none";
+        return new StubInfo(stubId, stubName, stubMapping.getScenarioName(), stubMapping.getRequiredScenarioState());
+    }
+
+    private static RpcInfo extractRpcInfo(
+            String protocol, LoggedRequest request, LoggedResponse response, int statusCode) {
+        if (request == null) {
+            return new RpcInfo(null, null, null);
+        }
+        if ("casual".equals(protocol)) {
+            String service =
+                    TelemetryRules.extractCasualService(headerValue(request, "X-Casual-Service"), request.getUrl());
+            String errorHeader = responseHeaderValue(response, "X-Casual-Error-State");
+            String status = TelemetryRules.resolveRpcStatus(protocol, errorHeader, false, statusCode);
+            return new RpcInfo("casual", service, status);
+        }
+        if (TelemetryRules.isAsyncProtocol(protocol)) {
+            String service = TelemetryRules.extractAsyncService(
+                    headerValue(request, "X-Async-Channel"),
+                    headerValue(request, "X-Async-Destination"),
+                    request.getUrl());
+            boolean hasAsyncError = responseHeaderValue(response, "X-Async-Error") != null;
+            String status = TelemetryRules.resolveRpcStatus(protocol, null, hasAsyncError, statusCode);
+            return new RpcInfo(protocol, service, status);
+        }
+        return new RpcInfo(null, null, null);
+    }
+
+    private static TimingInfo extractTimingInfo(ServeEvent serveEvent, LoggedRequest request, boolean isProxied) {
         double durationMs = 0.0;
         double upstreamDurationMs = 0.0;
         if (serveEvent.getTiming() != null) {
             if (serveEvent.getTiming().getTotalTime() != null) {
                 durationMs = serveEvent.getTiming().getTotalTime();
             }
-            if (isProxied && serveEvent.getTiming().getServeTime() != null) {
-                upstreamDurationMs = serveEvent.getTiming().getServeTime();
-            } else if (isProxied) {
-                upstreamDurationMs = durationMs;
+            if (isProxied) {
+                Integer serveTime = serveEvent.getTiming().getServeTime();
+                upstreamDurationMs = serveTime != null ? serveTime.doubleValue() : durationMs;
             }
         }
-
         Date loggedDate = request != null ? request.getLoggedDate() : null;
         Instant start = loggedDate != null ? loggedDate.toInstant() : Instant.now();
-        long durationNanos = Math.max(0, (long) (durationMs * 1_000_000.0));
-        Instant end = start.plusNanos(durationNanos);
-
-        return new TrafficClassification(
-                protocol,
-                trafficType,
-                method,
-                statusCode,
-                matched,
-                stubId,
-                stubName,
-                scenarioName,
-                scenarioState,
-                targetUpstream,
-                rpcSystem,
-                rpcService,
-                rpcStatus,
-                urlPath,
-                urlQuery,
-                urlFull,
-                clientIp,
-                durationMs,
-                upstreamDurationMs,
-                start,
-                end);
+        long durationNanos = Math.max(0L, (long) (durationMs * 1_000_000.0));
+        return new TimingInfo(durationMs, upstreamDurationMs, start, start.plusNanos(durationNanos));
     }
 
-    private static String sanitizeSpanPath(String rawUrl) {
-        if (rawUrl == null || rawUrl.isEmpty()) {
-            return "/";
-        }
-        int queryIndex = rawUrl.indexOf('?');
-        return queryIndex >= 0 ? rawUrl.substring(0, queryIndex) : rawUrl;
+    private static String headerValue(LoggedRequest request, String name) {
+        HttpHeader header = request.header(name);
+        return (header != null && header.isPresent()) ? header.firstValue() : null;
     }
 
-    private static String extractQuery(String rawUrl) {
-        if (rawUrl == null) {
+    private static String responseHeaderValue(LoggedResponse response, String name) {
+        if (response == null || response.getHeaders() == null) {
             return null;
         }
-        int queryIndex = rawUrl.indexOf('?');
-        return (queryIndex >= 0 && queryIndex + 1 < rawUrl.length()) ? rawUrl.substring(queryIndex + 1) : null;
+        HttpHeader header = response.getHeaders().getHeader(name);
+        return (header != null && header.isPresent()) ? header.firstValue() : null;
     }
+
+    private record RequestInfo(String method, String urlFull, String urlPath, String urlQuery) {}
+
+    private record StubInfo(String stubId, String stubName, String scenarioName, String scenarioState) {}
+
+    private record RpcInfo(String rpcSystem, String rpcService, String rpcStatus) {}
+
+    private record TimingInfo(double durationMs, double upstreamDurationMs, Instant start, Instant end) {}
 }

@@ -35,6 +35,9 @@ class ContractRulesTest {
             Pattern.compile("(?:import|export)\\s+[^'\"]*?from\\s+['\"](\\.[^'\"]+)['\"]");
     private static final Pattern CSS_DECL = Pattern.compile("(--[a-zA-Z0-9_-]+)\\s*:");
     private static final Pattern CSS_VAR_REF = Pattern.compile("var\\(\\s*(--[a-zA-Z0-9_-]+)");
+    private static final Pattern DOM_GET_ELEMENT_BY_ID =
+            Pattern.compile("document\\.getElementById\\(\\s*['\"]([^'\"]+)['\"]\\s*\\)");
+    private static final Pattern HTML_ID_ATTR = Pattern.compile("\\bid\\s*=\\s*\"([^\"]+)\"");
     private static final Pattern MD_LINK = Pattern.compile("\\[[^\\]]+\\]\\(([^)]+)\\)");
     private static final Pattern ADR_FILE = Pattern.compile("^(\\d{4})-[a-z0-9-]+\\.md$");
 
@@ -133,6 +136,40 @@ class ContractRulesTest {
     }
 
     @Test
+    void domIdContractsMatchIndexHtml() throws IOException {
+        Path uiRoot = Path.of("src/main/resources/ui");
+        Path indexHtml = uiRoot.resolve("index.html");
+        Path domJs = uiRoot.resolve("modules/dom.js");
+        assertThat(Files.isRegularFile(indexHtml)).as("index.html must exist").isTrue();
+        assertThat(Files.isRegularFile(domJs)).as("modules/dom.js must exist").isTrue();
+
+        String html = Files.readString(indexHtml, StandardCharsets.UTF_8);
+        Set<String> htmlIds = new HashSet<>();
+        List<String> duplicateHtmlIds = new ArrayList<>();
+        Matcher idMatcher = HTML_ID_ATTR.matcher(html);
+        while (idMatcher.find()) {
+            String id = idMatcher.group(1);
+            if (!htmlIds.add(id)) {
+                duplicateHtmlIds.add(id);
+            }
+        }
+        assertThat(duplicateHtmlIds).as("Duplicate id attributes in index.html").isEmpty();
+
+        String domCode = stripJsComments(Files.readString(domJs, StandardCharsets.UTF_8));
+        List<String> missingIds = new ArrayList<>();
+        Matcher domMatcher = DOM_GET_ELEMENT_BY_ID.matcher(domCode);
+        while (domMatcher.find()) {
+            String id = domMatcher.group(1);
+            if (!htmlIds.contains(id)) {
+                missingIds.add("modules/dom.js references missing index.html id: " + id);
+            }
+        }
+        assertThat(missingIds)
+                .as("DOM IDs in modules/dom.js missing from index.html")
+                .isEmpty();
+    }
+
+    @Test
     void markdownRelativeLinksAndSequentialAdrNumbersAreValid() throws IOException {
         Path repoRoot = Path.of("..").toAbsolutePath().normalize();
         if (!Files.isRegularFile(repoRoot.resolve("AGENTS.md"))) {
@@ -165,10 +202,20 @@ class ContractRulesTest {
         assertThat(adrViolations).as("ADR numbering violations").isEmpty();
 
         List<Path> docsToCheck = new ArrayList<>(List.of(
+                repoRoot.resolve("README.md"),
                 repoRoot.resolve("AGENTS.md"),
                 repoRoot.resolve("CODING_STANDARDS.md"),
                 repoRoot.resolve("GLOSSARY.md"),
                 repoRoot.resolve("docs/adr/0034-fcis-dmmf-humble-shell-architecture.md")));
+        try (Stream<Path> children = Files.list(repoRoot)) {
+            children.filter(Files::isDirectory)
+                    .map(dir -> dir.resolve("AGENTS.md"))
+                    .filter(Files::isRegularFile)
+                    .sorted()
+                    .forEach(docsToCheck::add);
+        }
+        docsToCheck.addAll(filesWithExtension(repoRoot.resolve("docs/agents"), ".md"));
+        docsToCheck.addAll(filesWithExtension(repoRoot.resolve("docs/spec"), ".md"));
 
         List<String> linkViolations = new ArrayList<>();
         for (Path mdFile : docsToCheck) {

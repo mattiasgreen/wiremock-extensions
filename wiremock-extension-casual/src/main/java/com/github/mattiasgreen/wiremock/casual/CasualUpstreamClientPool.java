@@ -67,8 +67,12 @@ final class CasualUpstreamClientPool implements AutoCloseable {
         } catch (Exception e) {
             LOG.debug(
                     "Error closing pooled upstream client [{}]: {}",
-                    Objects.requireNonNullElse(endpointKey, "").replaceAll("[\r\n]", ""),
-                    e.getMessage());
+                    Objects.requireNonNullElse(endpointKey, "")
+                            .replace('\r', ' ')
+                            .replace('\n', ' '),
+                    Objects.requireNonNullElse(e.getMessage(), "")
+                            .replace('\r', ' ')
+                            .replace('\n', ' '));
         }
     }
 }

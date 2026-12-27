@@ -1,6 +1,7 @@
 package com.github.mattiasgreen.wiremock.async.ibmmq;
 
 import com.github.mattiasgreen.wiremock.async.connection.BrokerConnection;
+import com.github.mattiasgreen.wiremock.async.core.BrokerConfigRules;
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -149,4 +150,35 @@ public record IbmMqConnectionConfig(
     }
 
     private record HostPort(String host, int port) {}
+
+    @Override
+    public String toString() {
+        return "IbmMqConnectionConfig[connectionId="
+                + connectionId
+                + ", name="
+                + name
+                + ", host="
+                + host
+                + ", port="
+                + port
+                + ", queueManager="
+                + queueManager
+                + ", channel="
+                + channel
+                + ", ccsid="
+                + ccsid
+                + ", username="
+                + username
+                + ", password="
+                + (password != null ? BrokerConfigRules.MASKED_SECRET : "null")
+                + ", sslCipherSuite="
+                + sslCipherSuite
+                + ", sslPeerName="
+                + sslPeerName
+                + ", configuredQueues="
+                + configuredQueues
+                + ", includeSystemQueues="
+                + includeSystemQueues
+                + "]";
+    }
 }

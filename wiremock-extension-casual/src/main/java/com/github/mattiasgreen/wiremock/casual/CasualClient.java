@@ -162,8 +162,11 @@ public class CasualClient implements AutoCloseable {
 
         NetworkConnection connection = NettyNetworkConnection.of(
                 ci,
-                reason ->
-                        LOG.warn("[CASUAL-CLIENT] Connection lost to {}:{}: {}", safeHost, port, reason.getMessage()));
+                reason -> LOG.warn(
+                        "[CASUAL-CLIENT] Connection lost to {}:{}: {}",
+                        safeHost,
+                        port,
+                        sanitizeLog(reason != null ? reason.getMessage() : null)));
         ProtocolVersion negotiated =
                 Objects.requireNonNullElse(connection.getProtocolVersion(), ProtocolVersion.VERSION_1_0);
         UUID remoteId =

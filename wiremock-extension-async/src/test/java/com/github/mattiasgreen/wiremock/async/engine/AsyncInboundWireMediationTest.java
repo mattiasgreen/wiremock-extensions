@@ -101,6 +101,13 @@ class AsyncInboundWireMediationTest {
             producer.send(stdRecord).get(5, TimeUnit.SECONDS);
         }
 
+        // Wait for async virtual-thread inbound mediation to complete
+        long deadline = System.currentTimeMillis() + 5_000;
+        while (System.currentTimeMillis() < deadline
+                && (registeredUpstream.size("bridged.inbound") < 1 || capturedEvents.size() < 2)) {
+            Thread.sleep(20);
+        }
+
         // Verify VIP message was mocked and NOT forwarded
         assertThat(registeredUpstream.size("bridged.inbound")).isEqualTo(1);
         AsyncMessage bridged = registeredUpstream.poll("bridged.inbound");
