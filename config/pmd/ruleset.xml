@@ -31,7 +31,6 @@
             <!-- Frozen legacy classes (ratchet: remove entries as refactored, never add new ones) -->
             <property name="violationSuppressXPath" value="ancestor-or-self::*[self::ClassDeclaration or self::RecordDeclaration or self::EnumDeclaration][@SimpleName = (
                 'AmqpMessageBroker',
-                'BooleanQueryEvaluator',
                 'IbmMqMessageBroker',
                 'JsonLoggingListener',
                 'KafkaMessageBroker',
@@ -40,7 +39,6 @@
                 'NetEmCircularJournal',
                 'NetEmStubListener',
                 'ProductPortalServer',
-                'ServeEventTrafficSupport',
                 'StandaloneDevServer',
                 'TrafficClassification',
                 'UpstreamBackendServer',
@@ -56,7 +54,6 @@
             <property name="violationSuppressXPath" value="ancestor-or-self::*[self::ClassDeclaration or self::RecordDeclaration or self::EnumDeclaration][@SimpleName = (
                 'AmqpMessageBroker',
                 'AsyncEngine',
-                'BooleanQueryEvaluator',
                 'CompressedRequestJournalStore',
                 'IbmMqMessageBroker',
                 'JsonLoggingListener',
@@ -67,7 +64,6 @@
                 'NetEmPreset',
                 'NetEmStubListener',
                 'ProductPortalServer',
-                'ServeEventTrafficSupport',
                 'StandaloneDevServer',
                 'TcpNetEmAdminEndpoint',
                 'TrafficClassification',
