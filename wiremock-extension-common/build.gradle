@@ -1,17 +1,2 @@
-// Shared domain utilities and cross-extension SPI contracts.
-
-apply plugin: 'info.solidsoft.pitest'
-
-pitest {
-    pitestVersion = '1.19.5'
-    junit5PluginVersion = '1.2.3'
-    targetClasses = [
-        'com.github.mattiasgreen.wiremock.common.query.*',
-        'com.github.mattiasgreen.wiremock.common.traffic.*',
-        'com.github.mattiasgreen.wiremock.support.*'
-    ]
-    mutationThreshold = 60
-    threads = 4
-    timestampedReports = false
-    outputFormats = ['HTML', 'XML']
-}
+// Shared domain utilities, security wrappers, and cross-extension SPI contracts.
+// PITest mutation coverage is configured centrally in root build.gradle.
