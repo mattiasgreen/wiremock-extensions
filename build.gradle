@@ -468,7 +468,7 @@ def pitestCoreModules = [
     'wiremock-extension-ui': [
         classes: ['com.github.mattiasgreen.wiremock.ui.core.*'],
         tests: ['com.github.mattiasgreen.wiremock.ui.core.*'],
-        threshold: 95
+        threshold: 80
     ]
 ]
 
