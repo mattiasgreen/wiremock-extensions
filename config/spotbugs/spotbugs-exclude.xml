@@ -17,7 +17,7 @@
     </Match>
     <Match>
         <Package name="~com\.github\.mattiasgreen\.wiremock\.async\..*"/>
-        <Bug pattern="UNENCRYPTED_SERVER_SOCKET,UNENCRYPTED_SOCKET,CRLF_INJECTION_LOGS,SECCRLFLOG"/>
+        <Bug pattern="UNENCRYPTED_SERVER_SOCKET,UNENCRYPTED_SOCKET"/>
     </Match>
 
     <!-- Exclude singleton instance exposure for registries and engines -->

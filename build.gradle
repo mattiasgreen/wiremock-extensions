@@ -162,7 +162,8 @@ subprojects {
                 'com.github.mattiasgreen.wiremock.netem.core,' +
                 'com.github.mattiasgreen.wiremock.netem.matcher,' +
                 'com.github.mattiasgreen.wiremock.netem.model,' +
-                'com.github.mattiasgreen.wiremock.casual.core')
+                'com.github.mattiasgreen.wiremock.casual.core,' +
+                'com.github.mattiasgreen.wiremock.async.core')
         }
     }
 

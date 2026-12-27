@@ -28,48 +28,16 @@
     <rule ref="category/java/design.xml/CognitiveComplexity">
         <properties>
             <property name="reportLevel" value="15"/>
-            <!-- Frozen legacy classes (ratchet: remove entries as refactored, never add new ones) -->
-            <property name="violationSuppressXPath" value="ancestor-or-self::*[self::ClassDeclaration or self::RecordDeclaration or self::EnumDeclaration][@SimpleName = (
-                'AmqpMessageBroker',
-                'IbmMqMessageBroker',
-                'JsonLoggingListener',
-                'KafkaMessageBroker',
-                'KafkaWireCodec',
-                'MdcRequestFilter',
-                'NetEmCircularJournal',
-                'NetEmStubListener',
-                'ProductPortalServer',
-                'StandaloneDevServer',
-                'TrafficClassification',
-                'UpstreamBackendServer',
-                'WireMockTelemetryEngine'
-            )]"/>
         </properties>
     </rule>
 
     <rule ref="category/java/design.xml/CyclomaticComplexity">
         <properties>
             <property name="methodReportLevel" value="12"/>
-            <!-- Frozen legacy classes (ratchet: remove entries as refactored, never add new ones) -->
+            <!-- Class-total aggregate complexity only (highest method <= 7): RequestJournalStore interface facade and JEP 330 single-file CLI -->
             <property name="violationSuppressXPath" value="ancestor-or-self::*[self::ClassDeclaration or self::RecordDeclaration or self::EnumDeclaration][@SimpleName = (
-                'AmqpMessageBroker',
-                'AsyncEngine',
                 'CompressedRequestJournalStore',
-                'IbmMqMessageBroker',
-                'JsonLoggingListener',
-                'KafkaMessageBroker',
-                'KafkaWireCodec',
-                'LogbackLevelManager',
-                'NetEmCircularJournal',
-                'NetEmPreset',
-                'NetEmStubListener',
-                'ProductPortalServer',
-                'StandaloneDevServer',
-                'TcpNetEmAdminEndpoint',
-                'TrafficClassification',
-                'UpstreamBackendServer',
-                'WireMockCli',
-                'WireMockTelemetryEngine'
+                'WireMockCli'
             )]"/>
         </properties>
     </rule>
