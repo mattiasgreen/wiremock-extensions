@@ -9,13 +9,18 @@ import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.io.UncheckedIOException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.Base64;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 import javax.transaction.xa.Xid;
@@ -44,7 +49,16 @@ import se.laz.casual.network.protocol.messages.transaction.CasualTransactionReso
  */
 public final class UpstreamBackendServer implements CasualServer.TransactionHandler, AutoCloseable {
 
+    private static final String DEFAULT_PRODUCT = "PLATINUM-CREDIT";
+    private static final String DEFAULT_CUSTOMER = "CUST-42";
+    private static final String DEFAULT_CASE = "CASE-1001";
+    private static final double DEFAULT_AMOUNT = 299.00;
+    private static final String UPSTREAM_NODE = "upstream-server-B";
+
+    private record BillingParams(double amount, String productCode, String customerId, String caseId) {}
+
     private final HttpServer httpServer;
+    private final ExecutorService executor;
     private final CasualServer casualServer;
     private final ObjectMapper objectMapper = new ObjectMapper();
 
@@ -66,7 +80,8 @@ public final class UpstreamBackendServer implements CasualServer.TransactionHand
      */
     public UpstreamBackendServer() throws IOException {
         this.httpServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        this.httpServer.setExecutor(Executors.newCachedThreadPool());
+        this.executor = Executors.newCachedThreadPool();
+        this.httpServer.setExecutor(this.executor);
         registerHttpRoutes();
 
         this.casualServer = CasualServer.builder()
@@ -93,214 +108,191 @@ public final class UpstreamBackendServer implements CasualServer.TransactionHand
         running = true;
     }
 
-    /**
-     * Returns the bound HTTP port of Server B.
-     *
-     * @return the HTTP port
-     */
     public int getHttpPort() {
         return httpServer.getAddress().getPort();
     }
 
-    /**
-     * Returns the base HTTP URL of Server B (e.g. {@code http://127.0.0.1:12345}).
-     *
-     * @return the base HTTP URL
-     */
     public String getHttpBaseUrl() {
         return "http://127.0.0.1:" + getHttpPort();
     }
 
-    /**
-     * Returns the bound Casual TCP port of Server B.
-     *
-     * @return the Casual TCP port
-     */
     public int getCasualPort() {
         return casualServer.getPort();
     }
 
-    /**
-     * Returns the total number of Case Management HTTP calls handled by Server B.
-     *
-     * @return Case API call count
-     */
     public int getCaseApiCallCount() {
         return caseApiCallCount.get();
     }
 
-    /**
-     * Returns the total number of CRM HTTP calls handled by Server B.
-     *
-     * @return CRM API call count
-     */
     public int getCrmApiCallCount() {
         return crmApiCallCount.get();
     }
 
-    /**
-     * Returns the total number of Billing Casual service calls handled by Server B.
-     *
-     * @return Billing Casual call count
-     */
     public int getBillingCasualCallCount() {
         return billingCasualCallCount.get();
     }
 
-    /**
-     * Returns the set of XA transaction XIDs prepared on Server B.
-     *
-     * @return unmodifiable set of prepared XIDs
-     */
     public Set<Xid> getPreparedXids() {
         return Collections.unmodifiableSet(preparedXids);
     }
 
-    /**
-     * Returns the set of XA transaction XIDs committed on Server B.
-     *
-     * @return unmodifiable set of committed XIDs
-     */
     public Set<Xid> getCommittedXids() {
         return Collections.unmodifiableSet(committedXids);
     }
 
-    /**
-     * Returns the set of XA transaction XIDs rolled back on Server B.
-     *
-     * @return unmodifiable set of rolled-back XIDs
-     */
     public Set<Xid> getRolledBackXids() {
         return Collections.unmodifiableSet(rolledBackXids);
     }
 
-    /**
-     * Returns whether Server B is currently running.
-     *
-     * @return true if running
-     */
     public boolean isRunning() {
         return running;
     }
 
     private void registerHttpRoutes() {
-        // Case Management HTTP Endpoints
-        httpServer.createContext("/api/cases", exchange -> {
-            caseApiCallCount.incrementAndGet();
-            String path = exchange.getRequestURI().getPath();
-            String method = exchange.getRequestMethod();
-
-            if ("POST".equalsIgnoreCase(method) && "/api/cases".equals(path)) {
-                String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
-                String productCode = "PLATINUM-CREDIT";
-                String customerId = "CUST-42";
-                try {
-                    JsonNode n = objectMapper.readTree(body);
-                    if (n.has("productCode")) {
-                        productCode = n.path("productCode").asText("PLATINUM-CREDIT");
-                    }
-                    if (n.has("customerId")) {
-                        customerId = n.path("customerId").asText("CUST-42");
-                    }
-                } catch (JsonProcessingException ignored) {
-                }
-                String caseId = ("CUST-99".equals(customerId) || "GREEN-AUTO-LOAN".equals(productCode))
-                        ? "CASE-1002"
-                        : "CASE-1001";
-                sendJson(
-                        exchange,
-                        200,
-                        "{\"caseId\":\"" + caseId + "\",\"customerId\":\"" + customerId + "\","
-                                + "\"productCode\":\"" + productCode + "\",\"status\":\"APPLICATION_RECEIVED\","
-                                + "\"processedBy\":\"upstream-server-B\"}");
-            } else if ("POST".equalsIgnoreCase(method) && path.endsWith("/offer")) {
-                String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
-                double annualFee = 299.00;
-                int creditLimit = 25000;
-                try {
-                    JsonNode n = objectMapper.readTree(body);
-                    if (n.has("annualFee")) {
-                        annualFee = n.path("annualFee").asDouble(299.00);
-                    }
-                    if (n.has("creditLimit")) {
-                        creditLimit = n.path("creditLimit").asInt(25000);
-                    }
-                } catch (JsonProcessingException ignored) {
-                }
-                String caseId = path.substring("/api/cases/".length(), path.lastIndexOf('/'));
-                sendJson(
-                        exchange,
-                        200,
-                        "{\"caseId\":\"" + caseId + "\",\"status\":\"OFFER_READY\","
-                                + "\"annualFee\":" + annualFee + ",\"creditLimit\":" + creditLimit + ","
-                                + "\"processedBy\":\"upstream-server-B\"}");
-            } else if ("POST".equalsIgnoreCase(method) && path.endsWith("/complete")) {
-                String caseId = path.substring("/api/cases/".length(), path.lastIndexOf('/'));
-                sendJson(
-                        exchange,
-                        200,
-                        "{\"caseId\":\"" + caseId + "\",\"status\":\"PURCHASED\","
-                                + "\"processedBy\":\"upstream-server-B\"}");
-            } else {
-                sendJson(exchange, 404, "{\"error\":\"Unknown case route\"}");
-            }
-        });
-
-        // CRM System HTTP Endpoints
-        httpServer.createContext("/api/crm/customers/", exchange -> {
-            crmApiCallCount.incrementAndGet();
-            String path = exchange.getRequestURI().getPath();
-            String method = exchange.getRequestMethod();
-
-            if ("GET".equalsIgnoreCase(method) && path.endsWith("/kyc")) {
-                String customerId = path.substring("/api/crm/customers/".length(), path.lastIndexOf('/'));
-                sendJson(
-                        exchange,
-                        200,
-                        "{\"customerId\":\"" + customerId + "\",\"fullName\":\"Eleanor Vance\","
-                                + "\"kycStatus\":\"VERIFIED\",\"riskTier\":\"LOW\","
-                                + "\"processedBy\":\"upstream-server-B\"}");
-            } else if ("GET".equalsIgnoreCase(method) && path.endsWith("/eligibility")) {
-                String customerId = path.substring("/api/crm/customers/".length(), path.lastIndexOf('/'));
-                sendJson(
-                        exchange,
-                        200,
-                        "{\"customerId\":\"" + customerId + "\",\"doNotSell\":false,"
-                                + "\"eligibleForPurchase\":true,\"segment\":\"PREMIER\","
-                                + "\"processedBy\":\"upstream-server-B\"}");
-            } else if ("POST".equalsIgnoreCase(method) && path.endsWith("/sales")) {
-                String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
-                String productCode = "PLATINUM-CREDIT";
-                String customerId = "CUST-42";
-                try {
-                    JsonNode n = objectMapper.readTree(body);
-                    if (n.has("productCode")) {
-                        productCode = n.path("productCode").asText("PLATINUM-CREDIT");
-                    }
-                    if (n.has("customerId")) {
-                        customerId = n.path("customerId").asText("CUST-42");
-                    }
-                } catch (JsonProcessingException ignored) {
-                }
-                String salesRecordId = "CUST-99".equals(customerId) ? "SALE-5002" : "SALE-5001";
-                sendJson(
-                        exchange,
-                        200,
-                        "{\"customerId\":\"" + customerId + "\",\"salesRecordId\":\"" + salesRecordId + "\","
-                                + "\"productCode\":\"" + productCode + "\",\"status\":\"RECORDED\","
-                                + "\"processedBy\":\"upstream-server-B\"}");
-            } else {
-                sendJson(exchange, 404, "{\"error\":\"Unknown CRM route\"}");
-            }
-        });
+        httpServer.createContext("/api/cases", this::handleCaseRoute);
+        httpServer.createContext("/api/crm/customers/", this::handleCrmRoute);
     }
 
-    private void sendJson(HttpExchange exchange, int status, String json) throws IOException {
-        byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
+    private void handleCaseRoute(HttpExchange exchange) throws IOException {
+        caseApiCallCount.incrementAndGet();
+        String path = exchange.getRequestURI().getPath();
+        String method = exchange.getRequestMethod();
+        if (!"POST".equalsIgnoreCase(method)) {
+            sendJson(exchange, 404, Map.of("error", "Unknown case route"));
+            return;
+        }
+        if ("/api/cases".equals(path)) {
+            handleCreateCase(exchange);
+        } else if (path.endsWith("/offer")) {
+            handleOfferCase(exchange, path);
+        } else if (path.endsWith("/complete")) {
+            handleCompleteCase(exchange, path);
+        } else {
+            sendJson(exchange, 404, Map.of("error", "Unknown case route"));
+        }
+    }
+
+    private void handleCreateCase(HttpExchange exchange) throws IOException {
+        JsonNode body = readJsonBody(exchange);
+        String productCode = body.path("productCode").asText(DEFAULT_PRODUCT);
+        String customerId = body.path("customerId").asText(DEFAULT_CUSTOMER);
+        String caseId =
+                ("CUST-99".equals(customerId) || "GREEN-AUTO-LOAN".equals(productCode)) ? "CASE-1002" : DEFAULT_CASE;
+        sendJson(
+                exchange,
+                200,
+                Map.of(
+                        "caseId", caseId,
+                        "customerId", customerId,
+                        "productCode", productCode,
+                        "status", "APPLICATION_RECEIVED",
+                        "processedBy", UPSTREAM_NODE));
+    }
+
+    private void handleOfferCase(HttpExchange exchange, String path) throws IOException {
+        JsonNode body = readJsonBody(exchange);
+        double annualFee = body.path("annualFee").asDouble(DEFAULT_AMOUNT);
+        int creditLimit = body.path("creditLimit").asInt(25000);
+        String caseId = path.substring("/api/cases/".length(), path.lastIndexOf('/'));
+        sendJson(
+                exchange,
+                200,
+                Map.of(
+                        "caseId", caseId,
+                        "status", "OFFER_READY",
+                        "annualFee", annualFee,
+                        "creditLimit", creditLimit,
+                        "processedBy", UPSTREAM_NODE));
+    }
+
+    private void handleCompleteCase(HttpExchange exchange, String path) throws IOException {
+        String caseId = path.substring("/api/cases/".length(), path.lastIndexOf('/'));
+        sendJson(exchange, 200, Map.of("caseId", caseId, "status", "PURCHASED", "processedBy", UPSTREAM_NODE));
+    }
+
+    private void handleCrmRoute(HttpExchange exchange) throws IOException {
+        crmApiCallCount.incrementAndGet();
+        String path = exchange.getRequestURI().getPath();
+        String method = exchange.getRequestMethod();
+        if ("GET".equalsIgnoreCase(method) && path.endsWith("/kyc")) {
+            handleCrmKyc(exchange, path);
+        } else if ("GET".equalsIgnoreCase(method) && path.endsWith("/eligibility")) {
+            handleCrmEligibility(exchange, path);
+        } else if ("POST".equalsIgnoreCase(method) && path.endsWith("/sales")) {
+            handleCrmSales(exchange);
+        } else {
+            sendJson(exchange, 404, Map.of("error", "Unknown CRM route"));
+        }
+    }
+
+    private void handleCrmKyc(HttpExchange exchange, String path) throws IOException {
+        String customerId = path.substring("/api/crm/customers/".length(), path.lastIndexOf('/'));
+        sendJson(
+                exchange,
+                200,
+                Map.of(
+                        "customerId", customerId,
+                        "fullName", "Eleanor Vance",
+                        "kycStatus", "VERIFIED",
+                        "riskTier", "LOW",
+                        "processedBy", UPSTREAM_NODE));
+    }
+
+    private void handleCrmEligibility(HttpExchange exchange, String path) throws IOException {
+        String customerId = path.substring("/api/crm/customers/".length(), path.lastIndexOf('/'));
+        sendJson(
+                exchange,
+                200,
+                Map.of(
+                        "customerId",
+                        customerId,
+                        "doNotSell",
+                        false,
+                        "eligibleForPurchase",
+                        true,
+                        "segment",
+                        "PREMIER",
+                        "processedBy",
+                        UPSTREAM_NODE));
+    }
+
+    private void handleCrmSales(HttpExchange exchange) throws IOException {
+        JsonNode body = readJsonBody(exchange);
+        String productCode = body.path("productCode").asText(DEFAULT_PRODUCT);
+        String customerId = body.path("customerId").asText(DEFAULT_CUSTOMER);
+        String salesRecordId = "CUST-99".equals(customerId) ? "SALE-5002" : "SALE-5001";
+        sendJson(
+                exchange,
+                200,
+                Map.of(
+                        "customerId", customerId,
+                        "salesRecordId", salesRecordId,
+                        "productCode", productCode,
+                        "status", "RECORDED",
+                        "processedBy", UPSTREAM_NODE));
+    }
+
+    private JsonNode readJsonBody(HttpExchange exchange) throws IOException {
+        String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+        if (body.isBlank()) {
+            return objectMapper.createObjectNode();
+        }
+        try {
+            return objectMapper.readTree(body);
+        } catch (JsonProcessingException ignored) {
+            return objectMapper.createObjectNode();
+        }
+    }
+
+    private void sendJson(HttpExchange exchange, int status, Map<String, Object> payload) throws IOException {
+        byte[] bytes = objectMapper.writeValueAsString(payload).getBytes(StandardCharsets.UTF_8);
         exchange.getResponseHeaders().set("Content-Type", "application/json");
         String correlationId = exchange.getRequestHeaders().getFirst("X-Correlation-Id");
         if (correlationId != null && !correlationId.isBlank()) {
-            exchange.getResponseHeaders().set("X-Correlation-Id", correlationId);
+            String sanitized = correlationId.replace("\r", "").replace("\n", "");
+            if (!sanitized.isBlank()) {
+                exchange.getResponseHeaders().set("X-Correlation-Id", sanitized);
+            }
         }
         exchange.sendResponseHeaders(status, bytes.length);
         try (OutputStream os = exchange.getResponseBody()) {
@@ -320,72 +312,11 @@ public final class UpstreamBackendServer implements CasualServer.TransactionHand
             activeBranchXids.add(req.getXid());
         }
 
-        String reqPayload = CasualBufferUtils.extractPayload(req.getServiceBuffer());
-        double amount = 299.00;
-        String productCode = "PLATINUM-CREDIT";
-        String customerId = "CUST-42";
-        String caseId = "CASE-1001";
-        try {
-            if (reqPayload != null && !reqPayload.isBlank()) {
-                JsonNode n = objectMapper.readTree(reqPayload);
-                if (n.has("amount")) {
-                    amount = n.path("amount").asDouble(299.00);
-                } else if (n.has("FLD_AMOUNT")) {
-                    amount = n.path("FLD_AMOUNT").asDouble(299.00);
-                }
-                if (n.has("productCode")) {
-                    productCode = n.path("productCode").asText("PLATINUM-CREDIT");
-                } else if (n.has("FLD_PRODUCT_CODE")) {
-                    productCode = n.path("FLD_PRODUCT_CODE").asText("PLATINUM-CREDIT");
-                }
-                if (n.has("customerId")) {
-                    customerId = n.path("customerId").asText("CUST-42");
-                } else if (n.has("FLD_CUSTOMER_ID")) {
-                    customerId = n.path("FLD_CUSTOMER_ID").asText("CUST-42");
-                }
-                if (n.has("caseId")) {
-                    caseId = n.path("caseId").asText("CASE-1001");
-                } else if (n.has("FLD_CASE_ID")) {
-                    caseId = n.path("FLD_CASE_ID").asText("CASE-1001");
-                } else if (n.has("FML_ARCHIVE_JSON")
-                        && n.get("FML_ARCHIVE_JSON").has("caseId")) {
-                    caseId = n.get("FML_ARCHIVE_JSON").get("caseId").asText("CASE-1001");
-                }
-            }
-        } catch (JsonProcessingException ignored) {
-        }
-
+        BillingParams params = parseBillingParams(CasualBufferUtils.extractPayload(req.getServiceBuffer()));
         boolean isFielded = req.getServiceBuffer() != null
                 && CasualBufferUtils.isFieldedType(req.getServiceBuffer().getType());
-        ServiceBuffer replyBuffer;
-        if (isFielded) {
-            String invoiceId = "CUST-99".equals(customerId) ? "INV-9002" : "INV-9001";
-            String archiveData = String.format(
-                    java.util.Locale.ROOT,
-                    "{\"caseId\":\"%s\",\"invoiceId\":\"%s\",\"processedBy\":\"upstream-server-B\"}",
-                    caseId,
-                    invoiceId);
-            String encodedArchive =
-                    java.util.Base64.getEncoder().encodeToString(archiveData.getBytes(StandardCharsets.UTF_8));
-            String fieldedJson = String.format(
-                    java.util.Locale.ROOT,
-                    "{\"FLD_INVOICE_ID\":\"%s\",\"FLD_CUSTOMER_ID\":\"%s\",\"FLD_AMOUNT\":%.2f,\"FLD_CURRENCY\":\"EUR\",\"FLD_STATUS\":\"CHARGED\",\"FLD_PRODUCT_CODE\":\"%s\",\"FML_ARCHIVE_JSON\":\"%s\"}",
-                    invoiceId,
-                    customerId,
-                    amount,
-                    productCode,
-                    encodedArchive);
-            replyBuffer = CasualBufferUtils.wrapPayload("CFIELD/", fieldedJson);
-        } else {
-            String invoiceId = "CUST-99".equals(customerId) ? "INV-9002" : "INV-9001";
-            String replyJson = "{\"invoiceId\":\"" + invoiceId + "\",\"customerId\":\"" + customerId + "\","
-                    + "\"amount\":" + amount + ",\"currency\":\"EUR\",\"status\":\"CHARGED\","
-                    + "\"productCode\":\"" + productCode + "\","
-                    + "\"service\":\""
-                    + req.getServiceName()
-                    + "\",\"processedBy\":\"upstream-server-B\"}";
-            replyBuffer = ServiceBuffer.of(JsonBuffer.of(replyJson));
-        }
+        ServiceBuffer replyBuffer =
+                isFielded ? buildFieldedReply(params) : buildJsonReply(params, req.getServiceName());
 
         return CasualServiceCallReplyMessage.createBuilder()
                 .setProtocolVersion(ProtocolVersion.VERSION_1_0)
@@ -395,6 +326,96 @@ public final class UpstreamBackendServer implements CasualServer.TransactionHand
                 .setTransactionState(TransactionState.TX_ACTIVE)
                 .setServiceBuffer(replyBuffer)
                 .build();
+    }
+
+    private BillingParams parseBillingParams(String reqPayload) {
+        if (reqPayload == null || reqPayload.isBlank()) {
+            return new BillingParams(DEFAULT_AMOUNT, DEFAULT_PRODUCT, DEFAULT_CUSTOMER, DEFAULT_CASE);
+        }
+        try {
+            JsonNode node = objectMapper.readTree(reqPayload);
+            double amount = firstDouble(node, "amount", "FLD_AMOUNT", DEFAULT_AMOUNT);
+            String productCode = firstText(node, "productCode", "FLD_PRODUCT_CODE", DEFAULT_PRODUCT);
+            String customerId = firstText(node, "customerId", "FLD_CUSTOMER_ID", DEFAULT_CUSTOMER);
+            String caseId = extractCaseId(node);
+            return new BillingParams(amount, productCode, customerId, caseId);
+        } catch (JsonProcessingException ignored) {
+            return new BillingParams(DEFAULT_AMOUNT, DEFAULT_PRODUCT, DEFAULT_CUSTOMER, DEFAULT_CASE);
+        }
+    }
+
+    private static double firstDouble(JsonNode node, String primary, String fallback, double defaultValue) {
+        if (node.has(primary)) {
+            return node.path(primary).asDouble(defaultValue);
+        }
+        if (node.has(fallback)) {
+            return node.path(fallback).asDouble(defaultValue);
+        }
+        return defaultValue;
+    }
+
+    private static String firstText(JsonNode node, String primary, String fallback, String defaultValue) {
+        if (node.has(primary)) {
+            return node.path(primary).asText(defaultValue);
+        }
+        if (node.has(fallback)) {
+            return node.path(fallback).asText(defaultValue);
+        }
+        return defaultValue;
+    }
+
+    private static String extractCaseId(JsonNode node) {
+        if (node.has("caseId")) {
+            return node.path("caseId").asText(DEFAULT_CASE);
+        }
+        if (node.has("FLD_CASE_ID")) {
+            return node.path("FLD_CASE_ID").asText(DEFAULT_CASE);
+        }
+        JsonNode archive = node.get("FML_ARCHIVE_JSON");
+        if (archive != null && archive.has("caseId")) {
+            return archive.get("caseId").asText(DEFAULT_CASE);
+        }
+        return DEFAULT_CASE;
+    }
+
+    private ServiceBuffer buildFieldedReply(BillingParams params) {
+        String invoiceId = "CUST-99".equals(params.customerId()) ? "INV-9002" : "INV-9001";
+        String archiveData = toJson(Map.of(
+                "caseId", params.caseId(),
+                "invoiceId", invoiceId,
+                "processedBy", UPSTREAM_NODE));
+        String encodedArchive = Base64.getEncoder().encodeToString(archiveData.getBytes(StandardCharsets.UTF_8));
+        Map<String, Object> fields = new LinkedHashMap<>();
+        fields.put("FLD_INVOICE_ID", invoiceId);
+        fields.put("FLD_CUSTOMER_ID", params.customerId());
+        fields.put("FLD_AMOUNT", params.amount());
+        fields.put("FLD_CURRENCY", "EUR");
+        fields.put("FLD_STATUS", "CHARGED");
+        fields.put("FLD_PRODUCT_CODE", params.productCode());
+        fields.put("FML_ARCHIVE_JSON", encodedArchive);
+        return CasualBufferUtils.wrapPayload("CFIELD/", toJson(fields));
+    }
+
+    private ServiceBuffer buildJsonReply(BillingParams params, String serviceName) {
+        String invoiceId = "CUST-99".equals(params.customerId()) ? "INV-9002" : "INV-9001";
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("invoiceId", invoiceId);
+        payload.put("customerId", params.customerId());
+        payload.put("amount", params.amount());
+        payload.put("currency", "EUR");
+        payload.put("status", "CHARGED");
+        payload.put("productCode", params.productCode());
+        payload.put("service", serviceName);
+        payload.put("processedBy", UPSTREAM_NODE);
+        return ServiceBuffer.of(JsonBuffer.of(toJson(payload)));
+    }
+
+    private String toJson(Map<String, Object> payload) {
+        try {
+            return objectMapper.writeValueAsString(payload);
+        } catch (JsonProcessingException e) {
+            throw new UncheckedIOException("Failed to serialize JSON payload", e);
+        }
     }
 
     @Override
@@ -427,6 +448,7 @@ public final class UpstreamBackendServer implements CasualServer.TransactionHand
         }
         running = false;
         httpServer.stop(0);
+        executor.shutdownNow();
         casualServer.close();
     }
 }

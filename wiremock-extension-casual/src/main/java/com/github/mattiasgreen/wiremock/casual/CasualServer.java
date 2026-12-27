@@ -440,9 +440,9 @@ public class CasualServer implements AutoCloseable {
             if (LOG.isDebugEnabled()) {
                 LOG.debug(
                         "[CASUAL-SERVER-INBOUND] Received frame type={} correlationId={} from={}",
-                        type,
-                        msg.getCorrelationId(),
-                        ctx.channel().remoteAddress());
+                        sanitizeLog(type),
+                        sanitizeLog(msg.getCorrelationId()),
+                        sanitizeLog(ctx.channel().remoteAddress()));
             }
             BiConsumer<ChannelHandlerContext, CasualNWMessage<?>> handler =
                     type != null ? frameHandlers.get(type) : null;
@@ -450,12 +450,11 @@ public class CasualServer implements AutoCloseable {
                 handler.accept(ctx, msg);
                 return;
             }
-            String safeType = String.valueOf(type).replaceAll("[\r\n]", "");
             LOG.error(
                     "[CASUAL-SERVER-UNSUPPORTED] Unhandled Casual message type [{}] (correlationId={}) from [{}]. Closing channel immediately to fail fast and prevent client hang.",
-                    safeType,
-                    msg.getCorrelationId(),
-                    ctx.channel().remoteAddress());
+                    sanitizeLog(type),
+                    sanitizeLog(msg.getCorrelationId()),
+                    sanitizeLog(ctx.channel().remoteAddress()));
             ctx.close();
         }
 
@@ -463,8 +462,8 @@ public class CasualServer implements AutoCloseable {
         public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
             LOG.error(
                     "[CASUAL-SERVER-ERROR] Netty channel error from [{}]: {}",
-                    ctx.channel().remoteAddress(),
-                    cause.getMessage(),
+                    sanitizeLog(ctx.channel().remoteAddress()),
+                    sanitizeLog(cause != null ? cause.getMessage() : null),
                     cause);
             ctx.close();
         }
@@ -474,7 +473,10 @@ public class CasualServer implements AutoCloseable {
                 ProtocolVersion version = protocolHolder.get();
                 return version != null ? version : ProtocolVersion.VERSION_1_0;
             } catch (CasualProtocolException e) {
-                LOG.debug("Protocol version not yet available on {}: {}", operation, e.getMessage());
+                LOG.debug(
+                        "Protocol version not yet available on {}: {}",
+                        sanitizeLog(operation),
+                        sanitizeLog(e.getMessage()));
                 return ProtocolVersion.VERSION_1_0;
             }
         }
@@ -487,15 +489,15 @@ public class CasualServer implements AutoCloseable {
             try {
                 protocolHolder.accept(negotiated);
             } catch (CasualProtocolException e) {
-                LOG.debug("Protocol version already accepted: {}", e.getMessage());
+                LOG.debug("Protocol version already accepted: {}", sanitizeLog(e.getMessage()));
             }
 
             if (LOG.isInfoEnabled()) {
                 LOG.info(
                         "[CASUAL-SERVER-CONNECT] Client from [{}] requested protocols {} -> negotiated version: {}",
-                        ctx.channel().remoteAddress(),
-                        req.getProtocols(),
-                        negotiated);
+                        sanitizeLog(ctx.channel().remoteAddress()),
+                        sanitizeLog(req.getProtocols()),
+                        sanitizeLog(negotiated));
             }
 
             CasualDomainConnectReplyMessage reply = CasualDomainConnectReplyMessage.createBuilder()
@@ -541,14 +543,17 @@ public class CasualServer implements AutoCloseable {
             try {
                 task.run();
             } catch (Throwable t) {
-                String safeMsg = t.getMessage() != null ? t.getMessage().replaceAll("[\r\n]", "") : "";
                 LOG.error(
                         "[CASUAL-SERVER-WORKER-ERROR] Unhandled error processing Casual request from [{}]: {}",
-                        ctx.channel().remoteAddress(),
-                        safeMsg,
+                        sanitizeLog(ctx.channel().remoteAddress()),
+                        sanitizeLog(t.getMessage()),
                         t);
                 ctx.close();
             }
+        }
+
+        private static String sanitizeLog(Object value) {
+            return value == null ? "" : String.valueOf(value).replace('\r', ' ').replace('\n', ' ');
         }
 
         private void handleEnqueue(ChannelHandlerContext ctx, CasualNWMessage<CasualEnqueueRequestMessage> msg) {

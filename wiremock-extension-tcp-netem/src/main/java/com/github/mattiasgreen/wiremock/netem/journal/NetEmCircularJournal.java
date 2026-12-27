@@ -1,17 +1,16 @@
 package com.github.mattiasgreen.wiremock.netem.journal;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
-import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.AtomicReferenceArray;
 
 /**
- * High-performance, lock-free circular ring buffer journal for TCP NetEm proxy events.
+ * Thread-safe circular ring buffer journal for TCP NetEm proxy events.
  *
  * <p><strong>Memory &amp; Heap Sizing:</strong>
  * Designed for central mock servers handling concurrent high-volume CI/CD test suites.
- * Uses a pre-allocated {@link AtomicReferenceArray} of {@link NetEmJournalEntry} records.
+ * Uses a pre-allocated ring buffer of {@link NetEmJournalEntry} records.
  * <ul>
  *   <li>Each entry shallow size: ~80-120 bytes.</li>
  *   <li>Default capacity: 10,000 entries (~1.2 MB heap).</li>
@@ -25,22 +24,18 @@ public class NetEmCircularJournal {
     public static final int DEFAULT_CAPACITY = 10_000;
     public static final String CAPACITY_PROPERTY = "wiremock.netem.journal.capacity";
 
+    private final Object lock = new Object();
     private final int capacity;
-    private final AtomicReferenceArray<NetEmJournalEntry> ringBuffer;
-    private final AtomicLong sequence = new AtomicLong(0);
+    private final NetEmJournalEntry[] ringBuffer;
+    private long sequence;
 
     public NetEmCircularJournal() {
         this(resolveConfiguredCapacity());
     }
 
     public NetEmCircularJournal(int capacity) {
-        if (capacity < 100) {
-            capacity = 100;
-        } else if (capacity > 1_000_000) {
-            capacity = 1_000_000;
-        }
-        this.capacity = capacity;
-        this.ringBuffer = new AtomicReferenceArray<>(capacity);
+        this.capacity = Math.clamp(capacity, 100, 1_000_000);
+        this.ringBuffer = new NetEmJournalEntry[this.capacity];
     }
 
     private static int resolveConfiguredCapacity() {
@@ -62,9 +57,11 @@ public class NetEmCircularJournal {
         if (entry == null) {
             return;
         }
-        long seq = sequence.getAndIncrement();
-        int slot = (int) (seq % capacity);
-        ringBuffer.set(slot, entry);
+        synchronized (lock) {
+            long seq = sequence++;
+            int slot = (int) (seq % capacity);
+            ringBuffer[slot] = entry;
+        }
     }
 
     /**
@@ -73,47 +70,32 @@ public class NetEmCircularJournal {
      */
     public List<NetEmJournalEntry> query(int limit, String proxyName, String scopeFilter, Boolean impaired) {
         int effectiveLimit = Math.clamp(limit <= 0 ? 100 : limit, 1, 1000);
-        long currentSeq = sequence.get();
-        long minSeq = Math.max(0, currentSeq - capacity);
+        String normalizedProxy = normalizeFilter(proxyName);
+        String normalizedScope = normalizeFilter(scopeFilter);
 
         List<NetEmJournalEntry> results = new ArrayList<>();
-        String normalizedProxy = proxyName != null && !proxyName.isBlank() ? proxyName.toLowerCase(Locale.ROOT) : null;
-        String normalizedScope =
-                scopeFilter != null && !scopeFilter.isBlank() ? scopeFilter.toLowerCase(Locale.ROOT) : null;
-
-        for (long seq = currentSeq - 1; seq >= minSeq && results.size() < effectiveLimit; seq--) {
-            int slot = (int) (seq % capacity);
-            NetEmJournalEntry entry = ringBuffer.get(slot);
-            if (entry == null || entry.id() != seq) {
-                continue;
+        synchronized (lock) {
+            long minSeq = Math.max(0, sequence - capacity);
+            for (long seq = sequence - 1; seq >= minSeq && results.size() < effectiveLimit; seq--) {
+                NetEmJournalEntry entry = ringBuffer[(int) (seq % capacity)];
+                if (entry != null
+                        && entry.id() == seq
+                        && matchesFilter(entry, normalizedProxy, normalizedScope, impaired)) {
+                    results.add(entry);
+                }
             }
-
-            if (normalizedProxy != null
-                    && !entry.proxyName().toLowerCase(Locale.ROOT).contains(normalizedProxy)) {
-                continue;
-            }
-            if (normalizedScope != null
-                    && !entry.scope().toLowerCase(Locale.ROOT).contains(normalizedScope)) {
-                continue;
-            }
-            if (impaired != null && entry.impaired() != impaired.booleanValue()) {
-                continue;
-            }
-
-            results.add(entry);
         }
-
         return results;
     }
 
     /**
-     * Clears all entries in the ring buffer.
+     * Atomically clears all entries in the ring buffer and resets the sequence counter.
      */
     public void clear() {
-        for (int i = 0; i < capacity; i++) {
-            ringBuffer.set(i, null);
+        synchronized (lock) {
+            Arrays.fill(ringBuffer, null);
+            sequence = 0;
         }
-        sequence.set(0);
     }
 
     public int getCapacity() {
@@ -121,6 +103,24 @@ public class NetEmCircularJournal {
     }
 
     public long getTotalRecordedCount() {
-        return sequence.get();
+        synchronized (lock) {
+            return sequence;
+        }
+    }
+
+    private static String normalizeFilter(String value) {
+        return value != null && !value.isBlank() ? value.toLowerCase(Locale.ROOT) : null;
+    }
+
+    private static boolean matchesFilter(
+            NetEmJournalEntry entry, String normalizedProxy, String normalizedScope, Boolean impaired) {
+        if (normalizedProxy != null
+                && !entry.proxyName().toLowerCase(Locale.ROOT).contains(normalizedProxy)) {
+            return false;
+        }
+        if (normalizedScope != null && !entry.scope().toLowerCase(Locale.ROOT).contains(normalizedScope)) {
+            return false;
+        }
+        return impaired == null || entry.impaired() == impaired.booleanValue();
     }
 }

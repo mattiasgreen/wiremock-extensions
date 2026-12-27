@@ -16,11 +16,15 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.Base64;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 import javax.transaction.xa.Xid;
+import se.laz.casual.api.buffer.type.ServiceBuffer;
 import se.laz.casual.api.flags.ErrorState;
 import se.laz.casual.api.flags.TransactionState;
 import se.laz.casual.api.xa.XAReturnCode;
@@ -91,6 +95,7 @@ public final class ProductPortalServer implements AutoCloseable {
 
     private final String wireMockBaseUrl;
     private final HttpServer portalServer;
+    private final ExecutorService executor;
     private final HttpClient httpClient;
     private final CasualClient casualClient;
     private final ObjectMapper objectMapper = new ObjectMapper();
@@ -159,7 +164,8 @@ public final class ProductPortalServer implements AutoCloseable {
         this.casualClient = new CasualClient(
                 casualGatewayHost, casualGatewayPort, UUID.randomUUID(), "banking-product-portal-domain", 5);
         this.portalServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        this.portalServer.setExecutor(Executors.newCachedThreadPool());
+        this.executor = Executors.newCachedThreadPool();
+        this.portalServer.setExecutor(this.executor);
         registerPortalRoutes();
     }
 
@@ -329,59 +335,11 @@ public final class ProductPortalServer implements AutoCloseable {
             String faultMode,
             String bufferType)
             throws Exception {
-        // 1. Bill customer over Casual XATMI inside a 2PC XA Transaction
-        int seq = txSequence.getAndIncrement();
-        Xid xid = XID.of(
-                ("gtrid-banking-" + seq).getBytes(StandardCharsets.UTF_8),
-                ("bqual-banking-" + seq).getBytes(StandardCharsets.UTF_8),
-                42);
+        Xid xid = nextTransactionXid();
+        CasualServiceCallReplyMessage callReply =
+                invokeBillingCharge(xid, caseId, customerId, productCode, amount, correlationId, bufferType);
 
-        boolean isFielded = "FIELDED".equalsIgnoreCase(bufferType)
-                || "CFIELD/".equalsIgnoreCase(bufferType)
-                || (bufferType == null && ProductCatalog.GREEN_AUTO_LOAN.equals(productCode));
-
-        CasualServiceCallReplyMessage callReply;
-        if (isFielded) {
-            String archiveData = objectMapper.writeValueAsString(Map.of(
-                    "caseId", caseId,
-                    "correlationId", correlationId,
-                    "productCode", productCode));
-            String base64Archive =
-                    java.util.Base64.getEncoder().encodeToString(archiveData.getBytes(StandardCharsets.UTF_8));
-            String fieldedJson = String.format(
-                    java.util.Locale.ROOT,
-                    "{\"FLD_CASE_ID\":\"%s\",\"FLD_CUSTOMER_ID\":\"%s\",\"FLD_PRODUCT_CODE\":\"%s\",\"FLD_AMOUNT\":%.2f,\"FLD_CURRENCY\":\"EUR\",\"FML_ARCHIVE_JSON\":\"%s\"}",
-                    caseId,
-                    customerId,
-                    productCode,
-                    amount,
-                    base64Archive);
-            se.laz.casual.api.buffer.type.ServiceBuffer requestBuffer =
-                    CasualBufferUtils.wrapPayload("CFIELD/", fieldedJson);
-            callReply = casualClient.tpcall("billing/charge", requestBuffer, xid);
-        } else {
-            String billingPayload = objectMapper.writeValueAsString(Map.of(
-                    "caseId", caseId,
-                    "customerId", customerId,
-                    "productCode", productCode,
-                    "amount", amount,
-                    "currency", "EUR",
-                    "correlationId", correlationId));
-            callReply = casualClient.tpcall("billing/charge", billingPayload, xid);
-        }
-
-        if (callReply.getError() != ErrorState.OK || callReply.getTransactionState() != TransactionState.TX_ACTIVE) {
-            casualClient.rollback(xid, BILLING_XA_RESOURCE_ID);
-            throw new IllegalStateException("Casual billing/charge failed: " + callReply.getError());
-        }
-
-        CasualTransactionResourcePrepareReplyMessage prepReply = casualClient.prepare(xid, BILLING_XA_RESOURCE_ID);
-        if (prepReply.getTransactionReturnCode() != XAReturnCode.XA_OK
-                && prepReply.getTransactionReturnCode() != XAReturnCode.XA_RDONLY) {
-            throw new IllegalStateException("Casual 2PC prepare failed: " + prepReply.getTransactionReturnCode());
-        }
-
-        // Edge Fault Simulation: In-doubt 2PC commit hazard
+        verifyPrepareSuccess(xid);
         if ("COMMIT_HAZARD".equalsIgnoreCase(faultMode)) {
             return new PurchaseConfirmationResult(
                     caseId,
@@ -394,26 +352,8 @@ public final class ProductPortalServer implements AutoCloseable {
                     "SALE-UNCOMMITTED");
         }
 
-        CasualTransactionResourceCommitReplyMessage commitReply =
-                casualClient.commit(xid, BILLING_XA_RESOURCE_ID, false);
-        boolean xaCommitted = commitReply.getTransactionReturnCode() == XAReturnCode.XA_OK;
-        if (!xaCommitted) {
-            throw new IllegalStateException("Casual 2PC commit failed: " + commitReply.getTransactionReturnCode());
-        }
-
-        String rawBilling = CasualBufferUtils.extractPayload(callReply.getServiceBuffer());
-        String invoiceId = "INV-9001";
-        if (rawBilling != null && !rawBilling.isBlank()) {
-            try {
-                JsonNode billingResult = objectMapper.readTree(rawBilling);
-                if (billingResult.has("invoiceId")) {
-                    invoiceId = billingResult.path("invoiceId").asText("INV-9001");
-                } else if (billingResult.has("FLD_INVOICE_ID")) {
-                    invoiceId = billingResult.path("FLD_INVOICE_ID").asText("INV-9001");
-                }
-            } catch (JsonProcessingException ignored) {
-            }
-        }
+        verifyCommitSuccess(xid);
+        String invoiceId = extractInvoiceId(callReply);
 
         // 2. Mark Case complete
         JsonNode completedCase = httpPostJson(
@@ -440,6 +380,110 @@ public final class ProductPortalServer implements AutoCloseable {
 
         return new PurchaseConfirmationResult(
                 caseId, customerId, productCode, invoiceId, amount, true, caseStatus, salesRecordId);
+    }
+
+    private Xid nextTransactionXid() {
+        int seq = txSequence.getAndIncrement();
+        return XID.of(
+                ("gtrid-banking-" + seq).getBytes(StandardCharsets.UTF_8),
+                ("bqual-banking-" + seq).getBytes(StandardCharsets.UTF_8),
+                42);
+    }
+
+    private CasualServiceCallReplyMessage invokeBillingCharge(
+            Xid xid,
+            String caseId,
+            String customerId,
+            String productCode,
+            double amount,
+            String correlationId,
+            String bufferType)
+            throws Exception {
+        CasualServiceCallReplyMessage callReply = isFieldedRequest(bufferType, productCode)
+                ? casualClient.tpcall(
+                        "billing/charge",
+                        buildFieldedBillingBuffer(caseId, customerId, productCode, amount, correlationId),
+                        xid)
+                : casualClient.tpcall(
+                        "billing/charge",
+                        buildJsonBillingPayload(caseId, customerId, productCode, amount, correlationId),
+                        xid);
+        if (callReply.getError() != ErrorState.OK || callReply.getTransactionState() != TransactionState.TX_ACTIVE) {
+            casualClient.rollback(xid, BILLING_XA_RESOURCE_ID);
+            throw new IllegalStateException("Casual billing/charge failed: " + callReply.getError());
+        }
+        return callReply;
+    }
+
+    private static boolean isFieldedRequest(String bufferType, String productCode) {
+        return "FIELDED".equalsIgnoreCase(bufferType)
+                || "CFIELD/".equalsIgnoreCase(bufferType)
+                || (bufferType == null && ProductCatalog.GREEN_AUTO_LOAN.equals(productCode));
+    }
+
+    private ServiceBuffer buildFieldedBillingBuffer(
+            String caseId, String customerId, String productCode, double amount, String correlationId)
+            throws JsonProcessingException {
+        String archiveData = objectMapper.writeValueAsString(Map.of(
+                "caseId", caseId,
+                "correlationId", correlationId,
+                "productCode", productCode));
+        String base64Archive = Base64.getEncoder().encodeToString(archiveData.getBytes(StandardCharsets.UTF_8));
+        Map<String, Object> fields = new LinkedHashMap<>();
+        fields.put("FLD_CASE_ID", caseId);
+        fields.put("FLD_CUSTOMER_ID", customerId);
+        fields.put("FLD_PRODUCT_CODE", productCode);
+        fields.put("FLD_AMOUNT", amount);
+        fields.put("FLD_CURRENCY", "EUR");
+        fields.put("FML_ARCHIVE_JSON", base64Archive);
+        return CasualBufferUtils.wrapPayload("CFIELD/", objectMapper.writeValueAsString(fields));
+    }
+
+    private String buildJsonBillingPayload(
+            String caseId, String customerId, String productCode, double amount, String correlationId)
+            throws JsonProcessingException {
+        return objectMapper.writeValueAsString(Map.of(
+                "caseId", caseId,
+                "customerId", customerId,
+                "productCode", productCode,
+                "amount", amount,
+                "currency", "EUR",
+                "correlationId", correlationId));
+    }
+
+    private void verifyPrepareSuccess(Xid xid) throws Exception {
+        CasualTransactionResourcePrepareReplyMessage prepReply = casualClient.prepare(xid, BILLING_XA_RESOURCE_ID);
+        if (prepReply.getTransactionReturnCode() != XAReturnCode.XA_OK
+                && prepReply.getTransactionReturnCode() != XAReturnCode.XA_RDONLY) {
+            throw new IllegalStateException("Casual 2PC prepare failed: " + prepReply.getTransactionReturnCode());
+        }
+    }
+
+    private void verifyCommitSuccess(Xid xid) throws Exception {
+        CasualTransactionResourceCommitReplyMessage commitReply =
+                casualClient.commit(xid, BILLING_XA_RESOURCE_ID, false);
+        if (commitReply.getTransactionReturnCode() != XAReturnCode.XA_OK) {
+            throw new IllegalStateException("Casual 2PC commit failed: " + commitReply.getTransactionReturnCode());
+        }
+    }
+
+    private String extractInvoiceId(CasualServiceCallReplyMessage callReply) {
+        String rawBilling = CasualBufferUtils.extractPayload(callReply.getServiceBuffer());
+        if (rawBilling == null || rawBilling.isBlank()) {
+            return "INV-9001";
+        }
+        try {
+            JsonNode billingResult = objectMapper.readTree(rawBilling);
+            if (billingResult.has("invoiceId")) {
+                return billingResult.path("invoiceId").asText("INV-9001");
+            }
+            if (billingResult.has("FLD_INVOICE_ID")) {
+                return billingResult.path("FLD_INVOICE_ID").asText("INV-9001");
+            }
+        } catch (JsonProcessingException ignored) {
+            // fallback to default invoice ID
+        }
+        return "INV-9001";
     }
 
     private JsonNode httpGetJson(String path, String correlationId) throws Exception {
@@ -475,48 +519,65 @@ public final class ProductPortalServer implements AutoCloseable {
     }
 
     private void registerPortalRoutes() {
-        portalServer.createContext("/portal", exchange -> {
-            String path = exchange.getRequestURI().getPath();
-            if ("/portal".equals(path) || "/portal/".equals(path)) {
-                byte[] html = buildPortalHtml().getBytes(StandardCharsets.UTF_8);
-                exchange.getResponseHeaders().set("Content-Type", "text/html; charset=utf-8");
-                exchange.sendResponseHeaders(200, html.length);
-                try (OutputStream os = exchange.getResponseBody()) {
-                    os.write(html);
-                }
-            } else if ("/portal/api/apply".equals(path) && "POST".equalsIgnoreCase(exchange.getRequestMethod())) {
-                try {
-                    String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
-                    JsonNode node = body.isBlank() ? objectMapper.createObjectNode() : objectMapper.readTree(body);
-                    String customerId = node.path("customerId").asText("CUST-42");
-                    String productCode = node.path("productCode").asText(ProductCatalog.PLATINUM_CREDIT);
-                    String correlationId = node.path("correlationId").asText("BANK-TX-" + customerId);
-                    String faultMode = node.path("faultMode").asText("NONE");
-                    ApplicationOfferResult res = submitApplication(customerId, productCode, correlationId, faultMode);
-                    sendJsonResponse(exchange, 200, res);
-                } catch (Exception e) {
-                    sendJsonResponse(exchange, 500, Map.of("error", String.valueOf(e.getMessage())));
-                }
-            } else if ("/portal/api/approve".equals(path) && "POST".equalsIgnoreCase(exchange.getRequestMethod())) {
-                try {
-                    String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
-                    JsonNode node = body.isBlank() ? objectMapper.createObjectNode() : objectMapper.readTree(body);
-                    String caseId = node.path("caseId").asText("CASE-1001");
-                    String customerId = node.path("customerId").asText("CUST-42");
-                    String productCode = node.path("productCode").asText(ProductCatalog.PLATINUM_CREDIT);
-                    double amount = node.path("amount").asDouble(ProductCatalog.getFee(productCode));
-                    String correlationId = node.path("correlationId").asText("BANK-TX-" + caseId);
-                    String faultMode = node.path("faultMode").asText("NONE");
-                    PurchaseConfirmationResult res =
-                            approvePurchase(caseId, customerId, productCode, amount, correlationId, faultMode);
-                    sendJsonResponse(exchange, 200, res);
-                } catch (Exception e) {
-                    sendJsonResponse(exchange, 500, Map.of("error", String.valueOf(e.getMessage())));
-                }
-            } else {
-                sendJsonResponse(exchange, 404, Map.of("error", "Not found"));
-            }
-        });
+        portalServer.createContext("/portal", this::handlePortalRequest);
+    }
+
+    private void handlePortalRequest(HttpExchange exchange) throws IOException {
+        String path = exchange.getRequestURI().getPath();
+        if ("/portal".equals(path) || "/portal/".equals(path)) {
+            sendPortalHtml(exchange);
+        } else if ("/portal/api/apply".equals(path) && "POST".equalsIgnoreCase(exchange.getRequestMethod())) {
+            handleApplyRequest(exchange);
+        } else if ("/portal/api/approve".equals(path) && "POST".equalsIgnoreCase(exchange.getRequestMethod())) {
+            handleApproveRequest(exchange);
+        } else {
+            sendJsonResponse(exchange, 404, Map.of("error", "Not found"));
+        }
+    }
+
+    private void sendPortalHtml(HttpExchange exchange) throws IOException {
+        byte[] html = buildPortalHtml().getBytes(StandardCharsets.UTF_8);
+        exchange.getResponseHeaders().set("Content-Type", "text/html; charset=utf-8");
+        exchange.sendResponseHeaders(200, html.length);
+        try (OutputStream os = exchange.getResponseBody()) {
+            os.write(html);
+        }
+    }
+
+    private void handleApplyRequest(HttpExchange exchange) throws IOException {
+        try {
+            JsonNode node = readJsonBody(exchange);
+            String customerId = node.path("customerId").asText("CUST-42");
+            String productCode = node.path("productCode").asText(ProductCatalog.PLATINUM_CREDIT);
+            String correlationId = node.path("correlationId").asText("BANK-TX-" + customerId);
+            String faultMode = node.path("faultMode").asText("NONE");
+            ApplicationOfferResult res = submitApplication(customerId, productCode, correlationId, faultMode);
+            sendJsonResponse(exchange, 200, res);
+        } catch (Exception e) {
+            sendJsonResponse(exchange, 500, Map.of("error", String.valueOf(e.getMessage())));
+        }
+    }
+
+    private void handleApproveRequest(HttpExchange exchange) throws IOException {
+        try {
+            JsonNode node = readJsonBody(exchange);
+            String caseId = node.path("caseId").asText("CASE-1001");
+            String customerId = node.path("customerId").asText("CUST-42");
+            String productCode = node.path("productCode").asText(ProductCatalog.PLATINUM_CREDIT);
+            double amount = node.path("amount").asDouble(ProductCatalog.getFee(productCode));
+            String correlationId = node.path("correlationId").asText("BANK-TX-" + caseId);
+            String faultMode = node.path("faultMode").asText("NONE");
+            PurchaseConfirmationResult res =
+                    approvePurchase(caseId, customerId, productCode, amount, correlationId, faultMode);
+            sendJsonResponse(exchange, 200, res);
+        } catch (Exception e) {
+            sendJsonResponse(exchange, 500, Map.of("error", String.valueOf(e.getMessage())));
+        }
+    }
+
+    private JsonNode readJsonBody(HttpExchange exchange) throws IOException {
+        String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+        return body.isBlank() ? objectMapper.createObjectNode() : objectMapper.readTree(body);
     }
 
     private void sendJsonResponse(HttpExchange exchange, int status, Object payload) throws IOException {
@@ -795,6 +856,7 @@ public final class ProductPortalServer implements AutoCloseable {
         }
         running = false;
         portalServer.stop(0);
+        executor.shutdownNow();
         casualClient.close();
     }
 }

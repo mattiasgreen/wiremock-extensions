@@ -288,4 +288,52 @@ class NetEmAdminApiTest {
             NetEmEngine.setDefault(previousDefault);
         }
     }
+
+    @Test
+    void shouldReturnClean400OnInvalidUpstreamAddress() throws Exception {
+        String missingColonPayload =
+                """
+            {
+                "name": "bad-upstream",
+                "listen": "127.0.0.1:0",
+                "upstream": "localhost-without-port"
+            }
+            """;
+
+        HttpResponse<String> resp = httpClient.send(
+                HttpRequest.newBuilder()
+                        .uri(URI.create(adminBaseUrl + "/proxies"))
+                        .header("Content-Type", "application/json")
+                        .POST(HttpRequest.BodyPublishers.ofString(missingColonPayload))
+                        .build(),
+                HttpResponse.BodyHandlers.ofString());
+
+        assertThat(resp.statusCode()).isEqualTo(400);
+        JsonNode errorNode = objectMapper.readTree(resp.body());
+        assertThat(errorNode.get("error").asText()).contains("Invalid proxy payload");
+    }
+
+    @Test
+    void shouldSafelyEscapeSpecialCharactersInJsonErrors() throws Exception {
+        String payload =
+                """
+            {
+                "name": "bad-quote-proxy",
+                "listen": "127.0.0.1:0",
+                "upstream": "bad\\"quote\\\\host"
+            }
+            """;
+
+        HttpResponse<String> resp = httpClient.send(
+                HttpRequest.newBuilder()
+                        .uri(URI.create(adminBaseUrl + "/proxies"))
+                        .header("Content-Type", "application/json")
+                        .POST(HttpRequest.BodyPublishers.ofString(payload))
+                        .build(),
+                HttpResponse.BodyHandlers.ofString());
+
+        assertThat(resp.statusCode()).isEqualTo(400);
+        JsonNode errorNode = objectMapper.readTree(resp.body());
+        assertThat(errorNode.get("error").asText()).contains("bad\"quote\\host");
+    }
 }

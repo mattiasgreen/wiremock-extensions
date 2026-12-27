@@ -195,7 +195,8 @@ public class CasualTransactionCoordinator {
             transactions.computeIfPresent(xid, (key, entry) -> {
                 if (CasualTxStatechart.isExpired(entry.state(), now, ttl)) {
                     reaped.incrementAndGet();
-                    LOG.warn("[CASUAL-2PC-REAPER] Reaping expired transaction Xid [{}] (ttl={})", xid, ttl);
+                    LOG.warn(
+                            "[CASUAL-2PC-REAPER] Reaping expired transaction Xid [{}] (ttl={})", sanitizeLog(xid), ttl);
                     return null;
                 }
                 return entry;
@@ -239,13 +240,16 @@ public class CasualTransactionCoordinator {
             CasualTransactionResourcePrepareReplyMessage reply = client.prepare(xid, resourceId, flags);
             XAReturnCode code = reply.getTransactionReturnCode();
             if (code != XAReturnCode.XA_OK && code != XAReturnCode.XA_RDONLY) {
-                LOG.warn("[CASUAL-2PC-PREPARE] Upstream client voted abort/error [{}] on Xid [{}]", code, xid);
+                LOG.warn(
+                        "[CASUAL-2PC-PREPARE] Upstream client voted abort/error [{}] on Xid [{}]",
+                        code,
+                        sanitizeLog(xid));
             }
             return code;
         } catch (Exception e) {
             LOG.error(
                     "[CASUAL-2PC-PREPARE-FAIL] Failed prepare against upstream on Xid [{}]: {}",
-                    xid,
+                    sanitizeLog(xid),
                     sanitizeLog(e.getMessage()));
             return XAReturnCode.XA_RBROLLBACK;
         }
@@ -270,13 +274,14 @@ public class CasualTransactionCoordinator {
             CasualTransactionResourceCommitReplyMessage reply = client.commit(xid, resourceId, flags);
             XAReturnCode code = reply.getTransactionReturnCode();
             if (code != XAReturnCode.XA_OK) {
-                LOG.warn("[CASUAL-2PC-COMMIT] Upstream client returned non-OK [{}] on Xid [{}]", code, xid);
+                LOG.warn(
+                        "[CASUAL-2PC-COMMIT] Upstream client returned non-OK [{}] on Xid [{}]", code, sanitizeLog(xid));
             }
             return code;
         } catch (Exception e) {
             LOG.error(
                     "[CASUAL-2PC-COMMIT-FAIL] Failed commit against upstream on Xid [{}]: {}",
-                    xid,
+                    sanitizeLog(xid),
                     sanitizeLog(e.getMessage()));
             return XAReturnCode.XAER_RMFAIL;
         }
@@ -301,13 +306,16 @@ public class CasualTransactionCoordinator {
             CasualTransactionResourceRollbackReplyMessage reply = client.rollback(xid, resourceId, flags);
             XAReturnCode code = reply.getTransactionReturnCode();
             if (code != XAReturnCode.XA_OK) {
-                LOG.warn("[CASUAL-2PC-ROLLBACK] Upstream client returned non-OK [{}] on Xid [{}]", code, xid);
+                LOG.warn(
+                        "[CASUAL-2PC-ROLLBACK] Upstream client returned non-OK [{}] on Xid [{}]",
+                        code,
+                        sanitizeLog(xid));
             }
             return code;
         } catch (Exception e) {
             LOG.error(
                     "[CASUAL-2PC-ROLLBACK-FAIL] Failed rollback against upstream on Xid [{}]: {}",
-                    xid,
+                    sanitizeLog(xid),
                     sanitizeLog(e.getMessage()));
             return XAReturnCode.XAER_RMFAIL;
         }
@@ -346,11 +354,15 @@ public class CasualTransactionCoordinator {
 
     private static void logVoteOverride(String phase, XAReturnCode override, Xid xid) {
         if (override != null) {
-            LOG.info("[CASUAL-2PC-OVERRIDE] Applying synthetic XA {} override [{}] for Xid [{}]", phase, override, xid);
+            LOG.info(
+                    "[CASUAL-2PC-OVERRIDE] Applying synthetic XA {} override [{}] for Xid [{}]",
+                    sanitizeLog(phase),
+                    override,
+                    sanitizeLog(xid));
         }
     }
 
-    private static String sanitizeLog(String value) {
-        return Objects.requireNonNullElse(value, "").replaceAll("[\r\n]", "");
+    private static String sanitizeLog(Object value) {
+        return value == null ? "" : String.valueOf(value).replace('\r', ' ').replace('\n', ' ');
     }
 }
