@@ -1,8 +1,10 @@
 package com.github.mattiasgreen.wiremock.async.kafka;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.Deque;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -32,6 +34,9 @@ public class KafkaTopicLogCoordinator {
 
     /** Kafka {@code OffsetFetch} sentinel indicating no committed offset exists for the group. */
     public static final long NO_COMMITTED_OFFSET = -1L;
+
+    /** Maximum number of retained records per partition before oldest records are evicted. */
+    public static final int MAX_RECORDS_PER_PARTITION = 100_000;
 
     private static final Comparator<TopicPartitionKey> TOPIC_PARTITION_ORDER =
             Comparator.comparing(TopicPartitionKey::topic).thenComparingInt(TopicPartitionKey::partition);
@@ -127,12 +132,11 @@ public class KafkaTopicLogCoordinator {
     }
 
     public boolean deleteRecord(String topic, String keyOrId) {
-        if (topic == null) {
+        if (topic == null || keyOrId == null) {
             return false;
         }
         boolean removed = false;
-        Predicate<KafkaProduceRecord> matcher = r -> keyOrId == null
-                || keyOrId.equals(r.recordId())
+        Predicate<KafkaProduceRecord> matcher = r -> keyOrId.equals(r.recordId())
                 || keyOrId.equals(r.headers().get("x-async-message-id"))
                 || keyOrId.equals(String.valueOf(r.offset()))
                 || keyOrId.equals(r.key())
@@ -198,7 +202,7 @@ public class KafkaTopicLogCoordinator {
     }
 
     private static final class PartitionLog {
-        private final List<KafkaProduceRecord> records = new ArrayList<>();
+        private final Deque<KafkaProduceRecord> records = new ArrayDeque<>();
         private long nextOffset = 0L;
 
         synchronized KafkaProduceRecord append(
@@ -206,7 +210,7 @@ public class KafkaTopicLogCoordinator {
             long assignedOffset = nextOffset++;
             KafkaProduceRecord record =
                     new KafkaProduceRecord(topic, partition, key, value, headers, assignedOffset, timestamp);
-            records.add(record);
+            addBounded(record);
             return record;
         }
 
@@ -214,8 +218,15 @@ public class KafkaTopicLogCoordinator {
             long assignedOffset = record.offset() >= nextOffset ? record.offset() : nextOffset;
             nextOffset = assignedOffset + 1;
             KafkaProduceRecord stored = assignedOffset == record.offset() ? record : record.withOffset(assignedOffset);
-            records.add(stored);
+            addBounded(stored);
             return stored;
+        }
+
+        private void addBounded(KafkaProduceRecord record) {
+            while (records.size() >= MAX_RECORDS_PER_PARTITION) {
+                records.pollFirst();
+            }
+            records.addLast(record);
         }
 
         synchronized FetchSlice fetch(long fromOffset) {
@@ -264,7 +275,8 @@ public class KafkaTopicLogCoordinator {
         }
 
         private long logStartOffsetLocked() {
-            return records.isEmpty() ? nextOffset : records.get(0).offset();
+            KafkaProduceRecord first = records.peekFirst();
+            return first == null ? nextOffset : first.offset();
         }
     }
 }

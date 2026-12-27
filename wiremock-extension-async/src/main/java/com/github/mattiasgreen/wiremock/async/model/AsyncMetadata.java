@@ -70,15 +70,17 @@ public record AsyncMetadata(
         }
 
         Map<String, Object> map = (Map<String, Object>) rawMap;
-        String protocol = (String) map.getOrDefault("protocol", "kafka");
-        String broker = (String) map.getOrDefault("broker", "");
-        String channel = (String) map.getOrDefault("channel", map.get("destination"));
-        AckPolicy ackPolicy = AckPolicy.fromString((String) map.get("ackPolicy"));
-        AsyncMode mode = AsyncMode.fromString((String) map.get("mode"));
+        String protocol = asString(map.get("protocol"), "kafka");
+        String broker = asString(map.get("broker"), "");
+        Object rawChannel = map.containsKey("channel") ? map.get("channel") : map.get("destination");
+        String channel = asString(rawChannel, "");
+        AckPolicy ackPolicy = AckPolicy.fromString(asString(map.get("ackPolicy"), null));
+        AsyncMode mode = AsyncMode.fromString(asString(map.get("mode"), null));
 
-        String channelPattern = (String) map.getOrDefault("channelPattern", "");
-        String proxyBroker = (String) map.getOrDefault("proxyBroker", "");
-        String proxyChannel = (String) map.getOrDefault("proxyChannel", map.getOrDefault("targetChannel", ""));
+        String channelPattern = asString(map.get("channelPattern"), "");
+        String proxyBroker = asString(map.get("proxyBroker"), "");
+        Object rawProxyChannel = map.containsKey("proxyChannel") ? map.get("proxyChannel") : map.get("targetChannel");
+        String proxyChannel = asString(rawProxyChannel, "");
 
         List<AsyncProduceDirective> produceList = new ArrayList<>();
         Object produceObj = map.get("produce");
@@ -109,5 +111,9 @@ public record AsyncMetadata(
                 proxyBroker,
                 proxyChannel,
                 feed));
+    }
+
+    static String asString(Object value, String defaultVal) {
+        return value != null ? String.valueOf(value) : defaultVal;
     }
 }

@@ -20,6 +20,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -95,8 +96,9 @@ public final class AsyncBrokerRegistry implements AutoCloseable {
         Objects.requireNonNull(connection, "connection must not be null");
         connections.put(connection.id(), connection);
         evictAndCloseBroker(connection.id());
-        String safeId = connection.id().replaceAll("[\r\n]", "");
-        LOG.info("[ASYNC-REGISTRY] Registered broker connection [{}] ({})", safeId, connection.protocol());
+        String safeId = sanitizeLog(connection.id());
+        String safeProto = sanitizeLog(connection.protocol());
+        LOG.info("[ASYNC-REGISTRY] Registered broker connection [{}] ({})", safeId, safeProto);
     }
 
     public Optional<BrokerConnection> getConnection(String id) {
@@ -115,11 +117,18 @@ public final class AsyncBrokerRegistry implements AutoCloseable {
         if (fast != null && fast.connection().equals(current)) {
             return Optional.of(fast.broker());
         }
-        PooledBroker resolved = pooledBrokers.compute(connectionId, this::reconcilePooledBroker);
+        AtomicReference<MessageBroker> evicted = new AtomicReference<>();
+        PooledBroker resolved =
+                pooledBrokers.compute(connectionId, (id, existing) -> reconcilePooledBroker(id, existing, evicted));
+        MessageBroker toClose = evicted.get();
+        if (toClose != null) {
+            closeBrokerQuietly(connectionId, toClose);
+        }
         return resolved != null ? Optional.of(resolved.broker()) : Optional.empty();
     }
 
-    private PooledBroker reconcilePooledBroker(String id, PooledBroker existing) {
+    private PooledBroker reconcilePooledBroker(
+            String id, PooledBroker existing, AtomicReference<MessageBroker> evicted) {
         BrokerConnection latest = connections.get(id);
         boolean valid = hasValidEndpoint(latest);
         boolean hasExisting = existing != null;
@@ -132,13 +141,13 @@ public final class AsyncBrokerRegistry implements AutoCloseable {
             case BrokerPoolTransition.KeepExisting ignored -> existing;
             case BrokerPoolTransition.EvictOnly ignored -> {
                 if (existing != null) {
-                    closeBrokerQuietly(id, existing.broker());
+                    evicted.set(existing.broker());
                 }
                 yield null;
             }
             case BrokerPoolTransition.CreateOrReplace create -> {
                 if (create.closeExisting() && existing != null) {
-                    closeBrokerQuietly(id, existing.broker());
+                    evicted.set(existing.broker());
                 }
                 MessageBroker created = factory.apply(latest);
                 yield created != null ? new PooledBroker(latest, created) : null;
@@ -266,8 +275,8 @@ public final class AsyncBrokerRegistry implements AutoCloseable {
             } catch (Exception e) {
                 LOG.debug(
                         "[ASYNC-REGISTRY] Error closing pooled broker [{}]: {}",
-                        id.replaceAll("[\r\n]", ""),
-                        e.getMessage());
+                        sanitizeLog(id),
+                        sanitizeLog(e.getMessage()));
             }
         }
     }
@@ -298,7 +307,7 @@ public final class AsyncBrokerRegistry implements AutoCloseable {
             JsonNode root = MAPPER.readTree(inputStream);
             registerFromJson(root);
         } catch (Exception e) {
-            String sanitized = Objects.toString(e.getMessage(), "").replaceAll("[\r\n]", "");
+            String sanitized = sanitizeLog(e.getMessage());
             LOG.error("[ASYNC-REGISTRY] Failed to parse declarative connections: {}", sanitized);
             throw new IllegalArgumentException("Invalid declarative connections JSON: " + sanitized, e);
         }
@@ -317,7 +326,7 @@ public final class AsyncBrokerRegistry implements AutoCloseable {
         map.put("id", conn.id());
         map.put("protocol", conn.protocol());
         map.put("name", conn.name());
-        map.put("endpoint", conn.endpoint());
+        map.put("endpoint", BrokerConfigRules.maskEndpointUri(conn.endpoint()));
         map.put("properties", new LinkedHashMap<>(BrokerConfigRules.maskSensitiveProperties(conn.properties())));
         map.put("status", "HEALTHY");
         return map;
@@ -329,5 +338,9 @@ public final class AsyncBrokerRegistry implements AutoCloseable {
             result.add(exportSanitized(conn.id()));
         }
         return Collections.unmodifiableList(result);
+    }
+
+    private static String sanitizeLog(String value) {
+        return value == null ? "" : value.replace('\r', '_').replace('\n', '_');
     }
 }

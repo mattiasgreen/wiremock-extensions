@@ -14,6 +14,7 @@ import java.util.Objects;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 /**
@@ -28,13 +29,19 @@ import java.util.function.Consumer;
  */
 public class KafkaWireSink implements AutoCloseable {
 
+    private sealed interface SinkState {
+        record Stopped() implements SinkState {}
+
+        record Running(EventLoopGroup bossGroup, EventLoopGroup workerGroup, Channel serverChannel, int boundPort)
+                implements SinkState {}
+    }
+
+    private static final SinkState STOPPED = new SinkState.Stopped();
+
     private final int requestedPort;
     private final Consumer<KafkaProduceRecord> recordConsumer;
     private final KafkaTopicLogCoordinator coordinator = new KafkaTopicLogCoordinator();
-    private EventLoopGroup bossGroup;
-    private EventLoopGroup workerGroup;
-    private Channel serverChannel;
-    private volatile int boundPort;
+    private final AtomicReference<SinkState> state = new AtomicReference<>(STOPPED);
 
     public KafkaWireSink(int port, Consumer<KafkaProduceRecord> recordConsumer) {
         this.requestedPort = port;
@@ -57,74 +64,94 @@ public class KafkaWireSink implements AutoCloseable {
         coordinator.purgeTopic(topic);
     }
 
-    public synchronized void start() throws InterruptedException {
-        if (serverChannel != null && serverChannel.isActive()) {
+    public void start() throws InterruptedException {
+        if (isRunning()) {
             return;
         }
 
-        bossGroup = new NioEventLoopGroup(
+        EventLoopGroup bossGroup = new NioEventLoopGroup(
                 1, Thread.ofPlatform().daemon(true).name("kafka-sink-boss-", 0).factory());
-        workerGroup = new NioEventLoopGroup(
+        EventLoopGroup workerGroup = new NioEventLoopGroup(
                 2,
                 Thread.ofPlatform().daemon(true).name("kafka-sink-worker-", 0).factory());
 
-        ServerBootstrap bootstrap = new ServerBootstrap();
-        bootstrap
-                .group(bossGroup, workerGroup)
-                .channel(NioServerSocketChannel.class)
-                .childOption(ChannelOption.TCP_NODELAY, true)
-                .childHandler(new ChannelInitializer<SocketChannel>() {
-                    @Override
-                    protected void initChannel(SocketChannel ch) {
-                        InetSocketAddress localAddress = ch.localAddress();
-                        int effectivePort =
-                                localAddress != null && localAddress.getPort() > 0 ? localAddress.getPort() : boundPort;
-                        ch.pipeline().addLast(new KafkaWireCodec(effectivePort, coordinator, recordConsumer));
-                    }
-                });
+        Channel boundChannel = null;
+        try {
+            ServerBootstrap bootstrap = new ServerBootstrap();
+            bootstrap
+                    .group(bossGroup, workerGroup)
+                    .channel(NioServerSocketChannel.class)
+                    .childOption(ChannelOption.TCP_NODELAY, true)
+                    .childHandler(new ChannelInitializer<SocketChannel>() {
+                        @Override
+                        protected void initChannel(SocketChannel ch) {
+                            InetSocketAddress localAddress = ch.localAddress();
+                            int effectivePort = localAddress != null && localAddress.getPort() > 0
+                                    ? localAddress.getPort()
+                                    : getPort();
+                            ch.pipeline().addLast(new KafkaWireCodec(effectivePort, coordinator, recordConsumer));
+                        }
+                    });
 
-        serverChannel = bootstrap.bind(requestedPort).sync().channel();
-        boundPort = ((InetSocketAddress) serverChannel.localAddress()).getPort();
+            boundChannel = bootstrap.bind(requestedPort).sync().channel();
+            int actualPort = ((InetSocketAddress) boundChannel.localAddress()).getPort();
+            SinkState.Running running = new SinkState.Running(bossGroup, workerGroup, boundChannel, actualPort);
+            if (!state.compareAndSet(STOPPED, running)) {
+                shutdownResources(boundChannel, workerGroup, bossGroup);
+            }
+        } catch (InterruptedException e) {
+            shutdownResources(boundChannel, workerGroup, bossGroup);
+            throw e;
+        } catch (RuntimeException | Error e) {
+            shutdownResources(boundChannel, workerGroup, bossGroup);
+            throw e;
+        }
     }
 
-    public synchronized int getPort() {
-        return boundPort;
+    public int getPort() {
+        return state.get() instanceof SinkState.Running running ? running.boundPort() : 0;
     }
 
-    public synchronized boolean isRunning() {
-        return serverChannel != null && serverChannel.isActive();
+    public boolean isRunning() {
+        return state.get() instanceof SinkState.Running running
+                && running.serverChannel().isActive();
     }
 
-    synchronized boolean isEventLoopVirtual() throws InterruptedException, ExecutionException, TimeoutException {
-        if (bossGroup == null || workerGroup == null) {
+    boolean isEventLoopVirtual() throws InterruptedException, ExecutionException, TimeoutException {
+        if (!(state.get() instanceof SinkState.Running running)) {
             return false;
         }
-        boolean bossVirtual =
-                bossGroup.submit(() -> Thread.currentThread().isVirtual()).get(5, TimeUnit.SECONDS);
-        boolean workerVirtual =
-                workerGroup.submit(() -> Thread.currentThread().isVirtual()).get(5, TimeUnit.SECONDS);
+        boolean bossVirtual = running.bossGroup()
+                .submit(() -> Thread.currentThread().isVirtual())
+                .get(5, TimeUnit.SECONDS);
+        boolean workerVirtual = running.workerGroup()
+                .submit(() -> Thread.currentThread().isVirtual())
+                .get(5, TimeUnit.SECONDS);
         return bossVirtual || workerVirtual;
     }
 
     @Override
-    public synchronized void close() {
+    public void close() {
+        SinkState previous = state.getAndSet(STOPPED);
         coordinator.clear();
-        if (serverChannel != null) {
+        if (previous instanceof SinkState.Running running) {
+            shutdownResources(running.serverChannel(), running.workerGroup(), running.bossGroup());
+        }
+    }
+
+    private static void shutdownResources(Channel channel, EventLoopGroup workerGroup, EventLoopGroup bossGroup) {
+        if (channel != null) {
             try {
-                serverChannel.close().sync();
+                channel.close().sync();
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
-            serverChannel = null;
         }
         if (workerGroup != null) {
             workerGroup.shutdownGracefully(0, 2, TimeUnit.SECONDS).awaitUninterruptibly(2, TimeUnit.SECONDS);
-            workerGroup = null;
         }
         if (bossGroup != null) {
             bossGroup.shutdownGracefully(0, 2, TimeUnit.SECONDS).awaitUninterruptibly(2, TimeUnit.SECONDS);
-            bossGroup = null;
         }
-        boundPort = 0;
     }
 }

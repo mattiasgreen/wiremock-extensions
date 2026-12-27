@@ -19,8 +19,9 @@ public record AsyncFeedRecord(String key, String payload, Map<String, String> he
         if (map == null) {
             return new AsyncFeedRecord("", "", Collections.emptyMap());
         }
-        String key = (String) map.getOrDefault("key", "");
-        String payload = (String) map.getOrDefault("payload", map.get("body"));
+        String key = AsyncMetadata.asString(map.get("key"), "");
+        Object rawPayload = map.containsKey("payload") ? map.get("payload") : map.get("body");
+        String payload = AsyncMetadata.asString(rawPayload, null);
         if (payload == null && map.containsKey("jsonBody")) {
             payload = AsyncProduceDirective.serializeJsonBody(map.get("jsonBody"));
         }
