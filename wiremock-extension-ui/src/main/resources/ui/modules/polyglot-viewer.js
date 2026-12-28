@@ -2,7 +2,7 @@
  * Non-destructive Polyglot Tree Viewer with zero-placeholder segment rendering,
  * recursive collapsible nested payload cards, and single-delegated container events.
  */
-import { escapeHtml } from './dom.js';
+import { escapeHtml } from './core/html-escape.js';
 import { detectCharset } from './charset-codec.js';
 import { formatPayload, highlightPayload } from './highlighter.js';
 import {

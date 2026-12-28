@@ -2,7 +2,7 @@
  * Zero-dependency JSON, XML, and KV syntax highlighter, formatters, validators, and offset tokenizer.
  * Produces color-coded HTML spans and exact character-offset token spans without external dependencies.
  */
-import { escapeHtml } from './dom.js';
+import { escapeHtml } from './core/html-escape.js';
 import { parsePseudoJson, formatPseudoJson } from './pseudo-json.js';
 
 export { parsePseudoJson, formatPseudoJson };

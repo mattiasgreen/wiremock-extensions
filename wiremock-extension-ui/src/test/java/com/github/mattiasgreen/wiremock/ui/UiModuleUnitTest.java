@@ -4048,4 +4048,454 @@ public class UiModuleUnitTest {
         assertThat(formattable.get("yaml")).isEqualTo(false);
         assertThat(formattable.get("empty")).isEqualTo(false);
     }
+
+    @Test
+    @DisplayName(
+            "Polyglot combinatorial round-trip matrix: all 5 encodings x 4 charsets x 3 wire styles + CDATA ]]> + numeric entities + astral emoji")
+    void testPolyglotCombinatorialRoundTripMatrix() {
+        String script =
+                """
+            async () => {
+                const {
+                    discoverEmbeddedPayloads,
+                    spliceEmbeddedPayloadEdit,
+                    unescapeXmlEntities
+                } = await import('./modules/polyglot-ast.js');
+                const {
+                    encodeStringToBytes,
+                    encodeToBase64
+                } = await import('./modules/charset-codec.js');
+
+                const failures = [];
+
+                // 1. JSON_STRING x 3 wire styles with tricky quotes, backslashes, and newlines
+                const trickyJson = '{\\n  "quote": "say \\\\\\"hi\\\\\\"",\\n  "path": "C:\\\\\\\\temp\\\\\\\\a",\\n  "multi": "line1\\\\nline2",\\n  "utf8": "日本語 🚀"\\n}';
+                for (const style of ['compact', 'multiline', 'auto']) {
+                    const initialInner = style === 'multiline'
+                        ? '{\\n  "k": "v"\\n}'
+                        : '{"k":"v"}';
+                    const parent = JSON.stringify({ envelope: initialInner }, null, 2);
+                    const nodes1 = discoverEmbeddedPayloads(parent);
+                    if (nodes1.length !== 1 || nodes1[0].encoding !== 'JSON_STRING') {
+                        failures.push('JSON_STRING discover failed for ' + style);
+                        continue;
+                    }
+                    const spliced = spliceEmbeddedPayloadEdit(parent, nodes1[0], trickyJson, { wireStyleOverride: style });
+                    const nodes2 = discoverEmbeddedPayloads(spliced);
+                    if (nodes2.length !== 1) {
+                        failures.push('JSON_STRING re-discover failed for ' + style);
+                        continue;
+                    }
+                    const parsed = JSON.parse(nodes2[0].unescapedValue);
+                    if (parsed.quote !== 'say "hi"' || parsed.path !== 'C:\\\\temp\\\\a' || parsed.multi !== 'line1\\nline2' || parsed.utf8 !== '日本語 🚀') {
+                        failures.push('JSON_STRING round-trip mismatch for ' + style);
+                    }
+                    const expectCompact = style === 'compact' || style === 'auto';
+                    if (expectCompact && nodes2[0].rawValue.includes('\\n')) {
+                        failures.push('JSON_STRING expected compact wire for ' + style);
+                    }
+                    if (style === 'multiline' && !nodes2[0].rawValue.includes('\\n')) {
+                        failures.push('JSON_STRING expected multiline wire for ' + style);
+                    }
+                }
+
+                // 2. BASE64 & BASE64_UTF8 x 4 charsets (UTF-8, ISO-8859-1, WINDOWS-1252, KOI8-R) x 3 wire styles
+                const charsetCases = [
+                    { charset: 'UTF-8', expectedEnc: 'BASE64_UTF8', sample: '日本語 🚀', editSample: '更新 🚀' },
+                    { charset: 'ISO-8859-1', expectedEnc: 'BASE64', sample: 'åäöÅÄÖ', editSample: 'öääÅ' },
+                    { charset: 'WINDOWS-1252', expectedEnc: 'BASE64', sample: '€100 café', editSample: '€250 résumé' },
+                    { charset: 'KOI8-R', expectedEnc: 'BASE64', sample: 'Привет', editSample: 'Мир' }
+                ];
+                for (const cs of charsetCases) {
+                    for (const style of ['compact', 'multiline', 'auto']) {
+                        const initialXml = '<?xml version="1.0" encoding="' + cs.charset + '"?><msg><v>' + cs.sample + '</v></msg>';
+                        const b64 = encodeToBase64(initialXml, cs.charset);
+                        const parent = JSON.stringify({ data: b64 });
+                        const nodes1 = discoverEmbeddedPayloads(parent);
+                        if (nodes1.length !== 1 || nodes1[0].encoding !== cs.expectedEnc || nodes1[0].charset !== cs.charset) {
+                            failures.push('BASE64 discover failed for ' + cs.charset + '/' + style + ': got ' + (nodes1[0] ? nodes1[0].encoding + '/' + nodes1[0].charset : 'none'));
+                            continue;
+                        }
+                        const editedXml = '<?xml version="1.0" encoding="' + cs.charset + '"?>\\n<msg>\\n  <v>' + cs.editSample + '</v>\\n</msg>';
+                        const spliced = spliceEmbeddedPayloadEdit(parent, nodes1[0], editedXml, { wireStyleOverride: style });
+                        const nodes2 = discoverEmbeddedPayloads(spliced);
+                        if (nodes2.length !== 1 || nodes2[0].charset !== cs.charset || !nodes2[0].unescapedValue.includes(cs.editSample)) {
+                            failures.push('BASE64 round-trip failed for ' + cs.charset + '/' + style);
+                        }
+                    }
+                }
+
+                // 3. XML_CDATA x 3 wire styles + CDATA ']]>' escaping & coalescing
+                for (const style of ['compact', 'multiline', 'auto']) {
+                    const parent = '<envelope><body><![CDATA[{"note":"a]]]]><![CDATA[>b"}]]></body></envelope>';
+                    const nodes1 = discoverEmbeddedPayloads(parent);
+                    if (nodes1.length !== 1 || nodes1[0].encoding !== 'XML_CDATA' || nodes1[0].unescapedValue !== '{"note":"a]]>b"}') {
+                        failures.push('XML_CDATA coalesce discover failed for ' + style + ': ' + JSON.stringify(nodes1[0]));
+                        continue;
+                    }
+                    const edited = '{\\n  "note": "x]]>y]]>z"\\n}';
+                    const spliced = spliceEmbeddedPayloadEdit(parent, nodes1[0], edited, { wireStyleOverride: style });
+                    if (!spliced.includes(']]]]><![CDATA[>')) {
+                        failures.push('XML_CDATA failed to escape ]]> for ' + style);
+                    }
+                    const nodes2 = discoverEmbeddedPayloads(spliced);
+                    if (nodes2.length !== 1 || JSON.parse(nodes2[0].unescapedValue).note !== 'x]]>y]]>z') {
+                        failures.push('XML_CDATA round-trip failed for ' + style);
+                    }
+                }
+
+                // 4. XML_ENTITY_TEXT x 3 wire styles + numeric decimal/hex entities
+                const numericDecoded = unescapeXmlEntities('&#60;order&#62;&#10;&#x3C;id&#x3E;42&#x3C;/id&#x3E;&#x0A;&#x1F680;&amp;lt;&#99999999;');
+                for (const style of ['compact', 'multiline', 'auto']) {
+                    const parent = '<soap><payload>&#60;order&#62;&#x3C;id&#x3E;1&#x3C;/id&#x3E;&#60;/order&#62;</payload></soap>';
+                    const nodes1 = discoverEmbeddedPayloads(parent);
+                    if (nodes1.length !== 1 || nodes1[0].encoding !== 'XML_ENTITY_TEXT' || nodes1[0].unescapedValue !== '<order><id>1</id></order>') {
+                        failures.push('XML_ENTITY_TEXT numeric discover failed for ' + style);
+                        continue;
+                    }
+                    const edited = '<order>\\n  <id>99</id>\\n</order>';
+                    const spliced = spliceEmbeddedPayloadEdit(parent, nodes1[0], edited, { wireStyleOverride: style });
+                    const nodes2 = discoverEmbeddedPayloads(spliced);
+                    if (nodes2.length !== 1 || !nodes2[0].unescapedValue.includes('<id>99</id>')) {
+                        failures.push('XML_ENTITY_TEXT round-trip failed for ' + style);
+                    }
+                }
+
+                // 5. Single-byte charsets map astral emoji '🚀' to a SINGLE '?' (0x3F), never '??'
+                const singleByteEmojiLengths = {};
+                for (const cs of ['US-ASCII', 'ISO-8859-1', 'WINDOWS-1252', 'KOI8-R']) {
+                    const bytes = encodeStringToBytes('A🚀B', cs);
+                    singleByteEmojiLengths[cs] = Array.from(bytes);
+                }
+
+                return {
+                    failures,
+                    numericDecoded,
+                    singleByteEmojiLengths
+                };
+            }
+        """;
+
+        @SuppressWarnings("unchecked")
+        java.util.Map<String, Object> r = (java.util.Map<String, Object>) evalJs(script);
+
+        assertThat((List<?>) r.get("failures")).isEmpty();
+        assertThat(r.get("numericDecoded")).isEqualTo("<order>\n<id>42</id>\n🚀&lt;&#99999999;");
+
+        @SuppressWarnings("unchecked")
+        java.util.Map<String, List<Number>> emojiMap =
+                (java.util.Map<String, List<Number>>) r.get("singleByteEmojiLengths");
+        for (String cs : List.of("US-ASCII", "ISO-8859-1", "WINDOWS-1252", "KOI8-R")) {
+            assertThat(emojiMap.get(cs))
+                    .as("Single-byte encoding of 'A🚀B' for " + cs)
+                    .isEqualTo(List.of(0x41, 0x3F, 0x42));
+        }
+    }
+
+    @Test
+    @DisplayName(
+            "code-editor.js: computeIndentEdit leading newline, Tab/Shift+Tab, Ctrl+Z/Ctrl+Shift+Z undo/redo, compactCode, normalizeTextNode caret preservation, IME guard, and standalone dual-layer styles")
+    void testCodeEditorIndentUndoNormalizeAndCompact() {
+        String script =
+                """
+            async () => {
+                const { computeIndentEdit, mountCodeEditor } = await import('./modules/code-editor.js');
+
+                // 1. computeIndentEdit off-by-one when selStart === 0 and doc starts with '\\n'
+                const leadingNlIndent = computeIndentEdit('\\nabc', 0, 0, false);
+                const leadingNlMulti = computeIndentEdit('\\nabc', 0, 4, false);
+                const leadingNlOutdent = computeIndentEdit('  \\n  abc', 0, 8, true);
+
+                // 2. Mount highlight-api editor and test Tab, Shift+Tab, Enter, Ctrl+Z, Ctrl+Shift+Z, compactCode
+                const host = document.createElement('div');
+                document.body.appendChild(host);
+                const ed = mountCodeEditor(host, {
+                    value: 'line1\\nline2',
+                    format: 'text',
+                    engine: 'highlight-api'
+                });
+                const pre = host.querySelector('[data-testid="code-editor-input"]');
+
+                // Select both lines and press Tab then Shift+Tab
+                const selectRange = (s, e) => {
+                    const tn = pre.firstChild;
+                    const range = document.createRange();
+                    range.setStart(tn, s);
+                    range.setEnd(tn, e);
+                    const sel = window.getSelection();
+                    sel.removeAllRanges();
+                    sel.addRange(range);
+                };
+                selectRange(0, 11);
+                pre.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+                const afterTab = ed.getValue();
+
+                pre.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true }));
+                const afterShiftTab = ed.getValue();
+
+                // Ctrl+Z undoes Shift+Tab -> back to indented
+                pre.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', ctrlKey: true, bubbles: true, cancelable: true }));
+                const afterUndo1 = ed.getValue();
+
+                // Ctrl+Z again undoes Tab -> back to original
+                pre.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', ctrlKey: true, bubbles: true, cancelable: true }));
+                const afterUndo2 = ed.getValue();
+
+                // Ctrl+Shift+Z redoes Tab
+                pre.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true }));
+                const afterRedo = ed.getValue();
+
+                // 3. Test normalizeTextNode() preserves caret offset instead of jumping to EOF
+                pre.replaceChildren(
+                    document.createTextNode('hello'),
+                    document.createElement('br'),
+                    document.createTextNode('world')
+                );
+                {
+                    const range = document.createRange();
+                    range.setStart(pre.firstChild, 3);
+                    range.collapse(true);
+                    const sel = window.getSelection();
+                    sel.removeAllRanges();
+                    sel.addRange(range);
+                }
+                pre.dispatchEvent(new Event('input', { bubbles: true }));
+                const normalizedValue = ed.getValue();
+                const selAfterNormalize = window.getSelection();
+                const caretAfterNormalize = selAfterNormalize && selAfterNormalize.rangeCount > 0
+                    ? selAfterNormalize.getRangeAt(0).startOffset
+                    : -1;
+
+                // 4. Test IME composition guard skips normalization while composing, normalizes on compositionend
+                pre.dispatchEvent(new Event('compositionstart', { bubbles: true }));
+                pre.replaceChildren(
+                    document.createTextNode('ni'),
+                    document.createElement('span')
+                );
+                pre.dispatchEvent(new Event('input', { bubbles: true }));
+                const childCountDuringIme = pre.childNodes.length;
+                pre.dispatchEvent(new Event('compositionend', { bubbles: true }));
+                const childCountAfterIme = pre.childNodes.length;
+
+                // 5. Test compactCode() for JSON and XML
+                ed.setFormat('json');
+                ed.setValue('{\\n  "a": 1,\\n  "b": [2, 3]\\n}');
+                const compactedJson = ed.compactCode();
+
+                ed.setFormat('xml');
+                ed.setValue('<root>\\n  <item id="1">hi</item>\\n</root>');
+                const compactedXml = ed.compactCode();
+
+                // 6. Hot-swap to legacy-duallayer and verify wm-dual-layer-styles injected + undo works
+                ed.setEngine('legacy-duallayer');
+                const hasDualLayerStyle = Boolean(document.getElementById('wm-dual-layer-styles'));
+                const ta = host.querySelector('textarea[data-testid="code-editor-input"]');
+                ed.setValue('alpha\\nbeta');
+                ta.setSelectionRange(0, 10);
+                ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+                const legacyAfterTab = ed.getValue();
+                ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', ctrlKey: true, bubbles: true, cancelable: true }));
+                const legacyAfterUndo = ed.getValue();
+
+                ed.destroy();
+                host.remove();
+
+                return {
+                    leadingNlIndentStart: leadingNlIndent.start,
+                    leadingNlIndentRep: leadingNlIndent.replacement,
+                    leadingNlMultiRep: leadingNlMulti.replacement,
+                    leadingNlOutdentRep: leadingNlOutdent.replacement,
+                    afterTab,
+                    afterShiftTab,
+                    afterUndo1,
+                    afterUndo2,
+                    afterRedo,
+                    normalizedValue,
+                    caretAfterNormalize,
+                    childCountDuringIme,
+                    childCountAfterIme,
+                    compactedJson,
+                    compactedXml,
+                    hasDualLayerStyle,
+                    legacyAfterTab,
+                    legacyAfterUndo
+                };
+            }
+        """;
+
+        @SuppressWarnings("unchecked")
+        java.util.Map<String, Object> r = (java.util.Map<String, Object>) evalJs(script);
+
+        assertThat(((Number) r.get("leadingNlIndentStart")).intValue()).isEqualTo(0);
+        assertThat(r.get("leadingNlIndentRep")).isEqualTo("  ");
+        assertThat(r.get("leadingNlMultiRep")).isEqualTo("  \n  abc");
+        assertThat(r.get("leadingNlOutdentRep")).isEqualTo("\nabc");
+        assertThat(r.get("afterTab")).isEqualTo("  line1\n  line2");
+        assertThat(r.get("afterShiftTab")).isEqualTo("line1\nline2");
+        assertThat(r.get("afterUndo1")).isEqualTo("  line1\n  line2");
+        assertThat(r.get("afterUndo2")).isEqualTo("line1\nline2");
+        assertThat(r.get("afterRedo")).isEqualTo("  line1\n  line2");
+        assertThat(r.get("normalizedValue")).isEqualTo("hello\nworld");
+        assertThat(((Number) r.get("caretAfterNormalize")).intValue()).isEqualTo(3);
+        assertThat(((Number) r.get("childCountDuringIme")).intValue()).isEqualTo(2);
+        assertThat(((Number) r.get("childCountAfterIme")).intValue()).isEqualTo(1);
+        assertThat(r.get("compactedJson")).isEqualTo("{\"a\":1,\"b\":[2,3]}");
+        assertThat(r.get("compactedXml")).isEqualTo("<root><item id=\"1\">hi</item></root>");
+        assertThat(r.get("hasDualLayerStyle")).isEqualTo(true);
+        assertThat(r.get("legacyAfterTab")).isEqualTo("  alpha\n  beta");
+        assertThat(r.get("legacyAfterUndo")).isEqualTo("alpha\nbeta");
+    }
+
+    @Test
+    @DisplayName(
+            "document-workspace.js edge paths: startInEditor+initialSectionPath, dirty template switch confirm/cancel, onCommit false/reject, Escape with #modal-confirm open, and raw mode toggle")
+    void testDocumentWorkspaceEdgePaths() {
+        String script =
+                """
+            async () => {
+                const {
+                    openDocumentWorkspace,
+                    closeDocumentWorkspace,
+                    isWorkspaceOpen,
+                    isWorkspaceDirty,
+                    getWorkspaceRootText
+                } = await import('./modules/document-workspace.js');
+
+                const tick = () => new Promise((r) => setTimeout(r, 25));
+
+                // 1. startInEditor: true with initialSectionPath
+                const nestedDoc = JSON.stringify({
+                    outer: '{"inner":"hello"}'
+                }, null, 2);
+                openDocumentWorkspace({
+                    title: 'Direct Section',
+                    text: nestedDoc,
+                    editable: true,
+                    startInEditor: true,
+                    initialSectionPath: '$.outer'
+                });
+                const editorVisibleOnStart = !document.getElementById('workspace-editor-pane').classList.contains('hidden');
+                const breadcrumbsText = document.getElementById('workspace-breadcrumbs').textContent;
+                closeDocumentWorkspace(true);
+
+                // 2. Dirty template-switch cancel & confirm + raw mode toggle + Escape while #modal-confirm is open
+                let commitBehavior = 'false';
+                openDocumentWorkspace({
+                    title: 'Edge Paths',
+                    text: '{"v":1}',
+                    editable: true,
+                    templates: [
+                        { key: 't1', label: 'Template 1', text: '{"v":1}' },
+                        { key: 't2', label: 'Template 2', text: '{"v":2}' }
+                    ],
+                    defaultTemplateKey: 't1',
+                    onCommit: async () => {
+                        if (commitBehavior === 'false') return false;
+                        if (commitBehavior === 'reject') throw new Error('Simulated save error');
+                        return true;
+                    }
+                });
+
+                // Toggle raw mode and back to rich
+                const rawBtn = document.querySelector('#workspace-view-mode-toggle .btn-mode-raw');
+                const richBtn = document.querySelector('#workspace-view-mode-toggle .btn-mode-rich');
+                rawBtn.click();
+                const rawModeActive = rawBtn.classList.contains('active')
+                    && Boolean(document.querySelector('#workspace-viewer-pane .polyglot-raw-pre'));
+                richBtn.click();
+                const richModeActive = richBtn.classList.contains('active');
+
+                // Make root dirty via Edit Root -> Apply
+                document.getElementById('btn-workspace-edit-root').click();
+                const editorInput = document.querySelector('#workspace-code-editor-host [data-testid="code-editor-input"]');
+                editorInput.textContent = '{"v":99}';
+                editorInput.dispatchEvent(new Event('input', { bubbles: true }));
+                document.getElementById('btn-workspace-apply-section').click();
+                const dirtyAfterEdit = isWorkspaceDirty();
+
+                // Attempt template switch -> #modal-confirm opens; press Escape (must NOT close workspace) then Cancel
+                const tplSelect = document.getElementById('workspace-template-select');
+                tplSelect.value = 't2';
+                tplSelect.dispatchEvent(new Event('change', { bubbles: true }));
+                await tick();
+                const confirmOpenOnTpl = !document.getElementById('modal-confirm').classList.contains('hidden');
+
+                document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+                await tick();
+                const workspaceStillOpenAfterEscWithConfirm = isWorkspaceOpen();
+
+                // Cancel template switch -> select reverts to t1 and text stays '{"v":99}'
+                document.getElementById('btn-confirm-cancel').click();
+                await tick();
+                const tplRevertedAfterCancel = tplSelect.value;
+                const textAfterTplCancel = JSON.parse(getWorkspaceRootText()).v;
+
+                // Retry template switch and confirm -> text becomes '{"v":2}'
+                tplSelect.value = 't2';
+                tplSelect.dispatchEvent(new Event('change', { bubbles: true }));
+                await tick();
+                document.getElementById('btn-confirm-accept').click();
+                await tick();
+                const textAfterTplConfirm = JSON.parse(getWorkspaceRootText()).v;
+
+                // 3. onCommit returning false -> stays open, save button re-enabled
+                const saveBtn = document.getElementById('btn-workspace-save');
+                commitBehavior = 'false';
+                saveBtn.click();
+                await tick();
+                const openAfterCommitFalse = isWorkspaceOpen();
+                const saveEnabledAfterFalse = !saveBtn.disabled;
+
+                // 4. onCommit rejecting -> stays open, save button re-enabled
+                commitBehavior = 'reject';
+                saveBtn.click();
+                await tick();
+                const openAfterCommitReject = isWorkspaceOpen();
+                const saveEnabledAfterReject = !saveBtn.disabled;
+
+                // 5. onCommit succeeding -> closes cleanly
+                commitBehavior = 'ok';
+                saveBtn.click();
+                await tick();
+                const closedAfterCommitOk = !isWorkspaceOpen();
+
+                return {
+                    editorVisibleOnStart,
+                    breadcrumbsText,
+                    rawModeActive,
+                    richModeActive,
+                    dirtyAfterEdit,
+                    confirmOpenOnTpl,
+                    workspaceStillOpenAfterEscWithConfirm,
+                    tplRevertedAfterCancel,
+                    textAfterTplCancel,
+                    textAfterTplConfirm,
+                    openAfterCommitFalse,
+                    saveEnabledAfterFalse,
+                    openAfterCommitReject,
+                    saveEnabledAfterReject,
+                    closedAfterCommitOk
+                };
+            }
+        """;
+
+        @SuppressWarnings("unchecked")
+        java.util.Map<String, Object> r = (java.util.Map<String, Object>) evalJs(script);
+
+        assertThat(r.get("editorVisibleOnStart")).isEqualTo(true);
+        assertThat(String.valueOf(r.get("breadcrumbsText"))).contains("outer");
+        assertThat(r.get("rawModeActive")).isEqualTo(true);
+        assertThat(r.get("richModeActive")).isEqualTo(true);
+        assertThat(r.get("dirtyAfterEdit")).isEqualTo(true);
+        assertThat(r.get("confirmOpenOnTpl")).isEqualTo(true);
+        assertThat(r.get("workspaceStillOpenAfterEscWithConfirm")).isEqualTo(true);
+        assertThat(r.get("tplRevertedAfterCancel")).isEqualTo("t1");
+        assertThat(((Number) r.get("textAfterTplCancel")).intValue()).isEqualTo(99);
+        assertThat(((Number) r.get("textAfterTplConfirm")).intValue()).isEqualTo(2);
+        assertThat(r.get("openAfterCommitFalse")).isEqualTo(true);
+        assertThat(r.get("saveEnabledAfterFalse")).isEqualTo(true);
+        assertThat(r.get("openAfterCommitReject")).isEqualTo(true);
+        assertThat(r.get("saveEnabledAfterReject")).isEqualTo(true);
+        assertThat(r.get("closedAfterCommitOk")).isEqualTo(true);
+    }
 }

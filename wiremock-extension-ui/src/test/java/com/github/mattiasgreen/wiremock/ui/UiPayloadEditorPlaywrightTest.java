@@ -408,6 +408,78 @@ public class UiPayloadEditorPlaywrightTest extends AbstractUiPlaywrightTest {
                 "#modal-document-workspace", new Page.WaitForSelectorOptions().setState(WaitForSelectorState.HIDDEN));
     }
 
+    @Test
+    @DisplayName(
+            "XML Highlight-API Tokens, Multi-line Tab/Shift+Tab + Ctrl+Z Undo, and #btn-workspace-minify (Compact)")
+    void testXmlHighlightTokensMultilineIndentUndoAndMinify() {
+        page.navigate(wireMockServer.baseUrl() + "/__admin/ui/#tester");
+        page.waitForSelector("#tab-tester.active");
+
+        page.locator("#btn-tester-edit-workspace").click();
+        page.waitForSelector("#modal-document-workspace:not(.hidden)");
+        page.locator("#btn-workspace-edit-root").click();
+        page.waitForSelector("#workspace-editor-pane:not(.hidden)");
+
+        Locator preInput =
+                page.locator("#workspace-code-editor-host pre.code-editor-pre[data-testid='code-editor-input']");
+        assertThat(preInput.isVisible()).isTrue();
+
+        String xmlDoc = "<order id=\"42\">\n  <item sku=\"ABC\">Widget</item>\n</order>";
+        preInput.fill(xmlDoc);
+
+        // Verify XML CSS.highlights tokens are populated in highlight-api mode
+        Boolean hasXmlTokens = (Boolean)
+                page.evaluate(
+                        """
+            () => typeof CSS !== 'undefined'
+                && Boolean(CSS.highlights)
+                && CSS.highlights.has('wm-hl-xml-tag') && CSS.highlights.get('wm-hl-xml-tag').size > 0
+                && CSS.highlights.has('wm-hl-xml-attr') && CSS.highlights.get('wm-hl-xml-attr').size > 0
+        """);
+        assertThat(hasXmlTokens).isTrue();
+
+        // Select all lines and press Tab -> Shift+Tab -> Ctrl+Z (undo back to indented) -> Ctrl+Z (undo back to
+        // original)
+        page.evaluate(
+                """
+            () => {
+                const pre = document.querySelector('#workspace-code-editor-host [data-testid="code-editor-input"]');
+                const tn = pre.firstChild;
+                const range = document.createRange();
+                range.setStart(tn, 0);
+                range.setEnd(tn, tn.length);
+                const sel = window.getSelection();
+                sel.removeAllRanges();
+                sel.addRange(range);
+                pre.focus();
+            }
+        """);
+        preInput.press("Tab");
+        String afterTab = getCodeEditorContent();
+        assertThat(afterTab).isEqualTo("  <order id=\"42\">\n    <item sku=\"ABC\">Widget</item>\n  </order>");
+
+        preInput.press("Shift+Tab");
+        assertThat(getCodeEditorContent()).isEqualTo(xmlDoc);
+
+        preInput.press("Control+z");
+        assertThat(getCodeEditorContent()).isEqualTo(afterTab);
+
+        preInput.press("Control+z");
+        assertThat(getCodeEditorContent()).isEqualTo(xmlDoc);
+
+        // Compact XML via #btn-workspace-minify
+        page.locator("#btn-workspace-minify").click();
+        assertThat(getCodeEditorContent()).isEqualTo("<order id=\"42\"><item sku=\"ABC\">Widget</item></order>");
+
+        // Discard and close cleanly
+        page.locator("#btn-close-workspace").click();
+        acceptConfirmModal();
+        page.waitForSelector("#workspace-viewer-pane:not(.hidden)");
+        page.locator("#btn-close-workspace").click();
+        page.waitForSelector(
+                "#modal-document-workspace", new Page.WaitForSelectorOptions().setState(WaitForSelectorState.HIDDEN));
+    }
+
     private static String quoteJson(String raw) {
         return "\""
                 + raw.replace("\\", "\\\\")

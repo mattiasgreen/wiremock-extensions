@@ -217,20 +217,45 @@ export function escapeXmlEntities(str) {
 }
 
 /**
- * Unescapes XML entity references back to raw characters.
+ * Unescapes XML named and numeric (decimal/hex) character references back to raw characters.
  *
  * @param {string} str
  * @returns {string}
  */
 export function unescapeXmlEntities(str) {
   if (!str || typeof str !== 'string') return '';
-  return str
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&#39;/g, "'")
-    .replace(/&amp;/g, '&');
+  return str.replace(
+    /&(?:#[xX]([0-9a-fA-F]+)|#([0-9]+)|(lt|gt|quot|apos|amp));/g,
+    /**
+     * @param {string} match
+     * @param {(string|undefined)} hex
+     * @param {(string|undefined)} dec
+     * @param {(string|undefined)} named
+     * @returns {string}
+     */
+    (match, hex, dec, named) => {
+      if (hex !== undefined) {
+        const cp = parseInt(hex, 16);
+        if (Number.isFinite(cp) && cp >= 0 && cp <= 0x10FFFF) {
+          return String.fromCodePoint(cp);
+        }
+        return match;
+      }
+      if (dec !== undefined) {
+        const cp = parseInt(dec, 10);
+        if (Number.isFinite(cp) && cp >= 0 && cp <= 0x10FFFF) {
+          return String.fromCodePoint(cp);
+        }
+        return match;
+      }
+      if (named === 'lt') return '<';
+      if (named === 'gt') return '>';
+      if (named === 'quot') return '"';
+      if (named === 'apos') return "'";
+      if (named === 'amp') return '&';
+      return match;
+    }
+  );
 }
 
 /**
@@ -510,25 +535,39 @@ export function scanXmlEmbeddedRegions(xmlText, basePath = '$') {
     while (firstNonWs < len && /\s/.test(xmlText[firstNonWs])) firstNonWs++;
 
     if (xmlText.startsWith('<![CDATA[', firstNonWs)) {
-      const cdataStart = firstNonWs + 9;
-      const cdataEnd = xmlText.indexOf(']]>', cdataStart);
-      if (cdataEnd >= 0) {
-        let afterCdata = cdataEnd + 3;
+      const firstContentStart = firstNonWs + 9;
+      let cursor = firstNonWs;
+      let lastContentEnd = -1;
+      let logicalValue = '';
+      let validCdata = true;
+      while (xmlText.startsWith('<![CDATA[', cursor)) {
+        const segStart = cursor + 9;
+        const segEnd = xmlText.indexOf(']]>', segStart);
+        if (segEnd < 0) {
+          validCdata = false;
+          break;
+        }
+        logicalValue += xmlText.slice(segStart, segEnd);
+        lastContentEnd = segEnd;
+        cursor = segEnd + 3;
+      }
+      if (validCdata && lastContentEnd >= firstContentStart) {
+        let afterCdata = cursor;
         while (afterCdata < len && /\s/.test(xmlText[afterCdata])) afterCdata++;
         const closePrefix = `</${tagName}`;
         if (xmlText.startsWith(closePrefix, afterCdata)) {
           let closePos = afterCdata + closePrefix.length;
           while (closePos < len && /\s/.test(xmlText[closePos])) closePos++;
           if (closePos < len && xmlText[closePos] === '>') {
-            const cdataBody = xmlText.slice(cdataStart, cdataEnd);
+            const rawSpanValue = xmlText.slice(firstContentStart, lastContentEnd);
             regions.push({
               tagName,
               path: `${basePath}/${tagName}[cdata()]`,
               key: tagName,
               encoding: 'XML_CDATA',
-              span: { start: cdataStart, end: cdataEnd },
-              rawValue: cdataBody,
-              unescapedValue: cdataBody
+              span: { start: firstContentStart, end: lastContentEnd },
+              rawValue: rawSpanValue,
+              unescapedValue: logicalValue
             });
             i = closePos + 1;
             continue;
@@ -537,7 +576,7 @@ export function scanXmlEmbeddedRegions(xmlText, basePath = '$') {
       }
     }
 
-    // Check leaf element text containing entity-escaped markup (&lt;...&gt;)
+    // Check leaf element text containing entity-escaped markup (&lt;...&gt; or numeric &#60;/&#x3C;)
     const nextLt = xmlText.indexOf('<', bodyStart);
     if (nextLt > bodyStart) {
       const closePrefix = `</${tagName}`;
@@ -546,7 +585,9 @@ export function scanXmlEmbeddedRegions(xmlText, basePath = '$') {
         while (closePos < len && /\s/.test(xmlText[closePos])) closePos++;
         if (closePos < len && xmlText[closePos] === '>') {
           const inner = xmlText.slice(bodyStart, nextLt);
-          if (inner.includes('&lt;') && inner.includes('&gt;')) {
+          const hasEscapedLt = inner.includes('&lt;') || /&#(?:0*60|[xX]0*3[cC]);/.test(inner);
+          const hasEscapedGt = inner.includes('&gt;') || /&#(?:0*62|[xX]0*3[eE]);/.test(inner);
+          if (hasEscapedLt && hasEscapedGt) {
             const lead = inner.length - inner.trimStart().length;
             const trail = inner.length - inner.trimEnd().length;
             const spanStart = bodyStart + lead;
@@ -961,7 +1002,8 @@ function encodeNodeWireToken(wireText, node, isParentJson) {
     };
   }
   if (enc === 'XML_CDATA') {
-    return { wireStringVal: wireText, encodedToken: wireText };
+    const escapedCdata = wireText.replace(/]]>/g, ']]]]><![CDATA[>');
+    return { wireStringVal: escapedCdata, encodedToken: escapedCdata };
   }
   if (enc === 'XML_ENTITY_TEXT') {
     const escaped = escapeXmlEntities(wireText);
