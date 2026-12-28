@@ -42,13 +42,33 @@ export let CodeEditorController;
 /**
  * @typedef {{
  *   getValue: function(): string,
- *   setValue: function(string): void,
+ *   setValue: function(string, boolean=): void,
  *   setFormat: function(string): void,
  *   focus: function(): void,
  *   destroy: function(): void
  * }}
  */
 let EditorAdapter;
+
+/**
+ * @typedef {{
+ *   value: string,
+ *   start: number,
+ *   end: number
+ * }}
+ */
+let HistorySnapshot;
+
+/**
+ * @typedef {{
+ *   getCurrent: function(): !HistorySnapshot,
+ *   record: function(string, number, number, number=, number=): void,
+ *   undo: function(): ?HistorySnapshot,
+ *   redo: function(): ?HistorySnapshot,
+ *   reset: function(string): void
+ * }}
+ */
+let UndoHistory;
 
 /**
  * @typedef {{
@@ -146,6 +166,168 @@ export function setEditorEngine(engine) {
   }
   defaultEngine = engine;
   return defaultEngine;
+}
+
+/** @const {number} */
+const MAX_UNDO_HISTORY = 100;
+
+/**
+ * Creates a lightweight bounded undo/redo history stack (max 100 snapshots)
+ * storing text and selection offsets without deprecated `document.execCommand`.
+ *
+ * @param {string} initialValue
+ * @returns {!UndoHistory}
+ */
+function createUndoHistory(initialValue) {
+  /** @type {!Array<!HistorySnapshot>} */
+  let past = [];
+  /** @type {!Array<!HistorySnapshot>} */
+  let future = [];
+  /** @type {!HistorySnapshot} */
+  let current = { value: initialValue, start: 0, end: 0 };
+
+  return {
+    getCurrent: () => current,
+    record: (nextValue, nextStart, nextEnd, beforeStart, beforeEnd) => {
+      if (nextValue === current.value) {
+        current = { value: nextValue, start: nextStart, end: nextEnd };
+        return;
+      }
+      /** @type {!HistorySnapshot} */
+      const prevSnap = {
+        value: current.value,
+        start: beforeStart !== undefined ? beforeStart : current.start,
+        end: beforeEnd !== undefined ? beforeEnd : current.end
+      };
+      past.push(prevSnap);
+      if (past.length > MAX_UNDO_HISTORY) {
+        past.shift();
+      }
+      current = { value: nextValue, start: nextStart, end: nextEnd };
+      future = [];
+    },
+    undo: () => {
+      if (past.length === 0) return null;
+      future.push(current);
+      if (future.length > MAX_UNDO_HISTORY) {
+        future.shift();
+      }
+      current = /** @type {!HistorySnapshot} */ (past.pop());
+      return current;
+    },
+    redo: () => {
+      if (future.length === 0) return null;
+      past.push(current);
+      if (past.length > MAX_UNDO_HISTORY) {
+        past.shift();
+      }
+      current = /** @type {!HistorySnapshot} */ (future.pop());
+      return current;
+    },
+    reset: (val) => {
+      past = [];
+      future = [];
+      current = { value: val, start: 0, end: 0 };
+    }
+  };
+}
+
+/** @returns {void} */
+function ensureDualLayerStylesInjected() {
+  if (typeof document === 'undefined' || !document.head) return;
+  if (document.getElementById('wm-dual-layer-styles')) return;
+
+  const styleEl = document.createElement('style');
+  styleEl.id = 'wm-dual-layer-styles';
+  styleEl.textContent = `
+    .dual-layer-editor-wrapper {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      flex: 1 1 0%;
+      min-height: 120px;
+      display: flex;
+      flex-direction: column;
+      box-sizing: border-box;
+      overflow: hidden;
+      background: var(--bg-code, #0b1120);
+      border: 1px solid var(--border-color, #334155);
+      border-radius: 6px;
+    }
+    .dual-layer-backdrop,
+    .dual-layer-input {
+      position: absolute !important;
+      inset: 0 !important;
+      width: 100% !important;
+      height: 100% !important;
+      margin: 0 !important;
+      padding: 12px 14px !important;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace !important;
+      font-size: 0.85rem !important;
+      line-height: 1.5 !important;
+      letter-spacing: normal !important;
+      tab-size: 2 !important;
+      white-space: pre !important;
+      word-break: normal !important;
+      overflow-wrap: normal !important;
+      box-sizing: border-box !important;
+      border: none !important;
+    }
+    .dual-layer-backdrop {
+      pointer-events: none !important;
+      overflow: hidden !important;
+      background: transparent !important;
+      color: var(--text-color, #e2e8f0);
+      z-index: 1;
+    }
+    .dual-layer-backdrop code {
+      font-family: inherit !important;
+      font-size: inherit !important;
+      line-height: inherit !important;
+      letter-spacing: inherit !important;
+      white-space: inherit !important;
+      word-break: inherit !important;
+      overflow-wrap: inherit !important;
+      box-sizing: border-box !important;
+      background: transparent !important;
+      padding: 0 !important;
+    }
+    .dual-layer-input {
+      z-index: 2;
+      resize: none !important;
+      outline: none !important;
+      overflow: auto !important;
+    }
+    .dual-layer-editor-wrapper.mode-rich .dual-layer-input,
+    .dual-layer-editor-wrapper.mode-raw .dual-layer-input {
+      background: transparent !important;
+      color: transparent !important;
+      -webkit-text-fill-color: transparent !important;
+      caret-color: var(--text-color, #f8fafc) !important;
+    }
+    .dual-layer-editor-wrapper.mode-rich .dual-layer-input::selection,
+    .dual-layer-editor-wrapper.mode-raw .dual-layer-input::selection {
+      background: rgba(56, 189, 248, 0.35) !important;
+      color: transparent !important;
+      -webkit-text-fill-color: transparent !important;
+    }
+    .dual-layer-editor-wrapper.mode-rich .dual-layer-backdrop,
+    .dual-layer-editor-wrapper.mode-raw .dual-layer-backdrop {
+      display: block !important;
+    }
+    .dual-layer-editor-wrapper.mode-plain .dual-layer-input,
+    .dual-layer-editor-wrapper.mode-degraded .dual-layer-input {
+      background: var(--bg-code, #0b1120) !important;
+      color: var(--text-color, #f8fafc) !important;
+      -webkit-text-fill-color: initial !important;
+      caret-color: var(--text-color, #f8fafc) !important;
+    }
+    .dual-layer-editor-wrapper.mode-plain .dual-layer-backdrop,
+    .dual-layer-editor-wrapper.mode-degraded .dual-layer-backdrop {
+      display: none !important;
+    }
+  `;
+  document.head.appendChild(styleEl);
 }
 
 /** @returns {void} */
@@ -256,14 +438,16 @@ function syncGlobalCssHighlights() {
 }
 
 /**
+ * Computes a line-aligned indentation or outdentation edit patch for Tab / Shift+Tab.
+ *
  * @param {string} text
  * @param {number} selStart
  * @param {number} selEnd
  * @param {boolean} isShift
  * @returns {!TextEditPatch}
  */
-function computeIndentEdit(text, selStart, selEnd, isShift) {
-  const blockStart = text.lastIndexOf('\n', Math.max(0, selStart - 1)) + 1;
+export function computeIndentEdit(text, selStart, selEnd, isShift) {
+  const blockStart = selStart === 0 ? 0 : text.lastIndexOf('\n', selStart - 1) + 1;
   const rawBlockEnd = text.indexOf('\n', selEnd);
   const blockEnd = rawBlockEnd < 0 ? text.length : rawBlockEnd;
   const block = text.slice(blockStart, blockEnd);
@@ -298,7 +482,7 @@ function computeIndentEdit(text, selStart, selEnd, isShift) {
  * @returns {!TextEditPatch}
  */
 function computeEnterEdit(text, selStart, selEnd) {
-  const lineStart = text.lastIndexOf('\n', Math.max(0, selStart - 1)) + 1;
+  const lineStart = selStart === 0 ? 0 : text.lastIndexOf('\n', selStart - 1) + 1;
   const linePrefix = text.slice(lineStart, selStart);
   const indentMatch = linePrefix.match(/^[ ]*/);
   const baseIndent = indentMatch ? indentMatch[0] : '';
@@ -359,6 +543,9 @@ function createHighlightApiAdapter(containerEl, initialValue, initialFormat, rea
 
   let format = initialFormat;
   let lastLineCount = -1;
+  let isComposing = false;
+  /** @type {!UndoHistory} */
+  const history = createUndoHistory(initialValue);
 
   /**
    * @param {string} val
@@ -438,33 +625,86 @@ function createHighlightApiAdapter(containerEl, initialValue, initialFormat, rea
   }
 
   /**
+   * Computes the plain-text character offset of a DOM boundary `(targetNode, targetOffset)`
+   * inside `preEl`, matching `extractPlainText` newline rules so normalization preserves caret position.
+   *
    * @param {?Node} targetNode
    * @param {number} targetOffset
    * @returns {number}
    */
   function resolveOffsetFromDom(targetNode, targetOffset) {
-    if (targetNode === textNode) {
+    if (targetNode === textNode && preEl.childNodes.length === 1 && preEl.firstChild === textNode) {
       return Math.min(textNode.length, Math.max(0, targetOffset));
     }
-    if (targetNode === preEl) {
-      return targetOffset === 0 ? 0 : textNode.length;
+    let acc = '';
+    let found = false;
+
+    /**
+     * @param {!Node} node
+     * @returns {void}
+     */
+    function walk(node) {
+      if (found) return;
+      if (node === targetNode) {
+        if (node.nodeType === 3) {
+          const data = /** @type {!Text} */ (node).data;
+          acc += data.slice(0, Math.min(data.length, Math.max(0, targetOffset)));
+          found = true;
+          return;
+        }
+        const limit = Math.min(node.childNodes.length, Math.max(0, targetOffset));
+        for (let i = 0; i < limit; i++) {
+          const child = node.childNodes[i];
+          if (child.nodeName === 'DIV' && acc.length > 0 && !acc.endsWith('\n')) {
+            acc += '\n';
+          }
+          acc += extractPlainText(child);
+        }
+        found = true;
+        return;
+      }
+
+      if (node.nodeType === 3) {
+        acc += /** @type {!Text} */ (node).data;
+        return;
+      }
+      if (node.nodeName === 'BR') {
+        acc += '\n';
+        return;
+      }
+      for (let i = 0; i < node.childNodes.length; i++) {
+        if (found) return;
+        const child = node.childNodes[i];
+        if (child.nodeName === 'DIV' && acc.length > 0 && !acc.endsWith('\n')) {
+          acc += '\n';
+        }
+        walk(child);
+      }
     }
-    return textNode.length;
+
+    walk(preEl);
+    return found ? acc.length : textNode.length;
   }
 
-  /** @returns {!SelectionOffsets} */
-  function getSelectionOffsets() {
+  /** @returns {?SelectionOffsets} */
+  function getActiveSelectionOffsets() {
     const sel = typeof window !== 'undefined' && window.getSelection ? window.getSelection() : null;
     if (!sel || sel.rangeCount === 0) {
-      return { start: textNode.length, end: textNode.length };
+      return null;
     }
     const range = sel.getRangeAt(0);
     if (!preEl.contains(range.startContainer) || !preEl.contains(range.endContainer)) {
-      return { start: textNode.length, end: textNode.length };
+      return null;
     }
     const start = resolveOffsetFromDom(range.startContainer, range.startOffset);
     const end = resolveOffsetFromDom(range.endContainer, range.endOffset);
     return start <= end ? { start, end } : { start: end, end: start };
+  }
+
+  /** @returns {!SelectionOffsets} */
+  function getSelectionOffsets() {
+    const active = getActiveSelectionOffsets();
+    return active || { start: textNode.length, end: textNode.length };
   }
 
   /**
@@ -487,14 +727,33 @@ function createHighlightApiAdapter(containerEl, initialValue, initialFormat, rea
 
   /** @returns {void} */
   function normalizeTextNode() {
+    if (isComposing) return;
     if (preEl.childNodes.length === 1 && preEl.firstChild && preEl.firstChild.nodeType === 3) {
       textNode = /** @type {!Text} */ (preEl.firstChild);
       return;
     }
+    const savedOffsets = getActiveSelectionOffsets();
     const plain = extractPlainText(preEl);
     textNode = document.createTextNode(plain);
     preEl.replaceChildren(textNode);
-    setSelectionOffsets(plain.length, plain.length);
+    if (savedOffsets) {
+      setSelectionOffsets(savedOffsets.start, savedOffsets.end);
+    }
+  }
+
+  /**
+   * @param {!HistorySnapshot} snap
+   * @returns {void}
+   */
+  function applyHistorySnapshot(snap) {
+    textNode.data = snap.value;
+    if (preEl.childNodes.length !== 1 || preEl.firstChild !== textNode) {
+      preEl.replaceChildren(textNode);
+    }
+    setSelectionOffsets(snap.start, snap.end);
+    updateGutter(snap.value);
+    updateHighlights(snap.value);
+    hooks.onValueChanged(snap.value);
   }
 
   /**
@@ -503,11 +762,14 @@ function createHighlightApiAdapter(containerEl, initialValue, initialFormat, rea
    * @param {string} replacement
    * @param {number} nextStart
    * @param {number} nextEnd
+   * @param {number=} beforeStart
+   * @param {number=} beforeEnd
    * @returns {void}
    */
-  function spliceEdit(start, end, replacement, nextStart, nextEnd) {
+  function spliceEdit(start, end, replacement, nextStart, nextEnd, beforeStart, beforeEnd) {
     const prev = textNode.data;
     const next = prev.slice(0, start) + replacement + prev.slice(end);
+    history.record(next, nextStart, nextEnd, beforeStart !== undefined ? beforeStart : start, beforeEnd !== undefined ? beforeEnd : end);
     textNode.data = next;
     setSelectionOffsets(nextStart, nextEnd);
     updateGutter(next);
@@ -521,9 +783,29 @@ function createHighlightApiAdapter(containerEl, initialValue, initialFormat, rea
   };
 
   /** @returns {void} */
-  const onInput = () => {
+  const onCompositionStart = () => {
+    isComposing = true;
+  };
+
+  /** @returns {void} */
+  const onCompositionEnd = () => {
+    isComposing = false;
     normalizeTextNode();
     const val = textNode.data;
+    const sel = getSelectionOffsets();
+    history.record(val, sel.start, sel.end);
+    updateGutter(val);
+    updateHighlights(val);
+    hooks.onValueChanged(val);
+  };
+
+  /** @returns {void} */
+  const onInput = () => {
+    if (isComposing) return;
+    normalizeTextNode();
+    const val = textNode.data;
+    const sel = getSelectionOffsets();
+    history.record(val, sel.start, sel.end);
     updateGutter(val);
     updateHighlights(val);
     hooks.onValueChanged(val);
@@ -532,21 +814,36 @@ function createHighlightApiAdapter(containerEl, initialValue, initialFormat, rea
   /** @param {!Event} evt */
   const onKeyDown = (evt) => {
     const e = /** @type {!KeyboardEvent} */ (evt);
-    if ((e.ctrlKey || e.metaKey) && (e.key === 's' || e.key === 'S')) {
+    const keyLower = e.key.toLowerCase();
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && keyLower === 's') {
       e.preventDefault();
       hooks.onSaveShortcut(textNode.data);
       return;
     }
     if (readOnly) return;
 
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && keyLower === 'z' && !e.shiftKey) {
+      e.preventDefault();
+      const snap = history.undo();
+      if (snap) applyHistorySnapshot(snap);
+      return;
+    }
+
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && ((keyLower === 'z' && e.shiftKey) || (keyLower === 'y' && !e.shiftKey))) {
+      e.preventDefault();
+      const snap = history.redo();
+      if (snap) applyHistorySnapshot(snap);
+      return;
+    }
+
     if (e.key === 'Tab') {
       e.preventDefault();
       const { start, end } = getSelectionOffsets();
       if (!e.shiftKey && start === end) {
-        spliceEdit(start, end, '  ', start + 2, start + 2);
+        spliceEdit(start, end, '  ', start + 2, start + 2, start, end);
       } else {
         const edit = computeIndentEdit(textNode.data, start, end, e.shiftKey);
-        spliceEdit(edit.start, edit.end, edit.replacement, edit.nextStart, edit.nextEnd);
+        spliceEdit(edit.start, edit.end, edit.replacement, edit.nextStart, edit.nextEnd, start, end);
       }
       return;
     }
@@ -555,7 +852,7 @@ function createHighlightApiAdapter(containerEl, initialValue, initialFormat, rea
       e.preventDefault();
       const { start, end } = getSelectionOffsets();
       const edit = computeEnterEdit(textNode.data, start, end);
-      spliceEdit(edit.start, edit.end, edit.replacement, edit.nextStart, edit.nextEnd);
+      spliceEdit(edit.start, edit.end, edit.replacement, edit.nextStart, edit.nextEnd, start, end);
     }
   };
 
@@ -584,6 +881,8 @@ function createHighlightApiAdapter(containerEl, initialValue, initialFormat, rea
   };
 
   preEl.addEventListener('scroll', onScroll);
+  preEl.addEventListener('compositionstart', onCompositionStart);
+  preEl.addEventListener('compositionend', onCompositionEnd);
   preEl.addEventListener('input', onInput);
   preEl.addEventListener('keydown', onKeyDown);
   preEl.addEventListener('paste', onPaste);
@@ -594,7 +893,13 @@ function createHighlightApiAdapter(containerEl, initialValue, initialFormat, rea
 
   return {
     getValue: () => textNode.data,
-    setValue: (val) => {
+    setValue: (val, recordHistory = false) => {
+      if (recordHistory) {
+        const sel = getSelectionOffsets();
+        history.record(val, val.length, val.length, sel.start, sel.end);
+      } else {
+        history.reset(val);
+      }
       textNode.data = val;
       if (preEl.childNodes.length !== 1 || preEl.firstChild !== textNode) {
         preEl.replaceChildren(textNode);
@@ -615,6 +920,8 @@ function createHighlightApiAdapter(containerEl, initialValue, initialFormat, rea
     },
     destroy: () => {
       preEl.removeEventListener('scroll', onScroll);
+      preEl.removeEventListener('compositionstart', onCompositionStart);
+      preEl.removeEventListener('compositionend', onCompositionEnd);
       preEl.removeEventListener('input', onInput);
       preEl.removeEventListener('keydown', onKeyDown);
       preEl.removeEventListener('paste', onPaste);
@@ -634,6 +941,7 @@ function createHighlightApiAdapter(containerEl, initialValue, initialFormat, rea
  * @returns {!EditorAdapter}
  */
 function createLegacyDualLayerAdapter(containerEl, initialValue, initialFormat, readOnly, hooks) {
+  ensureDualLayerStylesInjected();
   const wrapper = document.createElement('div');
   wrapper.className = 'dual-layer-editor-wrapper mode-rich';
 
@@ -658,6 +966,8 @@ function createLegacyDualLayerAdapter(containerEl, initialValue, initialFormat, 
   containerEl.replaceChildren(wrapper);
 
   let format = initialFormat;
+  /** @type {!UndoHistory} */
+  const history = createUndoHistory(initialValue);
 
   /** @returns {void} */
   function syncScroll() {
@@ -682,16 +992,30 @@ function createLegacyDualLayerAdapter(containerEl, initialValue, initialFormat, 
   }
 
   /**
+   * @param {!HistorySnapshot} snap
+   * @returns {void}
+   */
+  function applyHistorySnapshot(snap) {
+    textarea.value = snap.value;
+    textarea.setSelectionRange(snap.start, snap.end);
+    updateBackdrop();
+    hooks.onValueChanged(snap.value);
+  }
+
+  /**
    * @param {number} start
    * @param {number} end
    * @param {string} replacement
    * @param {number} nextStart
    * @param {number} nextEnd
+   * @param {number=} beforeStart
+   * @param {number=} beforeEnd
    * @returns {void}
    */
-  function applyTextareaEdit(start, end, replacement, nextStart, nextEnd) {
+  function applyTextareaEdit(start, end, replacement, nextStart, nextEnd, beforeStart, beforeEnd) {
     const prev = textarea.value;
     const next = prev.slice(0, start) + replacement + prev.slice(end);
+    history.record(next, nextStart, nextEnd, beforeStart !== undefined ? beforeStart : start, beforeEnd !== undefined ? beforeEnd : end);
     textarea.value = next;
     textarea.setSelectionRange(nextStart, nextEnd);
     updateBackdrop();
@@ -700,29 +1024,48 @@ function createLegacyDualLayerAdapter(containerEl, initialValue, initialFormat, 
 
   /** @returns {void} */
   const onInput = () => {
+    const val = textarea.value;
+    const start = textarea.selectionStart ?? val.length;
+    const end = textarea.selectionEnd ?? val.length;
+    history.record(val, start, end);
     updateBackdrop();
-    hooks.onValueChanged(textarea.value);
+    hooks.onValueChanged(val);
   };
 
   /** @param {!Event} evt */
   const onKeyDown = (evt) => {
     const e = /** @type {!KeyboardEvent} */ (evt);
-    if ((e.ctrlKey || e.metaKey) && (e.key === 's' || e.key === 'S')) {
+    const keyLower = e.key.toLowerCase();
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && keyLower === 's') {
       e.preventDefault();
       hooks.onSaveShortcut(textarea.value);
       return;
     }
     if (readOnly) return;
 
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && keyLower === 'z' && !e.shiftKey) {
+      e.preventDefault();
+      const snap = history.undo();
+      if (snap) applyHistorySnapshot(snap);
+      return;
+    }
+
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && ((keyLower === 'z' && e.shiftKey) || (keyLower === 'y' && !e.shiftKey))) {
+      e.preventDefault();
+      const snap = history.redo();
+      if (snap) applyHistorySnapshot(snap);
+      return;
+    }
+
     if (e.key === 'Tab') {
       e.preventDefault();
       const start = textarea.selectionStart ?? textarea.value.length;
       const end = textarea.selectionEnd ?? textarea.value.length;
       if (!e.shiftKey && start === end) {
-        applyTextareaEdit(start, end, '  ', start + 2, start + 2);
+        applyTextareaEdit(start, end, '  ', start + 2, start + 2, start, end);
       } else {
         const edit = computeIndentEdit(textarea.value, start, end, e.shiftKey);
-        applyTextareaEdit(edit.start, edit.end, edit.replacement, edit.nextStart, edit.nextEnd);
+        applyTextareaEdit(edit.start, edit.end, edit.replacement, edit.nextStart, edit.nextEnd, start, end);
       }
       return;
     }
@@ -732,7 +1075,7 @@ function createLegacyDualLayerAdapter(containerEl, initialValue, initialFormat, 
       const start = textarea.selectionStart ?? textarea.value.length;
       const end = textarea.selectionEnd ?? textarea.value.length;
       const edit = computeEnterEdit(textarea.value, start, end);
-      applyTextareaEdit(edit.start, edit.end, edit.replacement, edit.nextStart, edit.nextEnd);
+      applyTextareaEdit(edit.start, edit.end, edit.replacement, edit.nextStart, edit.nextEnd, start, end);
     }
   };
 
@@ -744,7 +1087,14 @@ function createLegacyDualLayerAdapter(containerEl, initialValue, initialFormat, 
 
   return {
     getValue: () => textarea.value,
-    setValue: (val) => {
+    setValue: (val, recordHistory = false) => {
+      if (recordHistory) {
+        const s = textarea.selectionStart ?? textarea.value.length;
+        const e = textarea.selectionEnd ?? textarea.value.length;
+        history.record(val, val.length, val.length, s, e);
+      } else {
+        history.reset(val);
+      }
       textarea.value = val;
       updateBackdrop();
     },
@@ -846,7 +1196,7 @@ export function mountCodeEditor(containerEl, options = {}) {
       const latest = adapter.getValue();
       const formatted = formatPayload(latest);
       currentValue = formatted;
-      adapter.setValue(formatted);
+      adapter.setValue(formatted, true);
       if (formatted !== latest && typeof onChange === 'function') {
         onChange(formatted);
       }
@@ -865,7 +1215,7 @@ export function mountCodeEditor(containerEl, options = {}) {
         compacted = minifyXml(latest);
       }
       currentValue = compacted;
-      adapter.setValue(compacted);
+      adapter.setValue(compacted, true);
       if (compacted !== latest && typeof onChange === 'function') {
         onChange(compacted);
       }

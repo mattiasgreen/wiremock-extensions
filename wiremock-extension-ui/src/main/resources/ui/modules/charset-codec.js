@@ -198,29 +198,38 @@ export function encodeStringToBytes(str, charset = 'UTF-8') {
     return out;
   }
   if (norm === 'US-ASCII') {
-    const out = new Uint8Array(input.length);
-    for (let i = 0; i < input.length; i++) {
-      const code = input.charCodeAt(i);
-      out[i] = code <= 0x7F ? code : 0x3F;
+    /** @type {!Array<number>} */
+    const bytes = [];
+    for (let i = 0; i < input.length; ) {
+      const cp = input.codePointAt(i);
+      if (cp === undefined) break;
+      bytes.push(cp <= 0x7F ? cp : 0x3F);
+      i += cp > 0xFFFF ? 2 : 1;
     }
-    return out;
+    return Uint8Array.from(bytes);
   }
   if (norm === 'ISO-8859-1') {
-    const out = new Uint8Array(input.length);
-    for (let i = 0; i < input.length; i++) {
-      const code = input.charCodeAt(i);
-      out[i] = code <= 0xFF ? code : 0x3F;
+    /** @type {!Array<number>} */
+    const bytes = [];
+    for (let i = 0; i < input.length; ) {
+      const cp = input.codePointAt(i);
+      if (cp === undefined) break;
+      bytes.push(cp <= 0xFF ? cp : 0x3F);
+      i += cp > 0xFFFF ? 2 : 1;
     }
-    return out;
+    return Uint8Array.from(bytes);
   }
   const encodeMap = getSingleByteEncodeMap(norm);
-  const out = new Uint8Array(input.length);
-  for (let i = 0; i < input.length; i++) {
-    const code = input.charCodeAt(i);
-    const mapped = encodeMap.get(code);
-    out[i] = mapped !== undefined ? mapped : (code <= 0xFF ? code : 0x3F);
+  /** @type {!Array<number>} */
+  const bytes = [];
+  for (let i = 0; i < input.length; ) {
+    const cp = input.codePointAt(i);
+    if (cp === undefined) break;
+    const mapped = encodeMap.get(cp);
+    bytes.push(mapped !== undefined ? mapped : (cp <= 0xFF ? cp : 0x3F));
+    i += cp > 0xFFFF ? 2 : 1;
   }
-  return out;
+  return Uint8Array.from(bytes);
 }
 
 /**

@@ -61,6 +61,41 @@ class ContractRulesTest {
     }
 
     @Test
+    void polyglotLibraryModulesHaveZeroWireMockImports() throws IOException {
+        Path modulesDir =
+                Path.of("src/main/resources/ui/modules").toAbsolutePath().normalize();
+        Set<String> standaloneLibraryModules = Set.of(
+                "core/html-escape.js",
+                "charset-codec.js",
+                "pseudo-json.js",
+                "highlighter.js",
+                "polyglot-ast.js",
+                "polyglot-viewer.js",
+                "code-editor.js",
+                "core/workspace-state.js");
+
+        List<String> violations = new ArrayList<>();
+        for (String relPath : standaloneLibraryModules) {
+            Path jsFile = modulesDir.resolve(relPath).normalize();
+            assertThat(Files.isRegularFile(jsFile))
+                    .as("Standalone polyglot module must exist: " + relPath)
+                    .isTrue();
+            String code = stripJsComments(Files.readString(jsFile, StandardCharsets.UTF_8));
+            Matcher m = ES_IMPORT_PATTERN.matcher(code);
+            while (m.find()) {
+                Path target = jsFile.getParent().resolve(m.group(1)).normalize();
+                String targetRel = modulesDir.relativize(target).toString().replace('\\', '/');
+                if (!standaloneLibraryModules.contains(targetRel)) {
+                    violations.add(relPath + " imports WireMock-coupled module: " + targetRel);
+                }
+            }
+        }
+        assertThat(violations)
+                .as("Standalone polyglot library modules must never import WireMock-specific modules")
+                .isEmpty();
+    }
+
+    @Test
     void webJsNeverUsesBlockingAlertOrConfirm() throws IOException {
         Path uiRoot = Path.of("src/main/resources/ui");
         List<String> violations = new ArrayList<>();

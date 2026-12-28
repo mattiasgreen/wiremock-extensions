@@ -276,21 +276,7 @@ export const elements = {
   btnWorkspaceApplySection: document.getElementById('btn-workspace-apply-section')
 };
 
-/**
- * Escapes HTML special characters for safe innerHTML injection.
- *
- * @param {*} str
- * @returns {string}
- */
-export function escapeHtml(str) {
-  if (str === null || str === undefined) return '';
-  return String(str)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#039;');
-}
+export { escapeHtml } from './core/html-escape.js';
 
 /**
  * Formats byte count into human-readable string (B, KB, MB).
