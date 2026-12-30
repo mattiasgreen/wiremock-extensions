@@ -4498,4 +4498,540 @@ public class UiModuleUnitTest {
         assertThat(r.get("saveEnabledAfterReject")).isEqualTo(true);
         assertThat(r.get("closedAfterCommitOk")).isEqualTo(true);
     }
+
+    @Test
+    @DisplayName(
+            "Polyglot property-based fuzzer: 1,000 structured multi-layer round-trip seeds + 250 adversarial chaos seeds")
+    void testPolyglotPropertyBasedFuzzer1000Seeds() {
+        String script =
+                """
+            async () => {
+                const {
+                    discoverEmbeddedPayloads,
+                    applyNestedPathEdit,
+                    spliceEmbeddedPayloadEdit,
+                    buildPolyglotSegments,
+                    escapeXmlEntities
+                } = await import('./modules/polyglot-ast.js');
+                const {
+                    encodeToBase64,
+                    decodeBase64WithCharset
+                } = await import('./modules/charset-codec.js');
+                const {
+                    formatPayload,
+                    formatXml,
+                    minifyXml,
+                    validatePayload
+                } = await import('./modules/highlighter.js');
+                const { parsePseudoJson } = await import('./modules/pseudo-json.js');
+
+                const MASTER_SEED = 0x5EED1234;
+                const STRUCTURED_COUNT = 1000;
+                const ADVERSARIAL_COUNT = 250;
+
+                function createPrng(seed) {
+                    let a = seed >>> 0;
+                    return function next() {
+                        a = (a + 0x6D2B79F5) >>> 0;
+                        let t = Math.imul(a ^ (a >>> 15), 1 | a);
+                        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+                        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+                    };
+                }
+
+                function randInt(rng, min, max) {
+                    return min + Math.floor(rng() * (max - min + 1));
+                }
+
+                function pick(rng, arr) {
+                    return arr[Math.floor(rng() * arr.length)];
+                }
+
+                const CHARSET_TOKENS = {
+                    'UTF-8': ['日本語', '🚀🔥', 'café naïve', 'Привет', '€100 — ™', 'αβγ', '中文测试'],
+                    'ISO-8859-1': ['åäöÅÄÖ', 'café naïve', 'über ñ', '£50 ©', 'résumé'],
+                    'WINDOWS-1252': ['€100', 'café — ™', '“quoted”', '• item', 'résumé'],
+                    'KOI8-R': ['Привет', 'Мир', 'Тест 42', 'Данные', 'Ответ'],
+                    'US-ASCII': ['alpha', 'beta_42', 'gamma-99', 'delta']
+                };
+
+                const SPECIAL_JSON_KEYS = ['msg', 'note', 'data', 'a.b', "k'q", 'sp key', 'v-1'];
+                const WIRE_STYLES = ['compact', 'multiline', 'auto'];
+
+                function genTrickyString(rng, charset, inXmlText) {
+                    const csPool = CHARSET_TOKENS[charset] || CHARSET_TOKENS['US-ASCII'];
+                    const parts = ['v:' + randInt(rng, 1, 999)];
+                    const count = randInt(rng, 2, 4);
+                    for (let i = 0; i < count; i++) {
+                        const r = rng();
+                        if (r < 0.25) {
+                            parts.push(pick(rng, csPool));
+                        } else if (r < 0.40) {
+                            parts.push('say "hi" \\'ok\\'');
+                        } else if (r < 0.55) {
+                            parts.push('C:\\\\temp\\\\dir\\\\f');
+                        } else if (r < 0.68) {
+                            parts.push(rng() < 0.5 ? 'ln1\\nln2' : 'cr1\\r\\ncr2');
+                        } else if (r < 0.78) {
+                            parts.push('col1\\tcol2');
+                        } else if (r < 0.88) {
+                            parts.push('a]]>b]]>c');
+                        } else if (inXmlText) {
+                            parts.push('x < y & z > 0');
+                        } else {
+                            parts.push('&lt;v&gt; &amp; &#60; &#x3E;');
+                        }
+                    }
+                    return parts.join(' ');
+                }
+
+                function genLeaf(rng, format, effectiveCharset, prologCharset) {
+                    const pretty = rng() < 0.5;
+                    if (format === 'json') {
+                        const obj = {};
+                        const fieldCount = randInt(rng, 2, 4);
+                        for (let i = 0; i < fieldCount; i++) {
+                            const key = pick(rng, SPECIAL_JSON_KEYS) + '_' + i;
+                            obj[key] = genTrickyString(rng, effectiveCharset, false);
+                        }
+                        obj.num = randInt(rng, -500, 5000);
+                        obj.flag = rng() < 0.5;
+                        obj.arr = [genTrickyString(rng, effectiveCharset, false), null, true];
+                        if (prologCharset === 'ISO-8859-1') {
+                            obj._csMarker = 'å' + randInt(rng, 10, 99);
+                        } else if (prologCharset === 'WINDOWS-1252') {
+                            obj._csMarker = '€' + randInt(rng, 10, 99);
+                        }
+                        return pretty ? JSON.stringify(obj, null, 2) : JSON.stringify(obj);
+                    }
+
+                    // XML leaf
+                    const useSingleQuoteProlog = rng() < 0.3;
+                    const prolog = prologCharset
+                        ? (useSingleQuoteProlog
+                            ? "<?xml version='1.0' encoding='" + prologCharset + "'?>"
+                            : '<?xml version="1.0" encoding="' + prologCharset + '"?>')
+                        : '';
+                    const nl = pretty ? '\\n' : '';
+                    const ind = pretty ? '  ' : '';
+                    const itemCount = randInt(rng, 2, 3);
+                    const children = [];
+                    for (let i = 0; i < itemCount; i++) {
+                        const rawVal = genTrickyString(rng, effectiveCharset, true);
+                        if (i === 0 && rng() < 0.35) {
+                            const cdataSafe = rawVal.replace(/]]>/g, ']]]]><![CDATA[>');
+                            children.push(ind + '<item' + i + ' cond="a>b"><![CDATA[' + cdataSafe + ']]></item' + i + '>');
+                        } else {
+                            let escaped = escapeXmlEntities(rawVal);
+                            if (rng() < 0.3) {
+                                escaped = escaped.replace(/&lt;/g, '&#60;').replace(/&gt;/g, '&#x3E;');
+                            }
+                            children.push(ind + '<item' + i + ' id="' + i + '">' + escaped + '</item' + i + '>');
+                        }
+                    }
+                    return prolog + (prolog && pretty ? '\\n' : '')
+                        + '<leafRoot ver="1" expr="x>y">' + nl
+                        + children.join(nl) + nl
+                        + '</leafRoot>';
+                }
+
+                function computeEffectiveCharset(layers) {
+                    const nonUtf8 = new Set();
+                    for (const l of layers) {
+                        if (l.kind === 'BASE64' && l.charset !== 'UTF-8') {
+                            nonUtf8.add(l.charset);
+                        }
+                    }
+                    if (nonUtf8.size === 0) return 'UTF-8';
+                    if (nonUtf8.size === 1) return Array.from(nonUtf8)[0];
+                    return 'US-ASCII';
+                }
+
+                function wrapLayer(rng, layer, childText, parentB64Charset, layerEffectiveCharset) {
+                    const pretty = rng() < 0.5;
+                    const d = layer.depth;
+                    const csToken = pick(rng, CHARSET_TOKENS[layerEffectiveCharset] || CHARSET_TOKENS['US-ASCII']);
+                    if (layer.kind === 'JSON_STRING' || layer.kind === 'BASE64') {
+                        const encodedChild = layer.kind === 'BASE64'
+                            ? encodeToBase64(childText, layer.charset)
+                            : childText;
+                        const obj = {};
+                        obj['sibBefore_' + d] = 'before-' + d + '-' + csToken;
+                        if (parentB64Charset === 'ISO-8859-1') {
+                            obj._cs = 'å' + d;
+                        } else if (parentB64Charset === 'WINDOWS-1252') {
+                            obj._cs = '€' + d;
+                        }
+                        if (layer.containerMode === 'subObject') {
+                            obj['grp_' + d] = { [layer.targetKey]: encodedChild, keep: d };
+                        } else if (layer.containerMode === 'array') {
+                            obj['arr_' + d] = ['pad-' + d, encodedChild, 'tail-' + d];
+                        } else {
+                            obj[layer.targetKey] = encodedChild;
+                        }
+                        obj['sibAfter_' + d] = 'after-' + d;
+                        return pretty ? JSON.stringify(obj, null, 2) : JSON.stringify(obj);
+                    }
+
+                    const prolog = parentB64Charset
+                        ? '<?xml version="1.0" encoding="' + parentB64Charset + '"?>'
+                        : '';
+                    const nl = pretty ? '\\n' : '';
+                    const ind = pretty ? '  ' : '';
+                    const tag = layer.targetKey;
+                    const innerPad = rng() < 0.35 ? (pretty ? '\\n    ' : '  ') : '';
+                    const innerTrail = innerPad ? (pretty ? '\\n' + ind : '  ') : '';
+                    let innerXml;
+                    if (layer.kind === 'XML_CDATA') {
+                        const safeCdata = childText.replace(/]]>/g, ']]]]><![CDATA[>');
+                        innerXml = innerPad + '<![CDATA[' + safeCdata + ']]>' + innerTrail;
+                    } else {
+                        let escaped = escapeXmlEntities(childText);
+                        if (rng() < 0.25) {
+                            escaped = escaped.replace('&lt;', '&#60;').replace('&gt;', '&#x3E;');
+                        }
+                        innerXml = innerPad + escaped + innerTrail;
+                    }
+                    return prolog + (prolog && pretty ? '\\n' : '')
+                        + '<wrap' + d + ' attr="a>b" idx="' + d + '">' + nl
+                        + ind + '<sibBefore>' + escapeXmlEntities('b' + d + '-' + csToken) + '</sibBefore>' + nl
+                        + ind + '<' + tag + ' cond="x>y">' + innerXml + '</' + tag + '>' + nl
+                        + ind + '<sibAfter flag="true">a' + d + '</sibAfter>' + nl
+                        + '</wrap' + d + '>';
+                }
+
+                function findChainByKeys(nodes, layers) {
+                    const chain = [];
+                    let currentNodes = nodes;
+                    for (let d = 0; d < layers.length; d++) {
+                        const expectedKey = layers[d].containerMode === 'array' ? '1' : layers[d].targetKey;
+                        const found = currentNodes.find((n) => n.key === expectedKey);
+                        if (!found) break;
+                        chain.push(found);
+                        currentNodes = found.children || [];
+                    }
+                    return chain;
+                }
+
+                function findChainByPaths(nodes, expectedPaths) {
+                    const chain = [];
+                    let currentNodes = nodes;
+                    for (let d = 0; d < expectedPaths.length; d++) {
+                        const found = currentNodes.find((n) => n.path === expectedPaths[d]);
+                        if (!found) break;
+                        chain.push(found);
+                        currentNodes = found.children || [];
+                    }
+                    return chain;
+                }
+
+                const startMs = performance.now();
+                let structuredPassed = 0;
+                const depthCounts = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
+                let firstFailure = null;
+
+                // === PART 1: 1,000 structured multi-layer round-trip seeds ===
+                for (let seedIdx = 0; seedIdx < STRUCTURED_COUNT; seedIdx++) {
+                    const seed = (MASTER_SEED ^ Math.imul(seedIdx + 1, 0x9E3779B1)) >>> 0;
+                    const rng = createPrng(seed);
+                    const depth = randInt(rng, 1, 5);
+                    depthCounts[depth]++;
+                    const leafFormat = pick(rng, ['json', 'xml']);
+
+                    // Build layers bottom-up so every parent/child encoding pair is valid
+                    const layers = new Array(depth);
+                    let childFmt = leafFormat;
+                    for (let d = depth - 1; d >= 0; d--) {
+                        const allowedKinds = childFmt === 'xml'
+                            ? ['JSON_STRING', 'BASE64', 'XML_CDATA', 'XML_ENTITY_TEXT']
+                            : ['JSON_STRING', 'BASE64', 'XML_CDATA'];
+                        const kind = pick(rng, allowedKinds);
+                        let charset = 'UTF-8';
+                        if (kind === 'BASE64') {
+                            const allowedCharsets = childFmt === 'xml'
+                                ? ['UTF-8', 'ISO-8859-1', 'WINDOWS-1252', 'KOI8-R']
+                                : ['UTF-8', 'ISO-8859-1', 'WINDOWS-1252'];
+                            charset = pick(rng, allowedCharsets);
+                        }
+                        const isJsonWrapper = kind === 'JSON_STRING' || kind === 'BASE64';
+                        const keyChoice = rng();
+                        const targetKey = isJsonWrapper
+                            ? (keyChoice < 0.2 ? 'pay.load_' + d : (keyChoice < 0.35 ? "k'q_" + d : 'payload_' + d))
+                            : 'node' + d;
+                        const cmRoll = rng();
+                        const containerMode = isJsonWrapper
+                            ? (cmRoll < 0.25 ? 'subObject' : (cmRoll < 0.45 ? 'array' : 'direct'))
+                            : 'direct';
+                        layers[d] = {
+                            depth: d,
+                            kind,
+                            charset,
+                            targetKey,
+                            containerMode
+                        };
+                        childFmt = isJsonWrapper ? 'json' : 'xml';
+                    }
+
+                    const effectiveCharset = computeEffectiveCharset(layers);
+                    const innermostLayer = layers[depth - 1];
+                    let leafPrologCharset = (innermostLayer.kind === 'BASE64' && innermostLayer.charset !== 'UTF-8')
+                        ? innermostLayer.charset
+                        : null;
+                    if (!leafPrologCharset && leafFormat === 'xml' && rng() < 0.4) {
+                        leafPrologCharset = innermostLayer.kind === 'BASE64'
+                            ? innermostLayer.charset
+                            : pick(rng, ['UTF-8', 'ISO-8859-1', 'WINDOWS-1252', 'KOI8-R']);
+                    }
+
+                    const initialLeaf = genLeaf(rng, leafFormat, effectiveCharset, leafPrologCharset);
+                    const newLeaf = genLeaf(rng, leafFormat, effectiveCharset, leafPrologCharset);
+                    const wireStyle = pick(rng, WIRE_STYLES);
+
+                    let doc = initialLeaf;
+                    for (let d = depth - 1; d >= 0; d--) {
+                        const parentB64Charset = (d > 0 && layers[d - 1].kind === 'BASE64' && layers[d - 1].charset !== 'UTF-8')
+                            ? layers[d - 1].charset
+                            : null;
+                        const enclosingEffective = computeEffectiveCharset(layers.slice(0, d));
+                        doc = wrapLayer(rng, layers[d], doc, parentB64Charset, enclosingEffective);
+                    }
+
+                    const fail = (reason, extra = {}) => {
+                        firstFailure = {
+                            phase: 'structured',
+                            seedIdx,
+                            seed: '0x' + seed.toString(16),
+                            depth,
+                            leafFormat,
+                            wireStyle,
+                            effectiveCharset,
+                            layerKinds: layers.map((l) => l.kind + (l.kind === 'BASE64' ? '(' + l.charset + ')' : '')),
+                            reason,
+                            docPreview: doc.slice(0, 600),
+                            editPreview: newLeaf.slice(0, 600),
+                            ...extra
+                        };
+                    };
+
+                    // Invariant 1: Discovery finds exact nested chain to leaf
+                    const discovered = discoverEmbeddedPayloads(doc, depth + 2);
+                    const chain = findChainByKeys(discovered, layers);
+                    if (chain.length !== depth) {
+                        fail('Invariant 1 (Discovery): expected depth ' + depth + ', got ' + chain.length, {
+                            discoveredKeys: discovered.map((n) => n.key + ':' + n.encoding)
+                        });
+                        break;
+                    }
+                    const leafNode = chain[depth - 1];
+                    if (leafNode.format !== leafFormat) {
+                        fail('Invariant 1 (Discovery): expected leaf format ' + leafFormat + ', got ' + leafNode.format);
+                        break;
+                    }
+
+                    // Invariant 2: Splice edit & re-discover exact leaf round-trip
+                    const spliced = depth === 1
+                        ? spliceEmbeddedPayloadEdit(doc, chain[0], newLeaf, { wireStyleOverride: wireStyle })
+                        : applyNestedPathEdit(doc, chain, newLeaf, { wireStyleOverride: wireStyle });
+
+                    const reDiscovered = discoverEmbeddedPayloads(spliced, depth + 2);
+                    const expectedPaths = chain.map((n) => n.path);
+                    const newChain = findChainByPaths(reDiscovered, expectedPaths);
+                    if (newChain.length !== depth) {
+                        fail('Invariant 2 (Re-Discovery): expected depth ' + depth + ', got ' + newChain.length, {
+                            expectedPaths,
+                            splicedPreview: spliced.slice(0, 600)
+                        });
+                        break;
+                    }
+
+                    const decodedLeaf = newChain[depth - 1].unescapedValue;
+                    const effectiveLeafStyle = wireStyle === 'auto' ? (leafNode.wireStyle || 'compact') : wireStyle;
+
+                    if (leafFormat === 'json') {
+                        let parsedActual;
+                        let parsedExpected;
+                        try {
+                            parsedActual = JSON.parse(decodedLeaf);
+                            parsedExpected = JSON.parse(newLeaf);
+                        } catch (e) {
+                            fail('Invariant 2 (JSON parse after splice): ' + e.message, {
+                                decodedPreview: decodedLeaf.slice(0, 600)
+                            });
+                            break;
+                        }
+                        if (JSON.stringify(parsedActual) !== JSON.stringify(parsedExpected)) {
+                            fail('Invariant 2 (JSON semantic mismatch)', {
+                                actual: JSON.stringify(parsedActual).slice(0, 400),
+                                expected: JSON.stringify(parsedExpected).slice(0, 400)
+                            });
+                            break;
+                        }
+                        if (effectiveLeafStyle === 'compact' && decodedLeaf !== JSON.stringify(parsedExpected)) {
+                            fail('Invariant 2 (JSON compact mismatch)', {
+                                decodedPreview: decodedLeaf.slice(0, 400)
+                            });
+                            break;
+                        }
+                        if (effectiveLeafStyle === 'multiline' && decodedLeaf !== newLeaf) {
+                            fail('Invariant 2 (JSON multiline exact mismatch)', {
+                                decodedPreview: decodedLeaf.slice(0, 400)
+                            });
+                            break;
+                        }
+                    } else {
+                        const expectedXmlWire = effectiveLeafStyle === 'compact' ? minifyXml(newLeaf) : newLeaf;
+                        if (decodedLeaf !== expectedXmlWire) {
+                            fail('Invariant 2 (XML round-trip mismatch)', {
+                                effectiveLeafStyle,
+                                decodedPreview: decodedLeaf.slice(0, 400),
+                                expectedPreview: expectedXmlWire.slice(0, 400)
+                            });
+                            break;
+                        }
+                        const xmlVal = validatePayload(decodedLeaf, 'xml');
+                        if (!xmlVal.valid) {
+                            fail('Invariant 2 (XML invalid after splice): ' + xmlVal.errorMessage, {
+                                decodedPreview: decodedLeaf.slice(0, 400)
+                            });
+                            break;
+                        }
+                    }
+
+                    // Invariant 3: Surgical Non-Interference at outermost span
+                    const origPrefix = doc.slice(0, chain[0].span.start);
+                    const origSuffix = doc.slice(chain[0].span.end);
+                    const newPrefix = spliced.slice(0, newChain[0].span.start);
+                    const newSuffix = spliced.slice(newChain[0].span.end);
+                    if (newPrefix !== origPrefix || newSuffix !== origSuffix) {
+                        fail('Invariant 3 (Surgical Non-Interference): outer prefix/suffix modified', {
+                            prefixEqual: newPrefix === origPrefix,
+                            suffixEqual: newSuffix === origSuffix,
+                            origPrefix: origPrefix.slice(-80),
+                            newPrefix: newPrefix.slice(-80),
+                            origSuffix: origSuffix.slice(0, 80),
+                            newSuffix: newSuffix.slice(0, 80)
+                        });
+                        break;
+                    }
+
+                    structuredPassed++;
+                }
+
+                // === PART 2: 250 adversarial / malformed chaos-fuzz seeds ===
+                const CHAOS_ATOMS = [
+                    '{', '}', '[', ']', '"', "'", '\\\\', ':', ',', ';', '=',
+                    '<', '>', '</', '/>', '<![CDATA[', ']]>', '<!--', '-->', '<?xml ', '?>',
+                    '&lt;', '&gt;', '&amp;', '&#60;', '&#x3E;', '&#999999999;',
+                    '__proto__', 'constructor', 'prototype',
+                    '{"__proto__":{"polluted":true}}',
+                    '{__proto__={polluted=true}}',
+                    '{"constructor":{"prototype":{"polluted":true}}}',
+                    '\\u0000', '\\u0001', '\\u0008', '\\u001F', '\\n', '\\r\\n', '\\t',
+                    'eyJjYXNlIjoxfQ==', '!!!notbase64!!!', 'AAAA', 'aGVsbG8='
+                ];
+
+                let adversarialPassed = 0;
+                const protoKeysBefore = Object.keys(Object.prototype).length;
+
+                if (!firstFailure) {
+                    for (let cIdx = 0; cIdx < ADVERSARIAL_COUNT; cIdx++) {
+                        const seed = (0xC4A05123 ^ Math.imul(cIdx + 1, 0x85EBCA6B)) >>> 0;
+                        const rng = createPrng(seed);
+                        let chaos;
+                        const mode = cIdx % 5;
+                        if (mode === 0) {
+                            // Random atom soup
+                            const n = randInt(rng, 4, 40);
+                            const parts = [];
+                            for (let k = 0; k < n; k++) parts.push(pick(rng, CHAOS_ATOMS));
+                            chaos = parts.join('');
+                        } else if (mode === 1) {
+                            // Deep nesting / brackets
+                            const depthN = randInt(rng, 70, 220);
+                            const kind = pick(rng, ['jsonObj', 'jsonArr', 'xml', 'kv']);
+                            if (kind === 'jsonObj') chaos = '{"a":'.repeat(depthN) + '1' + '}'.repeat(depthN - randInt(rng, 0, 5));
+                            else if (kind === 'jsonArr') chaos = '['.repeat(depthN) + '1' + ']'.repeat(depthN - randInt(rng, 0, 5));
+                            else if (kind === 'xml') chaos = '<a>'.repeat(depthN) + 'x' + '</a>'.repeat(depthN - randInt(rng, 0, 5));
+                            else chaos = '{a='.repeat(depthN) + '1' + '}'.repeat(depthN - randInt(rng, 0, 5));
+                        } else if (mode === 2) {
+                            // Truncated or corrupted structured doc
+                            const base = pick(rng, [
+                                '{"a":"{\\"b\\":\\"<r><![CDATA[hello]]>\\"}","__proto__":{"polluted":1}}',
+                                '<?xml version="1.0" encoding="ISO-8859-1"?><r a="x>y"><c><![CDATA[abc]]>def</c></r>',
+                                '{k1=v1, nested={a=[1, 2, "unterminated}, __proto__={polluted=true}}',
+                                encodeToBase64('{"nested":"value"}', 'UTF-8')
+                            ]);
+                            const cut = randInt(rng, 1, base.length);
+                            chaos = base.slice(0, cut) + pick(rng, CHAOS_ATOMS);
+                        } else if (mode === 3) {
+                            // Prototype pollution + CDATA + control bytes
+                            chaos = '{"__proto__":{"polluted":true},"x":"<![CDATA[' + ']]>'.repeat(randInt(rng, 1, 5)) + '\\u0000\\u0007"}';
+                        } else {
+                            // Random ASCII + control + high chars
+                            const len = randInt(rng, 1, 120);
+                            let s = '';
+                            for (let k = 0; k < len; k++) {
+                                s += String.fromCharCode(randInt(rng, 0, 255));
+                            }
+                            chaos = s;
+                        }
+
+                        try {
+                            discoverEmbeddedPayloads(chaos);
+                            buildPolyglotSegments(chaos);
+                            formatPayload(chaos);
+                            formatXml(chaos);
+                            minifyXml(chaos);
+                            validatePayload(chaos, 'json');
+                            validatePayload(chaos, 'xml');
+                            validatePayload(chaos, 'kv');
+                            validatePayload(chaos, 'text');
+                            parsePseudoJson(chaos);
+                            decodeBase64WithCharset(chaos);
+                        } catch (err) {
+                            firstFailure = {
+                                phase: 'adversarial',
+                                seedIdx: cIdx,
+                                seed: '0x' + seed.toString(16),
+                                reason: 'Invariant 4 (Uncaught exception): ' + (err && err.name) + ': ' + (err && err.message),
+                                chaosPreview: chaos.slice(0, 300)
+                            };
+                            break;
+                        }
+
+                        if (Object.keys(Object.prototype).length !== protoKeysBefore || ({}).polluted !== undefined) {
+                            firstFailure = {
+                                phase: 'adversarial',
+                                seedIdx: cIdx,
+                                seed: '0x' + seed.toString(16),
+                                reason: 'Invariant 4 (Prototype Pollution detected!)',
+                                chaosPreview: chaos.slice(0, 300)
+                            };
+                            break;
+                        }
+
+                        adversarialPassed++;
+                    }
+                }
+
+                const elapsedMs = Math.round(performance.now() - startMs);
+                return {
+                    structuredPassed,
+                    structuredTotal: STRUCTURED_COUNT,
+                    adversarialPassed,
+                    adversarialTotal: ADVERSARIAL_COUNT,
+                    depthCounts,
+                    elapsedMs,
+                    firstFailure
+                };
+            }
+        """;
+
+        @SuppressWarnings("unchecked")
+        java.util.Map<String, Object> r = (java.util.Map<String, Object>) evalJs(script);
+
+        assertThat(r.get("firstFailure")).as("Fuzzer failure details").isNull();
+        assertThat(((Number) r.get("structuredPassed")).intValue()).isEqualTo(1000);
+        assertThat(((Number) r.get("adversarialPassed")).intValue()).isEqualTo(250);
+    }
 }
