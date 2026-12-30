@@ -125,7 +125,7 @@ export function normalizeCharsetName(charset) {
  */
 export function detectCharset(text, headers = null) {
   if (typeof text === 'string' && text.length > 0) {
-    const xmlPrologMatch = text.match(/<\?xml[^>]+encoding\s*=\s*["']([^"']+)["'][^>]*\?>/i);
+    const xmlPrologMatch = text.match(/^\uFEFF?\s*<\?xml[^>]+encoding\s*=\s*["']([^"']+)["'][^>]*\?>/i);
     if (xmlPrologMatch && xmlPrologMatch[1]) {
       return normalizeCharsetName(xmlPrologMatch[1]);
     }
@@ -359,7 +359,7 @@ export function decodeBase64WithCharset(b64Str) {
   for (let i = 0; i < prefixLen; i++) {
     asciiPrefix += String.fromCharCode(bytes[i]);
   }
-  const prologMatch = asciiPrefix.match(/<\?xml[^>]+encoding\s*=\s*["']([^"']+)["'][^>]*\?>/i);
+  const prologMatch = asciiPrefix.match(/^(?:\xEF\xBB\xBF|\uFEFF)?\s*<\?xml[^>]+encoding\s*=\s*["']([^"']+)["'][^>]*\?>/i);
   if (prologMatch && prologMatch[1]) {
     const declaredCharset = normalizeCharsetName(prologMatch[1]);
     if (declaredCharset !== 'UTF-8') {
