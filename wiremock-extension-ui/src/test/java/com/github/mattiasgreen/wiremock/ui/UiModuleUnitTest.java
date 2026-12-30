@@ -4684,7 +4684,15 @@ public class UiModuleUnitTest {
                     let innerXml;
                     if (layer.kind === 'XML_CDATA') {
                         const safeCdata = childText.replace(/]]>/g, ']]]]><![CDATA[>');
-                        innerXml = innerPad + '<![CDATA[' + safeCdata + ']]>' + innerTrail;
+                        const preTriviaRoll = rng();
+                        const preTrivia = preTriviaRoll < 0.2
+                            ? '<!-- pre-note-' + d + ' -->'
+                            : (preTriviaRoll < 0.35 ? '<?pi-pre v' + d + '?>' : '');
+                        const postTriviaRoll = rng();
+                        const postTrivia = postTriviaRoll < 0.2
+                            ? '<!-- post-note-' + d + ' -->'
+                            : (postTriviaRoll < 0.35 ? '<?pi-post v' + d + '?>' : '');
+                        innerXml = innerPad + preTrivia + '<![CDATA[' + safeCdata + ']]>' + postTrivia + innerTrail;
                     } else {
                         let escaped = escapeXmlEntities(childText);
                         if (rng() < 0.25) {
@@ -4757,7 +4765,7 @@ public class UiModuleUnitTest {
                         const keyChoice = rng();
                         const targetKey = isJsonWrapper
                             ? (keyChoice < 0.2 ? 'pay.load_' + d : (keyChoice < 0.35 ? "k'q_" + d : 'payload_' + d))
-                            : 'node' + d;
+                            : (keyChoice < 0.35 ? 'node.v' + d : 'node' + d);
                         const cmRoll = rng();
                         const containerMode = isJsonWrapper
                             ? (cmRoll < 0.25 ? 'subObject' : (cmRoll < 0.45 ? 'array' : 'direct'))
@@ -5033,5 +5041,175 @@ public class UiModuleUnitTest {
         assertThat(r.get("firstFailure")).as("Fuzzer failure details").isNull();
         assertThat(((Number) r.get("structuredPassed")).intValue()).isEqualTo(1000);
         assertThat(((Number) r.get("adversarialPassed")).intValue()).isEqualTo(250);
+    }
+
+    @Test
+    @DisplayName(
+            "XML comments/PIs around CDATA, dot-named tags, spaced attributes, compact-root initialSectionPath spans, and kv highlight-api")
+    void testXmlCommentsDotTagsCompactRootAndKvHighlightApi() {
+        String script =
+                """
+            async () => {
+                const {
+                    discoverEmbeddedPayloads,
+                    spliceEmbeddedPayloadEdit
+                } = await import('./modules/polyglot-ast.js');
+                const {
+                    formatXml,
+                    highlightXml,
+                    tokenizeOffsets,
+                    detectFormat
+                } = await import('./modules/highlighter.js');
+                const {
+                    openDocumentWorkspace,
+                    closeDocumentWorkspace,
+                    getWorkspaceRootText
+                } = await import('./modules/document-workspace.js');
+                const {
+                    mountCodeEditor
+                } = await import('./modules/code-editor.js');
+
+                // 1. XML comments and PIs before & after CDATA: discovery, surgical splice, and round-trip
+                const xmlWithComment = '<envelope><payload><!-- keep-before --><![CDATA[{"k":1}]]><!-- keep-after --></payload></envelope>';
+                const commentNodes = discoverEmbeddedPayloads(xmlWithComment);
+                const splicedComment = commentNodes.length === 1
+                    ? spliceEmbeddedPayloadEdit(xmlWithComment, commentNodes[0], '{"k":2}')
+                    : '';
+                const reCommentNodes = discoverEmbeddedPayloads(splicedComment);
+
+                const xmlWithPi = '<envelope><payload><?pi before?><![CDATA[{"k":1}]]><?pi after?></payload></envelope>';
+                const piNodes = discoverEmbeddedPayloads(xmlWithPi);
+                const splicedPi = piNodes.length === 1
+                    ? spliceEmbeddedPayloadEdit(xmlWithPi, piNodes[0], '{"k":3}')
+                    : '';
+                const rePiNodes = discoverEmbeddedPayloads(splicedPi);
+
+                // 2. Dot-named XML tags + attribute whitespace around '='
+                const dotXml = '<order.v2><body.payload><![CDATA[{"ok":true}]]></body.payload><item.id>42</item.id></order.v2>';
+                const dotDetected = detectFormat(dotXml);
+                const dotNodes = discoverEmbeddedPayloads(dotXml);
+                const dotSpliced = dotNodes.length === 1
+                    ? spliceEmbeddedPayloadEdit(dotXml, dotNodes[0], '{"ok":false}')
+                    : '';
+                const dotFormatted = formatXml(dotXml);
+                const dotHighlighted = highlightXml(dotXml);
+                const spacedAttrHtml = highlightXml('<a b = "1" c = \\'2\\'>x</a>');
+
+                // 3. Compact-root openDocumentWorkspace(startInEditor: true, initialSectionPath: '$.nested')
+                const compactRoot = '{"keep":1,"nested":"{\\\\"x\\\\":1}"}';
+                openDocumentWorkspace({
+                    title: 'Compact Root Test',
+                    text: compactRoot,
+                    format: 'json',
+                    editable: true,
+                    startInEditor: true,
+                    initialSectionPath: '$.nested'
+                });
+                const editorPre = document.querySelector('#workspace-code-editor-host [data-testid="code-editor-input"]');
+                const initialEditorVal = editorPre ? editorPre.textContent : '';
+                if (editorPre) {
+                    editorPre.textContent = '{"x":2}';
+                    editorPre.dispatchEvent(new Event('input', { bubbles: true }));
+                }
+                const applyBtn = document.getElementById('btn-workspace-apply-section');
+                if (applyBtn) applyBtn.click();
+                const updatedCompactRoot = getWorkspaceRootText();
+                closeDocumentWorkspace(true);
+
+                // 4. 'kv' tokenization in tokenizeOffsets + CSS.highlights in highlight-api
+                const kvSample = '{k=v, flag=true, count=42, empty=null}';
+                const kvTokens = tokenizeOffsets(kvSample, 'kv');
+                const kvTypes = kvTokens.map((t) => t.type + ':' + kvSample.slice(t.start, t.end));
+
+                const host = document.createElement('div');
+                host.style.width = '300px';
+                host.style.height = '120px';
+                document.body.appendChild(host);
+                const ed = mountCodeEditor(host, {
+                    value: kvSample,
+                    format: 'kv',
+                    engine: 'highlight-api'
+                });
+                const hasKvHighlights = typeof CSS !== 'undefined' && Boolean(CSS.highlights)
+                    && CSS.highlights.has('wm-hl-key') && CSS.highlights.get('wm-hl-key').size > 0
+                    && CSS.highlights.has('wm-hl-string') && CSS.highlights.get('wm-hl-string').size > 0
+                    && CSS.highlights.has('wm-hl-bool') && CSS.highlights.get('wm-hl-bool').size > 0
+                    && CSS.highlights.has('wm-hl-number') && CSS.highlights.get('wm-hl-number').size > 0
+                    && CSS.highlights.has('wm-hl-null') && CSS.highlights.get('wm-hl-null').size > 0;
+                const gutterEl = host.querySelector('.code-editor-gutter');
+                const gutterPadBottom = gutterEl ? gutterEl.style.paddingBottom : '';
+                if (ed) ed.destroy();
+                host.remove();
+
+                return {
+                    commentCount: commentNodes.length,
+                    splicedComment,
+                    reCommentVal: reCommentNodes.length === 1 ? reCommentNodes[0].unescapedValue : '',
+                    piCount: piNodes.length,
+                    splicedPi,
+                    rePiVal: rePiNodes.length === 1 ? rePiNodes[0].unescapedValue : '',
+                    dotDetected,
+                    dotCount: dotNodes.length,
+                    dotKey: dotNodes.length === 1 ? dotNodes[0].key : '',
+                    dotSpliced,
+                    dotFormatted,
+                    dotHighlighted,
+                    spacedAttrHtml,
+                    initialEditorVal,
+                    updatedCompactRoot,
+                    kvTypes,
+                    hasKvHighlights,
+                    gutterPadBottom
+                };
+            }
+        """;
+
+        @SuppressWarnings("unchecked")
+        java.util.Map<String, Object> r = (java.util.Map<String, Object>) evalJs(script);
+
+        // 1. XML comments and PIs around CDATA
+        assertThat(((Number) r.get("commentCount")).intValue()).isEqualTo(1);
+        assertThat((String) r.get("splicedComment"))
+                .isEqualTo(
+                        "<envelope><payload><!-- keep-before --><![CDATA[{\"k\":2}]]><!-- keep-after --></payload></envelope>");
+        assertThat((String) r.get("reCommentVal")).isEqualTo("{\"k\":2}");
+
+        assertThat(((Number) r.get("piCount")).intValue()).isEqualTo(1);
+        assertThat((String) r.get("splicedPi"))
+                .isEqualTo("<envelope><payload><?pi before?><![CDATA[{\"k\":3}]]><?pi after?></payload></envelope>");
+        assertThat((String) r.get("rePiVal")).isEqualTo("{\"k\":3}");
+
+        // 2. Dot-named XML tags + attribute whitespace around '='
+        assertThat(r.get("dotDetected")).isEqualTo("xml");
+        assertThat(((Number) r.get("dotCount")).intValue()).isEqualTo(1);
+        assertThat(r.get("dotKey")).isEqualTo("body.payload");
+        assertThat((String) r.get("dotSpliced"))
+                .isEqualTo(
+                        "<order.v2><body.payload><![CDATA[{\"ok\":false}]]></body.payload><item.id>42</item.id></order.v2>");
+        assertThat((String) r.get("dotFormatted")).contains("<item.id>42</item.id>");
+        assertThat((String) r.get("dotHighlighted")).contains("order.v2").contains("body.payload");
+        assertThat((String) r.get("spacedAttrHtml"))
+                .contains("<span class=\"xml-attr-name\">b</span> = <span class=\"xml-attr-val\">&quot;1&quot;</span>")
+                .contains("<span class=\"xml-attr-name\">c</span> = <span class=\"xml-attr-val\">&#039;2&#039;</span>");
+
+        // 3. Compact-root exact-span splice preserves compact sibling verbatim
+        assertThat((String) r.get("initialEditorVal")).contains("\"x\"");
+        assertThat((String) r.get("updatedCompactRoot")).isEqualTo("{\"keep\":1,\"nested\":\"{\\\"x\\\":2}\"}");
+
+        // 4. 'kv' tokenization & CSS.highlights
+        @SuppressWarnings("unchecked")
+        java.util.List<String> kvTypes = (java.util.List<String>) r.get("kvTypes");
+        assertThat(kvTypes)
+                .contains(
+                        "key:k",
+                        "string:v",
+                        "key:flag",
+                        "bool:true",
+                        "key:count",
+                        "number:42",
+                        "key:empty",
+                        "null:null");
+        assertThat(r.get("hasKvHighlights")).isEqualTo(true);
+        assertThat((String) r.get("gutterPadBottom")).endsWith("px");
     }
 }
