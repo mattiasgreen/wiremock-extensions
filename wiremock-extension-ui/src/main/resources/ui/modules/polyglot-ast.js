@@ -470,6 +470,36 @@ function findTagEndOffset(xmlText, startIdx) {
 }
 
 /**
+ * Advances past any sequence of whitespace, XML comments (`<!-- ... -->`),
+ * and processing instructions (`<? ... ?>`). Returns `-1` on an unterminated comment or PI.
+ *
+ * @param {string} xmlText
+ * @param {number} startIdx
+ * @returns {number}
+ */
+function skipXmlWsCommentsAndPis(xmlText, startIdx) {
+  const len = xmlText.length;
+  let pos = startIdx;
+  while (pos < len) {
+    while (pos < len && /\s/.test(xmlText[pos])) pos++;
+    if (xmlText.startsWith('<!--', pos)) {
+      const end = xmlText.indexOf('-->', pos + 4);
+      if (end < 0) return -1;
+      pos = end + 3;
+      continue;
+    }
+    if (xmlText.startsWith('<?', pos)) {
+      const end = xmlText.indexOf('?>', pos + 2);
+      if (end < 0) return -1;
+      pos = end + 2;
+      continue;
+    }
+    break;
+  }
+  return pos;
+}
+
+/**
  * Scans XML text for matching `<tag><![CDATA[...]]></tag>` and `<tag>...&lt;...&gt;...</tag>`
  * embedded payload regions, tracking exact character spans.
  *
@@ -521,7 +551,7 @@ export function scanXmlEmbeddedRegions(xmlText, basePath = '$') {
       continue;
     }
 
-    const tagNameMatch = openTagInner.match(/^([a-zA-Z0-9_:-]+)(?:[\s]|$)/);
+    const tagNameMatch = openTagInner.match(/^([a-zA-Z0-9_.:-]+)(?:[\s]|$)/);
     if (!tagNameMatch) {
       i = gt + 1;
       continue;
@@ -530,11 +560,10 @@ export function scanXmlEmbeddedRegions(xmlText, basePath = '$') {
     const tagName = tagNameMatch[1];
     const bodyStart = gt + 1;
 
-    // Skip whitespace inside element before checking CDATA
-    let firstNonWs = bodyStart;
-    while (firstNonWs < len && /\s/.test(xmlText[firstNonWs])) firstNonWs++;
+    // Skip whitespace, comments, and processing instructions inside element before checking CDATA
+    const firstNonWs = skipXmlWsCommentsAndPis(xmlText, bodyStart);
 
-    if (xmlText.startsWith('<![CDATA[', firstNonWs)) {
+    if (firstNonWs >= 0 && xmlText.startsWith('<![CDATA[', firstNonWs)) {
       const firstContentStart = firstNonWs + 9;
       let cursor = firstNonWs;
       let lastContentEnd = -1;
@@ -552,10 +581,9 @@ export function scanXmlEmbeddedRegions(xmlText, basePath = '$') {
         cursor = segEnd + 3;
       }
       if (validCdata && lastContentEnd >= firstContentStart) {
-        let afterCdata = cursor;
-        while (afterCdata < len && /\s/.test(xmlText[afterCdata])) afterCdata++;
+        const afterCdata = skipXmlWsCommentsAndPis(xmlText, cursor);
         const closePrefix = `</${tagName}`;
-        if (xmlText.startsWith(closePrefix, afterCdata)) {
+        if (afterCdata >= 0 && xmlText.startsWith(closePrefix, afterCdata)) {
           let closePos = afterCdata + closePrefix.length;
           while (closePos < len && /\s/.test(xmlText[closePos])) closePos++;
           if (closePos < len && xmlText[closePos] === '>') {

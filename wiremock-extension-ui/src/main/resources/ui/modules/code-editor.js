@@ -543,9 +543,19 @@ function createHighlightApiAdapter(containerEl, initialValue, initialFormat, rea
 
   let format = initialFormat;
   let lastLineCount = -1;
+  let lastGutterScrollbarPad = -1;
   let isComposing = false;
   /** @type {!UndoHistory} */
   const history = createUndoHistory(initialValue);
+
+  /** @returns {void} */
+  function syncGutterScrollbarPadding() {
+    const hScrollbar = Math.max(0, preEl.offsetHeight - preEl.clientHeight);
+    if (hScrollbar !== lastGutterScrollbarPad) {
+      lastGutterScrollbarPad = hScrollbar;
+      gutterEl.style.paddingBottom = `${12 + hScrollbar}px`;
+    }
+  }
 
   /**
    * @param {string} val
@@ -553,14 +563,16 @@ function createHighlightApiAdapter(containerEl, initialValue, initialFormat, rea
    */
   function updateGutter(val) {
     const lineCount = Math.max(1, val.split('\n').length);
-    if (lineCount === lastLineCount) return;
-    lastLineCount = lineCount;
-    /** @type {!Array<string>} */
-    const nums = new Array(lineCount);
-    for (let i = 0; i < lineCount; i++) {
-      nums[i] = String(i + 1);
+    if (lineCount !== lastLineCount) {
+      lastLineCount = lineCount;
+      /** @type {!Array<string>} */
+      const nums = new Array(lineCount);
+      for (let i = 0; i < lineCount; i++) {
+        nums[i] = String(i + 1);
+      }
+      gutterEl.textContent = nums.join('\n');
     }
-    gutterEl.textContent = nums.join('\n');
+    syncGutterScrollbarPadding();
   }
 
   /**
@@ -571,8 +583,8 @@ function createHighlightApiAdapter(containerEl, initialValue, initialFormat, rea
     if (!isHighlightApiSupported()) return;
     /** @type {!Map<string, !Array<!StaticRange>>} */
     const rangesByType = new Map();
-    const resolvedFmt = (format === 'json' || format === 'xml') ? format : detectFormat(val);
-    if (val.length <= MAX_HIGHLIGHT_PAYLOAD_CHARS && (resolvedFmt === 'json' || resolvedFmt === 'xml')) {
+    const resolvedFmt = (format === 'json' || format === 'xml' || format === 'kv') ? format : detectFormat(val);
+    if (val.length <= MAX_HIGHLIGHT_PAYLOAD_CHARS && (resolvedFmt === 'json' || resolvedFmt === 'xml' || resolvedFmt === 'kv')) {
       const tokens = tokenizeOffsets(val, resolvedFmt);
       const textLen = textNode.length;
       for (let i = 0; i < tokens.length; i++) {
@@ -779,6 +791,7 @@ function createHighlightApiAdapter(containerEl, initialValue, initialFormat, rea
 
   /** @returns {void} */
   const onScroll = () => {
+    syncGutterScrollbarPadding();
     gutterEl.scrollTop = preEl.scrollTop;
   };
 

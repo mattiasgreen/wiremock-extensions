@@ -28,6 +28,7 @@ import {
 } from './highlighter.js';
 import {
   AstNode,
+  discoverEmbeddedPayloads,
   applyNestedPathEdit,
   formatPayloadDescriptor,
   formatCasualBufferDescriptor
@@ -40,8 +41,7 @@ import {
 } from './code-editor.js';
 import {
   PolyglotViewerController,
-  mountPolyglotViewer,
-  collectSegmentsAndNodes
+  mountPolyglotViewer
 } from './polyglot-viewer.js';
 
 /**
@@ -741,21 +741,41 @@ async function requestCloseWorkspace() {
 }
 
 /**
- * @param {string} text
+ * Recursively searches `nodes` for the first node whose `path === targetPath`,
+ * returning its ancestor chain `[depth0, ..., target]` with exact spans matching raw text.
+ *
+ * @param {!Array<!AstNode>} nodes
  * @param {string} targetPath
- * @param {(?Object<string, *>|string|!Array<string>)} headers
+ * @param {!Array<!AstNode>} prefix
  * @returns {?Array<!AstNode>}
  */
-function findNodeChainByPath(text, targetPath, headers) {
-  if (!targetPath) return null;
-  const collected = collectSegmentsAndNodes(text, 5, headers);
-  for (const chain of collected.nodeMap.values()) {
-    const leaf = chain[chain.length - 1];
-    if (leaf && leaf.path === targetPath) {
+function searchNodeChainByPath(nodes, targetPath, prefix) {
+  for (let i = 0; i < nodes.length; i++) {
+    const node = nodes[i];
+    const chain = [...prefix, node];
+    if (node.path === targetPath) {
       return chain;
+    }
+    if (Array.isArray(node.children) && node.children.length > 0) {
+      const found = searchNodeChainByPath(node.children, targetPath, chain);
+      if (found) return found;
     }
   }
   return null;
+}
+
+/**
+ * Discovers embedded payloads directly against raw `text` so returned `AstNode.span`
+ * offsets align verbatim with `text` (including unformatted/compact roots).
+ *
+ * @param {string} text
+ * @param {string} targetPath
+ * @returns {?Array<!AstNode>}
+ */
+function findNodeChainByPath(text, targetPath) {
+  if (!targetPath || !text) return null;
+  const nodes = discoverEmbeddedPayloads(text, 5);
+  return searchNodeChainByPath(nodes, targetPath, []);
 }
 
 /** @returns {void} */
@@ -969,7 +989,7 @@ export function openDocumentWorkspace(opts = {}) {
 
   const startInEditor = Boolean(opts.startInEditor) && editable;
   const initialChain = (startInEditor && opts.initialSectionPath)
-    ? findNodeChainByPath(nextRootText, opts.initialSectionPath, nextHeaders)
+    ? findNodeChainByPath(nextRootText, opts.initialSectionPath)
     : null;
   const seed = startInEditor
     ? resolveSectionEditorSeed(nextRootText, nextRootFormat, initialChain)

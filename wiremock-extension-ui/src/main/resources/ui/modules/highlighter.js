@@ -86,7 +86,7 @@ function isBalancedXmlFallback(trimmed) {
       if (stack.length === 0 || stack[stack.length - 1] !== closeName) return false;
       stack.pop();
     } else if (!rawTag.endsWith('/')) {
-      const m = rawTag.match(/^([a-zA-Z0-9_:-]+)/);
+      const m = rawTag.match(/^([a-zA-Z0-9_.:-]+)/);
       if (!m) return false;
       stack.push(m[1]);
     }
@@ -231,7 +231,7 @@ export function validatePayload(text, format) {
 }
 
 /**
- * Pure character-offset token scanner for JSON and XML.
+ * Pure character-offset token scanner for JSON, XML, and KV (pseudo-JSON).
  * Returns empty array if text is empty, exceeds MAX_HIGHLIGHT_PAYLOAD_CHARS, or format is unsupported.
  *
  * @param {string} text
@@ -242,14 +242,132 @@ export function tokenizeOffsets(text, format) {
   if (!text || typeof text !== 'string' || text.length > MAX_HIGHLIGHT_PAYLOAD_CHARS) {
     return [];
   }
-  if (format !== 'json' && format !== 'xml') {
-    return [];
-  }
-
   if (format === 'json') {
     return tokenizeJsonOffsets(text);
   }
-  return tokenizeXmlOffsets(text);
+  if (format === 'xml') {
+    return tokenizeXmlOffsets(text);
+  }
+  if (format === 'kv') {
+    return tokenizeKvOffsets(text);
+  }
+  return [];
+}
+
+/**
+ * @param {string} text
+ * @returns {!Array<!TokenSpan>}
+ */
+function tokenizeKvOffsets(text) {
+  /** @type {!Array<!TokenSpan>} */
+  const tokens = [];
+  const len = text.length;
+  let i = 0;
+  let expectKey = false;
+  /** @type {!Array<string>} */
+  const stack = [];
+
+  while (i < len) {
+    const ch = text[i];
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+      i++;
+      continue;
+    }
+    if (ch === '{') {
+      tokens.push({ type: 'punct', start: i, end: i + 1 });
+      stack.push('{');
+      expectKey = true;
+      i++;
+      continue;
+    }
+    if (ch === '}') {
+      tokens.push({ type: 'punct', start: i, end: i + 1 });
+      stack.pop();
+      expectKey = false;
+      i++;
+      continue;
+    }
+    if (ch === '[') {
+      tokens.push({ type: 'punct', start: i, end: i + 1 });
+      stack.push('[');
+      expectKey = false;
+      i++;
+      continue;
+    }
+    if (ch === ']') {
+      tokens.push({ type: 'punct', start: i, end: i + 1 });
+      stack.pop();
+      expectKey = false;
+      i++;
+      continue;
+    }
+    if (ch === ',' || ch === ';') {
+      tokens.push({ type: 'punct', start: i, end: i + 1 });
+      expectKey = stack[stack.length - 1] === '{';
+      i++;
+      continue;
+    }
+    if (ch === '=' || ch === ':') {
+      tokens.push({ type: 'punct', start: i, end: i + 1 });
+      expectKey = false;
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const start = i;
+      const q = ch;
+      i++;
+      while (i < len) {
+        if (text[i] === '\\') {
+          i += (i + 1 < len) ? 2 : 1;
+        } else if (text[i] === q) {
+          i++;
+          break;
+        } else {
+          i++;
+        }
+      }
+      tokens.push({ type: expectKey ? 'key' : 'string', start, end: i });
+      expectKey = false;
+      continue;
+    }
+    if (expectKey) {
+      const start = i;
+      while (i < len && !/[=:{}\[\],;\s]/.test(text[i])) i++;
+      if (i > start) {
+        tokens.push({ type: 'key', start, end: i });
+      } else {
+        i++;
+      }
+      expectKey = false;
+      continue;
+    }
+    // Unquoted scalar value
+    const start = i;
+    while (i < len && !/[{}\[\],;]/.test(text[i])) i++;
+    if (i === start) {
+      i++;
+      continue;
+    }
+    let valStart = start;
+    let valEnd = i;
+    while (valStart < valEnd && /\s/.test(text[valStart])) valStart++;
+    while (valEnd > valStart && /\s/.test(text[valEnd - 1])) valEnd--;
+    if (valEnd > valStart) {
+      const trimmed = text.slice(valStart, valEnd);
+      let type = 'string';
+      if (trimmed === 'null') {
+        type = 'null';
+      } else if (trimmed === 'true' || trimmed === 'false') {
+        type = 'bool';
+      } else if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(trimmed)) {
+        type = 'number';
+      }
+      tokens.push({ type, start: valStart, end: valEnd });
+    }
+  }
+
+  return tokens;
 }
 
 /**
@@ -732,7 +850,7 @@ export function formatXml(xmlStr, indent = '  ') {
       let afterNextIdx = nextIdx + 1;
       while (afterNextIdx < tokens.length && !tokens[afterNextIdx].trim()) afterNextIdx++;
 
-      const tagNameMatch = tTrim.match(/^<([a-zA-Z0-9_:-]+)/);
+      const tagNameMatch = tTrim.match(/^<([a-zA-Z0-9_.:-]+)/);
       const tagName = tagNameMatch ? tagNameMatch[1] : null;
 
       if (tagName && nextIdx < tokens.length && afterNextIdx < tokens.length) {
@@ -890,7 +1008,11 @@ export function highlightXml(xmlStr) {
           const aStart = i;
           while (i < len && isXmlNameChar(xmlStr[i])) i++;
           const attrText = xmlStr.slice(aStart, i);
-          if (i < len && xmlStr[i] === '=') {
+          let look = i;
+          while (look < len && (xmlStr[look] === ' ' || xmlStr[look] === '\t' || xmlStr[look] === '\n' || xmlStr[look] === '\r')) {
+            look++;
+          }
+          if (look < len && xmlStr[look] === '=') {
             html += `<span class="xml-attr-name">${escapeHtml(attrText)}</span>`;
           } else {
             html += escapeHtml(attrText);
